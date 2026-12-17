@@ -1,0 +1,2453 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Gageh Surian — Admin Monitor (Read-Only Realtime)</title>
+  <meta name="theme-color" content="#070B14" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2216%22%20fill%3D%22%23064E3B%22%2F%3E%3Cpath%20d%3D%22M18%2033c0-7.7%206.3-14%2014-14h14v7H32a7%207%200%200%200%200%2014h6.5v-5.5H32v-6h14v13c0%203.6-2.9%206.5-6.5%206.5H32c-7.7%200-14-6.3-14-14z%22%20fill%3D%22%2310B981%22%2F%3E%3Ccircle%20cx%3D%2247%22%20cy%3D%2219%22%20r%3D%225%22%20fill%3D%22%2334D399%22%2F%3E%3C%2Fsvg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070B14;
+      --bg-elev: #0C1220;
+      --card: #101829;
+      --card-2: #152036;
+      --border: #1E2C45;
+      --border-soft: rgba(148, 163, 184, 0.14);
+      --text: #F1F5F9;
+      --muted: #94A3B8;
+      --dim: #64748B;
+      --emerald: #10B981;
+      --emerald-soft: rgba(16, 185, 129, 0.14);
+      --emerald-border: rgba(16, 185, 129, 0.38);
+      --amber: #F59E0B;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --amber-border: rgba(245, 158, 11, 0.38);
+      --sky: #38BDF8;
+      --sky-soft: rgba(56, 189, 248, 0.14);
+      --sky-border: rgba(56, 189, 248, 0.38);
+      --orange: #FB923C;
+      --orange-soft: rgba(251, 146, 60, 0.15);
+      --orange-border: rgba(251, 146, 60, 0.38);
+      --rose: #FB7185;
+      --rose-soft: rgba(244, 63, 94, 0.15);
+      --rose-border: rgba(244, 63, 94, 0.4);
+      --purple: #C084FC;
+      --purple-soft: rgba(168, 85, 247, 0.15);
+      --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --radius-lg: 18px;
+      --radius-md: 14px;
+      --radius-sm: 10px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      -webkit-tap-highlight-color: transparent;
+      overflow-x: hidden;
+    }
+    body {
+      min-height: 100vh;
+      padding-bottom: calc(82px + env(safe-area-inset-bottom, 0px));
+    }
+    @media (min-width: 768px) {
+      body { padding-bottom: 36px; }
+    }
+
+    button, input { font-family: inherit; }
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .hidden { display: none !important; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .wrap-any { overflow-wrap: anywhere; word-break: break-word; }
+
+    /* Scrollbar */
+    .no-scrollbar { scrollbar-width: none; -ms-overflow-style: none; }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .custom-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+    .custom-scroll::-webkit-scrollbar-track { background: var(--bg-elev); }
+    .custom-scroll::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
+
+    /* Header */
+    .app-header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(7, 11, 20, 0.94);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      padding-top: env(safe-area-inset-top, 0px);
+    }
+    .container {
+      width: 100%;
+      max-width: 1200px;
+      margin: 0 auto;
+      padding-left: 14px;
+      padding-right: 14px;
+    }
+    @media (min-width: 640px) {
+      .container { padding-left: 20px; padding-right: 20px; }
+    }
+
+    .header-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 0 10px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1;
+    }
+    .brand-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 13px;
+      background: linear-gradient(135deg, #10B981 0%, #0F766E 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      box-shadow: 0 8px 20px rgba(16, 185, 129, 0.22);
+    }
+    .brand-title-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .brand-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: #FFFFFF;
+    }
+    .brand-sub {
+      margin: 2px 0 0;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .readonly-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--amber-soft);
+      border: 1px solid var(--amber-border);
+      color: #FCD34D;
+      font-size: 9.5px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .sync-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 10px;
+      border-radius: 12px;
+      background: var(--card);
+      border: 1px solid var(--emerald-border);
+      color: #6EE7B7;
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .sync-pill.warn {
+      border-color: var(--amber-border);
+      color: #FCD34D;
+    }
+    .sync-pill.err {
+      background: var(--rose-soft);
+      border-color: var(--rose-border);
+      color: #FDA4AF;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--emerald);
+      flex-shrink: 0;
+    }
+    .dot.warn { background: var(--amber); }
+    .dot.err { background: var(--rose); }
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(0.82); }
+    }
+    .pulse { animation: pulseDot 1.7s ease-in-out infinite; }
+
+    .btn-icon {
+      min-width: 36px;
+      height: 36px;
+      padding: 0 10px;
+      border-radius: 11px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      cursor: pointer;
+    }
+    .btn-icon:active { transform: scale(0.96); }
+
+    /* Top Tabs Strip */
+    .top-tabs-wrap {
+      overflow-x: auto;
+      padding: 0 0 10px;
+    }
+    .top-tabs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      width: max-content;
+    }
+    .tab-btn {
+      min-height: 38px;
+      padding: 7px 13px;
+      border-radius: 12px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.15s, border-color 0.15s, color 0.15s;
+    }
+    .tab-btn.active {
+      background: var(--emerald-soft);
+      border-color: var(--emerald-border);
+      color: #6EE7B7;
+    }
+    .tab-badge {
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 800;
+      background: var(--amber-soft);
+      color: #FCD34D;
+    }
+    .tab-btn.active .tab-badge {
+      background: var(--emerald);
+      color: #04130D;
+    }
+
+    /* Bottom Mobile Nav Bar */
+    .mobile-nav {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 42;
+      background: rgba(11, 17, 30, 0.96);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-top: 1px solid var(--border);
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      padding: 6px 6px calc(6px + env(safe-area-inset-bottom, 0px));
+      gap: 4px;
+    }
+    @media (min-width: 768px) {
+      .mobile-nav { display: none; }
+    }
+    .mob-nav-btn {
+      background: transparent;
+      border: none;
+      border-radius: 12px;
+      padding: 6px 4px;
+      min-height: 50px;
+      color: var(--muted);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      font-size: 10px;
+      font-weight: 700;
+      cursor: pointer;
+      position: relative;
+    }
+    .mob-nav-btn.active {
+      background: var(--emerald-soft);
+      color: #6EE7B7;
+    }
+    .mob-nav-badge {
+      position: absolute;
+      top: 4px;
+      right: 18%;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 999px;
+      background: var(--amber);
+      color: #070B14;
+      font-family: var(--font-mono);
+      font-size: 9px;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    /* Main layout */
+    .main-wrap {
+      padding-top: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .banner {
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .banner-err {
+      background: var(--rose-soft);
+      border: 1px solid var(--rose-border);
+      color: #FECDD3;
+    }
+    .banner-info {
+      background: var(--sky-soft);
+      border: 1px solid var(--sky-border);
+      color: #BAE6FD;
+    }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (min-width: 768px) {
+      .kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    }
+    .kpi-card {
+      text-align: left;
+      padding: 13px 14px;
+      border-radius: var(--radius-lg);
+      background: linear-gradient(180deg, var(--card) 0%, #0C1322 100%);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      transition: border-color 0.15s, transform 0.1s;
+    }
+    .kpi-card:active { transform: scale(0.985); }
+    .kpi-label { font-size: 11px; font-weight: 700; }
+    .kpi-val {
+      font-family: var(--font-mono);
+      font-size: 22px;
+      font-weight: 800;
+      color: #FFFFFF;
+      line-height: 1.15;
+    }
+    .kpi-sub { font-size: 11px; color: var(--muted); }
+
+    /* Panels & Cards */
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+    .panel-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .panel-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 800;
+      color: #FFFFFF;
+    }
+    .panel-desc {
+      margin: 2px 0 0;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .chips-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .chip-btn {
+      min-height: 36px;
+      padding: 6px 11px;
+      border-radius: 10px;
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      color: #CBD5E1;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .chip-btn.active {
+      background: var(--emerald);
+      border-color: var(--emerald);
+      color: #03150E;
+    }
+    .chip-btn.active-orange {
+      background: var(--orange);
+      border-color: var(--orange);
+      color: #1F0D02;
+    }
+    .chip-btn.active-sky {
+      background: var(--sky);
+      border-color: var(--sky);
+      color: #061826;
+    }
+
+    .search-inp {
+      width: 100%;
+      min-height: 42px;
+      padding: 10px 13px;
+      border-radius: 12px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      color: #FFFFFF;
+      font-size: 13px;
+      outline: none;
+    }
+    .search-inp::placeholder { color: var(--dim); }
+    .search-inp:focus { border-color: var(--emerald); }
+
+    .cards-stack { display: flex; flex-direction: column; gap: 10px; }
+    .cards-grid-2 {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+    }
+    @media (min-width: 720px) {
+      .cards-grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .cards-grid-3 {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+    }
+    @media (min-width: 640px) {
+      .cards-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (min-width: 980px) {
+      .cards-grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+
+    .item-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .item-card:hover { border-color: rgba(16, 185, 129, 0.42); background: #131D32; }
+    .item-card.static { cursor: default; }
+    .item-card.static:hover { border-color: var(--border); background: var(--card); }
+
+    .card-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .badges-wrap {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      min-width: 0;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--card-2);
+      color: #CBD5E1;
+      font-size: 10px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .b-emerald { background: var(--emerald-soft); border-color: var(--emerald-border); color: #6EE7B7; }
+    .b-amber { background: var(--amber-soft); border-color: var(--amber-border); color: #FCD34D; }
+    .b-sky { background: var(--sky-soft); border-color: var(--sky-border); color: #7DD3FC; }
+    .b-orange { background: var(--orange-soft); border-color: var(--orange-border); color: #FDBA74; }
+    .b-rose { background: var(--rose-soft); border-color: var(--rose-border); color: #FDA4AF; }
+    .b-purple { background: var(--purple-soft); border-color: rgba(192, 132, 252, 0.38); color: #D8B4FE; }
+    .b-slate { background: rgba(100, 116, 139, 0.16); border-color: rgba(100, 116, 139, 0.35); color: #CBD5E1; }
+
+    .price-col {
+      text-align: right;
+      margin-left: auto;
+    }
+    .price-main {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 14px;
+      font-weight: 800;
+      color: #34D399;
+    }
+    .price-time {
+      margin: 2px 0 0;
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+
+    .sub-grid-2 {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 8px;
+    }
+    @media (min-width: 640px) {
+      .sub-grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .sub-grid-3 {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 8px;
+    }
+    @media (min-width: 720px) {
+      .sub-grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    .info-box {
+      padding: 10px 11px;
+      border-radius: 12px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border-soft);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+    .info-k {
+      font-size: 10px;
+      font-weight: 800;
+      text-transform: uppercase;
+      color: var(--dim);
+      letter-spacing: 0.04em;
+    }
+    .info-v {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #FFFFFF;
+    }
+    .info-line {
+      font-size: 11.5px;
+      color: #CBD5E1;
+      line-height: 1.4;
+    }
+
+    .empty-box {
+      padding: 28px 16px;
+      text-align: center;
+      border-radius: var(--radius-lg);
+      background: var(--card);
+      border: 1px dashed var(--border);
+      color: var(--muted);
+      font-size: 12.5px;
+    }
+
+    /* Horizontal Live Strip (Drivers/Merchants on Overview) */
+    .h-strip {
+      display: flex;
+      gap: 9px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+    }
+    .mini-card {
+      flex: 0 0 210px;
+      padding: 11px 12px;
+      border-radius: 14px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      text-align: left;
+    }
+
+    /* Map */
+    .map-box {
+      width: 100%;
+      height: 330px;
+      border-radius: 16px;
+      border: 1px solid var(--border);
+      overflow: hidden;
+      background: var(--bg-elev);
+    }
+    @media (min-width: 768px) {
+      .map-box { height: 430px; }
+    }
+    .leaflet-container { background: #0B111E !important; }
+
+    /* Chart */
+    .chart-bars {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 6px;
+      align-items: end;
+      height: 168px;
+      padding-top: 14px;
+    }
+    .chart-col {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 5px;
+    }
+    .chart-bar {
+      width: 100%;
+      max-width: 36px;
+      border-radius: 8px 8px 3px 3px;
+      background: linear-gradient(180deg, #34D399 0%, #059669 100%);
+    }
+
+    /* Modals (Bottom-sheet on Mobile, Centered on Desktop) */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      background: rgba(2, 6, 23, 0.78);
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      padding: 0;
+    }
+    @media (min-width: 640px) {
+      .modal-backdrop {
+        align-items: center;
+        padding: 20px;
+      }
+    }
+    .modal-sheet {
+      width: 100%;
+      max-width: 760px;
+      max-height: 90vh;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 22px 22px 0 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.55);
+    }
+    .modal-sheet.sm { max-width: 560px; }
+    @media (min-width: 640px) {
+      .modal-sheet { border-radius: 22px; }
+    }
+    .modal-head {
+      padding: 14px 16px;
+      background: var(--bg-elev);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .modal-body {
+      padding: 15px 16px calc(22px + env(safe-area-inset-bottom, 0px));
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      flex: 1;
+    }
+    .modal-close {
+      min-width: 40px;
+      height: 40px;
+      border-radius: 12px;
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      color: #E2E8F0;
+      font-size: 16px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+
+    .kv-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12px;
+      padding: 5px 0;
+      border-bottom: 1px dashed rgba(148, 163, 184, 0.12);
+    }
+    .kv-row:last-child { border-bottom: none; }
+    .kv-k { color: var(--muted); flex-shrink: 0; }
+    .kv-v { color: #FFFFFF; font-weight: 700; text-align: right; overflow-wrap: anywhere; }
+
+    .thumb-img {
+      width: 56px;
+      height: 56px;
+      border-radius: 12px;
+      object-fit: cover;
+      border: 1px solid var(--border);
+      flex-shrink: 0;
+      cursor: pointer;
+      background: var(--bg-elev);
+    }
+    .thumb-fallback {
+      width: 56px;
+      height: 56px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--card-2);
+      color: var(--muted);
+      font-size: 10px;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .text-emerald { color: #34D399; }
+    .text-amber { color: #FBBF24; }
+    .text-sky { color: #38BDF8; }
+    .text-orange { color: #FB923C; }
+    .text-rose { color: #FB7185; }
+    .text-muted { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header class="app-header">
+    <div class="container">
+      <div class="header-top">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg width="20" height="20" fill="none" viewBox="0 0 24 24" stroke="#FFFFFF" stroke-width="2.2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+              <path stroke-linecap="round" stroke-linejoin="round" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
+            </svg>
+          </div>
+          <div style="min-width:0;">
+            <div class="brand-title-row">
+              <h1 class="brand-title">Gageh Monitor</h1>
+              <span class="readonly-pill">
+                <svg width="10" height="10" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                </svg>
+                Read-Only
+              </span>
+            </div>
+            <p class="brand-sub truncate" id="last-sync-label">Sinkronisasi langsung Firestore tanpa edit data</p>
+          </div>
+        </div>
+
+        <div class="header-actions">
+          <div id="sync-status-pill" class="sync-pill warn">
+            <span id="sync-status-dot" class="dot warn pulse"></span>
+            <span id="sync-status-text">Memuat...</span>
+          </div>
+          <button type="button" onclick="reconnectListeners()" class="btn-icon" title="Muat ulang data Firestore" aria-label="Muat ulang">
+            <svg width="15" height="15" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="top-tabs-wrap no-scrollbar">
+        <nav id="main-tabs" class="top-tabs"></nav>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-wrap">
+    <div id="conn-error-banner" class="banner banner-err hidden">
+      <span id="conn-error-text" class="wrap-any">Gagal menyinkronkan data Firestore.</span>
+      <button type="button" onclick="reconnectListeners()" class="chip-btn active">Coba Lagi</button>
+    </div>
+
+    <div id="loading-banner" class="banner banner-info">
+      <span id="loading-banner-text">Mengambil data terbaru langsung dari Firestore (gageh-surian)...</span>
+    </div>
+
+    <section id="kpi-strip" class="kpi-grid"></section>
+
+    <section id="tab-content" class="cards-stack"></section>
+  </main>
+
+  <!-- STICKY MOBILE BOTTOM NAVIGATION -->
+  <nav id="mobile-bottom-nav" class="mobile-nav" aria-label="Navigasi Cepat HP"></nav>
+
+  <!-- ORDER DETAIL & READ-ONLY CHAT MODAL -->
+  <div id="modal-order" class="modal-backdrop hidden" onclick="closeOrderModal()">
+    <div class="modal-sheet" onclick="event.stopPropagation()">
+      <div class="modal-head">
+        <div style="min-width:0;">
+          <p style="margin:0; font-size:10px; font-weight:800; text-transform:uppercase; color:#34D399;">Detail Orderan (Read-Only)</p>
+          <h2 id="modal-order-title" class="mono" style="margin:2px 0 0; font-size:14px; font-weight:800; color:#FFF;">-</h2>
+        </div>
+        <button type="button" onclick="closeOrderModal()" class="modal-close" aria-label="Tutup">✕</button>
+      </div>
+      <div id="modal-order-body" class="modal-body custom-scroll"></div>
+    </div>
+  </div>
+
+  <!-- ACCOUNT DETAIL MODAL -->
+  <div id="modal-account" class="modal-backdrop hidden" onclick="closeAccountModal()">
+    <div class="modal-sheet sm" onclick="event.stopPropagation()">
+      <div class="modal-head">
+        <div style="min-width:0;">
+          <p style="margin:0; font-size:10px; font-weight:800; text-transform:uppercase; color:#38BDF8;">Profil Akun (Read-Only)</p>
+          <h2 id="modal-account-title" style="margin:2px 0 0; font-size:14px; font-weight:800; color:#FFF;" class="truncate">-</h2>
+        </div>
+        <button type="button" onclick="closeAccountModal()" class="modal-close" aria-label="Tutup">✕</button>
+      </div>
+      <div id="modal-account-body" class="modal-body custom-scroll"></div>
+    </div>
+  </div>
+
+  <!-- IMAGE LIGHTBOX -->
+  <div id="modal-image" class="modal-backdrop hidden" style="z-index:70; align-items:center; padding:16px;" onclick="closeImageModal()">
+    <div style="width:100%; max-width:680px; display:flex; flex-direction:column; gap:10px;" onclick="event.stopPropagation()">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+        <p id="modal-image-title" class="truncate" style="margin:0; font-size:12px; font-weight:700; color:#E2E8F0;">Pratinjau Gambar</p>
+        <button type="button" onclick="closeImageModal()" class="chip-btn">Tutup</button>
+      </div>
+      <img id="modal-image-src" src="" alt="Pratinjau" style="max-height:80vh; width:100%; object-fit:contain; border-radius:16px; border:1px solid #334155; background:#0B111E;" />
+    </div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // GAGEH SURIAN — ADMIN MONITOR (100% READ-ONLY REALTIME + REST FALLBACK)
+    // Halaman ini TIDAK memiliki aksi tulis/ubah/hapus data ke Firestore sama sekali.
+    // =========================================================================
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyDUj0vSZPUZJ7-4RVCsWk6m-770kBd6iHc",
+      authDomain: "gageh-surian.firebaseapp.com",
+      projectId: "gageh-surian",
+      storageBucket: "gageh-surian.firebasestorage.app",
+      messagingSenderId: "156906661043",
+      appId: "1:156906661043:web:af2e3d561edca735487cc6"
+    };
+
+    const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents`;
+
+    let fbApp = null;
+    let fbAuth = null;
+    let fbDb = null;
+
+    function initFirebaseSdk() {
+      if (fbDb) return true;
+      if (typeof firebase === "undefined") return false;
+      try {
+        fbApp = firebase.apps && firebase.apps.length ? firebase.app() : firebase.initializeApp(firebaseConfig);
+        try { fbAuth = firebase.auth(); } catch (_) { fbAuth = null; }
+        fbDb = firebase.firestore();
+        try {
+          fbDb.settings({ experimentalAutoDetectLongPolling: true, merge: true });
+        } catch (_) {}
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    const state = {
+      activeTab: "overview",
+      drivers: [],
+      passengers: [],
+      merchants: [],
+      accountLocations: [],
+      orders: [],
+      topups: [],
+      csReports: [],
+      foodMenus: [],
+      foodConfig: null,
+      filters: {
+        monitoring: "all_recent",
+        monitoringKw: "",
+        foodSub: "tracking",
+        foodStage: "all",
+        foodKw: "",
+        ordersStatus: "all",
+        ordersKw: "",
+        accountsRole: "all",
+        accountsStatus: "all",
+        accountsKw: "",
+        topupsStatus: "all",
+        topupsKw: "",
+        csStatus: "all",
+        csKw: "",
+        mapRole: "all",
+        mapOnline: "all",
+        mapKw: ""
+      },
+      selectedOrderId: null,
+      selectedOrderChat: [],
+      selectedOrderChatLoading: false,
+      selectedAccountKey: null,
+      initialLoading: true,
+      sdkConnected: false,
+      restHydrated: false,
+      lastSyncAt: 0,
+      syncMode: "Memuat...",
+      syncError: "",
+      quotaCooldownUntil: 0,
+      nowMs: Date.now()
+    };
+
+    let unsubscribers = [];
+    let unsubOrderChat = null;
+    let restPollTimer = null;
+    let leafletMap = null;
+    let leafletLayer = null;
+    let selectedMapKey = null;
+
+    const TABS = [
+      { id: "overview", label: "Ringkasan", short: "Ringkas" },
+      { id: "monitoring", label: "Order Live", short: "Order" },
+      { id: "food", label: "Gageh Food", short: "Food" },
+      { id: "orders", label: "Semua Order", short: "Riwayat" },
+      { id: "locations", label: "Peta GPS", short: "Peta" },
+      { id: "accounts", label: "Akun & Toko", short: "Akun" },
+      { id: "topups", label: "Top Up", short: "TopUp" },
+      { id: "cs", label: "Laporan CS", short: "CS" },
+      { id: "analytics", label: "Analitik", short: "Analitik" }
+    ];
+
+    function esc(v) {
+      return String(v ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function fmtRp(n) {
+      const val = Math.round(Number(n) || 0);
+      return val.toLocaleString("id-ID");
+    }
+
+    function fmtTime(ts) {
+      const n = Number(ts || 0);
+      if (!n) return "-";
+      return new Date(n).toLocaleString("id-ID", {
+        day: "2-digit",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit"
+      });
+    }
+
+    function fmtRelative(ts) {
+      const n = Number(ts || 0);
+      if (!n) return "-";
+      const sec = Math.max(0, Math.floor((state.nowMs - n) / 1000));
+      if (sec < 60) return `${sec}d lalu`;
+      const min = Math.floor(sec / 60);
+      if (min < 60) return `${min}m lalu`;
+      const hr = Math.floor(min / 60);
+      if (hr < 24) return `${hr}j ${min % 60}m lalu`;
+      return fmtTime(n);
+    }
+
+    function isSafeImg(src) {
+      const s = String(src || "").trim();
+      return s.startsWith("https://") || s.startsWith("http://") || s.startsWith("data:image/");
+    }
+
+    function isCoord(lat, lng) {
+      const a = Number(lat), b = Number(lng);
+      return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a) >= 0.0001 && Math.abs(b) >= 0.0001 && a >= -90 && a <= 90 && b >= -180 && b <= 180;
+    }
+
+    function calcDistKm(la1, ln1, la2, ln2) {
+      if (!isCoord(la1, ln1) || !isCoord(la2, ln2)) return null;
+      const R = 6371;
+      const dLa = (Number(la2) - Number(la1)) * Math.PI / 180;
+      const dLn = (Number(ln2) - Number(ln1)) * Math.PI / 180;
+      const s1 = Math.sin(dLa / 2), s2 = Math.sin(dLn / 2);
+      const av = s1 * s1 + Math.cos(Number(la1) * Math.PI / 180) * Math.cos(Number(la2) * Math.PI / 180) * s2 * s2;
+      return 2 * R * Math.atan2(Math.sqrt(av), Math.sqrt(1 - av));
+    }
+
+    function fmtDist(km) {
+      if (km === null) return "-";
+      return km < 1 ? `${Math.max(10, Math.round(km * 1000))} m` : `${km.toFixed(2)} km`;
+    }
+
+    function isFoodOrder(o) {
+      return Boolean(o?.isFoodOrder) || String(o?.serviceType || "").trim().toLowerCase() === "food";
+    }
+
+    function isSuspended(acc) {
+      if (!acc) return false;
+      const st = String(acc.status || "").trim().toLowerCase();
+      return Boolean(acc.isSuspended || acc.suspended || acc.suspendedByAdmin || st === "suspended" || st === "suspend" || String(acc.server || "").toUpperCase() === "SUSPEND");
+    }
+
+    function isDeleted(acc) {
+      return Boolean(acc?.deletedByAdmin) || String(acc?.status || "").trim().toLowerCase() === "deleted";
+    }
+
+    // ---------- FIRESTORE REST VALUE DECODER (READ-ONLY FALLBACK) ----------
+    function decodeRestVal(val) {
+      if (!val || typeof val !== "object") return null;
+      if ("stringValue" in val) return val.stringValue;
+      if ("integerValue" in val) return Number(val.integerValue);
+      if ("doubleValue" in val) return Number(val.doubleValue);
+      if ("booleanValue" in val) return Boolean(val.booleanValue);
+      if ("nullValue" in val) return null;
+      if ("timestampValue" in val) return Date.parse(val.timestampValue) || 0;
+      if ("arrayValue" in val) {
+        const arr = val.arrayValue && Array.isArray(val.arrayValue.values) ? val.arrayValue.values : [];
+        return arr.map(decodeRestVal);
+      }
+      if ("mapValue" in val) {
+        const fields = val.mapValue && val.mapValue.fields ? val.mapValue.fields : {};
+        const out = {};
+        Object.keys(fields).forEach((k) => { out[k] = decodeRestVal(fields[k]); });
+        return out;
+      }
+      return null;
+    }
+
+    function decodeRestDoc(doc) {
+      if (!doc || !doc.name) return null;
+      const docId = doc.name.split("/").pop();
+      const out = { docId };
+      const fields = doc.fields || {};
+      Object.keys(fields).forEach((k) => { out[k] = decodeRestVal(fields[k]); });
+      return out;
+    }
+
+    const LIGHT_MON_FIELDS = {
+      drivers: ["id","name","wa","plat","vehicle","balance","isOnline","server","lat","lng","kecamatan","currentLocation","createdAt","lastSeen","activationStatus","isActivated","isSuspended","status","deletedByAdmin"],
+      merchants: ["id","merchantName","storeName","name","ownerName","wa","balance","isOnline","server","lat","lng","kecamatan","currentLocation","activationStatus","isActivated","isSuspended","status","deletedByAdmin","createdAt","lastSeen"],
+      orders: ["trxId","status","foodStatus","serviceType","isFoodOrder","paxId","paxName","paxWa","driverId","driverName","driverPlat","merchantId","merchantName","pickup","destination","fare","shippingFee","foodSubtotal","totalBuyerPay","server","createdAt","acceptedAt","arrivedAt","completedAt","cancelledAt","cancelledBy"],
+      topups: ["trxId","driverId","driverName","merchantId","merchantName","accountId","accountName","amount","status","bankTarget","createdAt","approvedAt","rejectedAt","accountRole"],
+      food_menus: ["id","name","merchantId","merchantName","price","category","stock","isAvailable","approvalStatus","createdAt","updatedAt","deletedByAdmin"]
+    };
+
+    async function fetchRestCollection(colPath, maxPages = 1, pageSize = 80) {
+      if (state.quotaCooldownUntil && Date.now() < state.quotaCooldownUntil) {
+        const err = new Error("HTTP 429 (Kuota harian Firestore penuh)");
+        err.httpStatus = 429;
+        throw err;
+      }
+      const results = [];
+      let pageToken = "";
+      const fp = LIGHT_MON_FIELDS[colPath] || null;
+      const maskQs = fp ? fp.map((f) => `&mask.fieldPaths=${encodeURIComponent(f)}`).join("") : "";
+      for (let p = 0; p < maxPages; p++) {
+        let url = `${FIRESTORE_REST_BASE}/${colPath}?pageSize=${pageSize}&key=${encodeURIComponent(firebaseConfig.apiKey)}${maskQs}`;
+        if (pageToken) url += `&pageToken=${encodeURIComponent(pageToken)}`;
+        const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 9000) : null;
+        try {
+          const resp = await fetch(url, ctrl ? { signal: ctrl.signal } : undefined);
+          if (timer) clearTimeout(timer);
+          if (resp.status === 429) {
+            state.quotaCooldownUntil = Date.now() + 120000;
+            const qErr = new Error("HTTP 429: Kuota baca harian Firebase penuh (RESOURCE_EXHAUSTED).");
+            qErr.httpStatus = 429;
+            throw qErr;
+          }
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const data = await resp.json();
+          if (Array.isArray(data.documents)) {
+            data.documents.forEach((doc) => {
+              const decoded = decodeRestDoc(doc);
+              if (decoded) results.push(decoded);
+            });
+          }
+          if (!data.nextPageToken) break;
+          pageToken = data.nextPageToken;
+        } catch (err) {
+          if (timer) clearTimeout(timer);
+          throw err;
+        }
+      }
+      return results;
+    }
+
+    async function fetchRestDoc(docPath) {
+      if (state.quotaCooldownUntil && Date.now() < state.quotaCooldownUntil) return null;
+      const url = `${FIRESTORE_REST_BASE}/${docPath}?key=${encodeURIComponent(firebaseConfig.apiKey)}`;
+      const resp = await fetch(url);
+      if (resp.status === 429) {
+        state.quotaCooldownUntil = Date.now() + 120000;
+        return null;
+      }
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      return decodeRestDoc(data);
+    }
+
+    async function hydrateViaRest(silent = false) {
+      if (state.quotaCooldownUntil && Date.now() < state.quotaCooldownUntil) return false;
+      try {
+        const [drivers, passengers, merchants, locs, orders, topups, cs, menus, foodCfg] = await Promise.all([
+          fetchRestCollection("drivers", 1, 70),
+          fetchRestCollection("passengers", 1, 80),
+          fetchRestCollection("merchants", 1, 45),
+          fetchRestCollection("account_locations", 1, 80),
+          fetchRestCollection("orders", 1, 70),
+          fetchRestCollection("topups", 1, 40),
+          fetchRestCollection("cs_reports", 1, 40),
+          fetchRestCollection("food_menus", 1, 60).catch(() => []),
+          fetchRestDoc("app_config/food_config").catch(() => null)
+        ]);
+        state.drivers = drivers.sort((a, b) => Number(b.lastSeen || b.createdAt || 0) - Number(a.lastSeen || a.createdAt || 0));
+        state.passengers = passengers.sort((a, b) => Number(b.lastSeen || b.createdAt || 0) - Number(a.lastSeen || a.createdAt || 0));
+        state.merchants = merchants.sort((a, b) => Number(b.lastSeen || b.createdAt || 0) - Number(a.lastSeen || a.createdAt || 0));
+        state.accountLocations = locs;
+        state.orders = orders.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+        state.topups = topups.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+        state.csReports = cs.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+        if (menus.length || !state.foodMenus.length) {
+          state.foodMenus = menus.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+        }
+        if (foodCfg) state.foodConfig = foodCfg;
+
+        state.restHydrated = true;
+        state.initialLoading = false;
+        state.lastSyncAt = Date.now();
+        state.syncError = "";
+        if (!state.sdkConnected) state.syncMode = "Sync REST";
+        updateSyncBanner();
+        renderAll();
+        return true;
+      } catch (err) {
+        const isQuota = Number(err?.httpStatus) === 429 || /429|quota|resource_exhausted/i.test(String(err?.message || ""));
+        if (isQuota) {
+          state.quotaCooldownUntil = Date.now() + 120000;
+          state.initialLoading = false;
+          state.syncError = "Batas kuota harian Firebase (Spark 50rb baca/hari) sedang penuh (HTTP 429). Tunggu reset tiap 14:00 WIB atau upgrade ke Blaze.";
+          updateSyncBanner();
+          renderAll();
+        } else if (!silent && !state.sdkConnected && !state.restHydrated) {
+          state.initialLoading = false;
+          state.syncError = `Gagal memuat data Firestore: ${err?.message || "Periksa koneksi internet Anda."}`;
+          updateSyncBanner();
+          renderAll();
+        }
+        return false;
+      }
+    }
+
+    function getOrderStatusBadge(status) {
+      const s = String(status || "").toLowerCase();
+      const map = {
+        searching: "b-amber",
+        accepted: "b-sky",
+        arrived: "b-purple",
+        completed: "b-emerald",
+        cancelled: "b-rose",
+        no_driver: "b-slate"
+      };
+      return `<span class="badge ${map[s] || "b-slate"}">${esc(s || "-")}</span>`;
+    }
+
+    function getFoodPayCountdown(o) {
+      const st = String(o?.status || "");
+      const fs = String(o?.foodStatus || "");
+      const waiting = ["accepted", "arrived"].includes(st) && fs === "waiting_payment" && !o?.buyerPaymentProofUrl && !o?.foodPaymentSubmittedAt && !o?.adminVerifiedAt;
+      if (!waiting) return { waiting: false, remMs: 0, expired: false, mmss: "00:00" };
+      const explicit = Number(o?.foodPaymentDeadlineAt || 0);
+      const baseTs = Number(o?.foodDriverFoundAt || o?.acceptedAt || o?.offerSentAt || o?.createdAt || 0);
+      const deadline = explicit > 0 ? explicit : (baseTs > 0 ? baseTs + 300000 : 0);
+      if (!deadline) return { waiting: false, remMs: 0, expired: false, mmss: "00:00" };
+      const remMs = Math.max(0, deadline - state.nowMs);
+      const sec = Math.ceil(remMs / 1000);
+      const mmss = `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
+      return { waiting: true, remMs, expired: remMs <= 0, mmss };
+    }
+
+    function getFoodStageInfo(o) {
+      const st = String(o?.status || "");
+      const fs = String(o?.foodStatus || "");
+      const isTimeout = fs === "cancelled_payment_timeout" || o?.cancelledBy === "system_payment_timeout" || o?.cancelledBy === "admin_payment_timeout";
+      if (st === "cancelled" || fs === "cancelled" || fs === "cancelled_payment_timeout") {
+        return { key: "cancelled", label: isTimeout ? "Batal Otomatis (Timeout 5m)" : "Dibatalkan", step: 0, cls: "b-rose" };
+      }
+      if (st === "no_driver") return { key: "no_driver", label: "Tidak Ada Driver", step: 0, cls: "b-slate" };
+      if (st === "completed" || Boolean(o?.foodBuyerConfirmedAt)) return { key: "completed", label: "Selesai Diterima", step: 7, cls: "b-emerald" };
+      if (fs === "arrived" || Boolean(o?.foodArrivedAt)) return { key: "arrived", label: "Sampai di Pembeli", step: 6, cls: "b-emerald" };
+      if (fs === "courier_delivering" || fs === "handed_to_courier" || Boolean(o?.merchantHandedOverAt)) return { key: "delivering", label: "Diantar Kurir", step: 5, cls: "b-purple" };
+      if (fs === "admin_approved_preparing" || fs === "merchant_preparing" || Boolean(o?.adminVerifiedAt)) {
+        return { key: "preparing", label: o?.merchantPreparedAt ? "Siap Diambil Driver" : "Merchant Memasak", step: 4, cls: "b-amber" };
+      }
+      if (fs === "waiting_admin_verification" || Boolean(o?.buyerPaymentProofUrl) || Boolean(o?.foodPaymentSubmittedAt)) {
+        return { key: "verify", label: "Cek Bukti Bayar Admin", step: 3, cls: "b-orange" };
+      }
+      if (["accepted", "arrived"].includes(st)) return { key: "waiting_payment", label: "Menunggu Bayar QRIS", step: 2, cls: "b-sky" };
+      return { key: "searching", label: "Cari Driver Terdekat", step: 1, cls: "b-amber" };
+    }
+
+    function getAllAccounts() {
+      const list = [];
+      state.drivers.forEach((d) => {
+        if (!isDeleted(d)) list.push({ ...d, role: "driver", key: `driver:${d.docId || d.id}` });
+      });
+      state.passengers.forEach((p) => {
+        if (!isDeleted(p)) list.push({ ...p, role: "passenger", key: `passenger:${p.docId || p.id}` });
+      });
+      state.merchants.forEach((m) => {
+        if (!isDeleted(m)) list.push({ ...m, role: "merchant", name: m.merchantName || m.storeName || m.name || "Merchant", key: `merchant:${m.docId || m.id}` });
+      });
+      return list.sort((a, b) => Number(b.lastSeen || b.createdAt || 0) - Number(a.lastSeen || a.createdAt || 0));
+    }
+
+    function updateSyncBanner() {
+      const pill = document.getElementById("sync-status-pill");
+      const dot = document.getElementById("sync-status-dot");
+      const text = document.getElementById("sync-status-text");
+      const last = document.getElementById("last-sync-label");
+      const errBanner = document.getElementById("conn-error-banner");
+      const errText = document.getElementById("conn-error-text");
+      const loadBanner = document.getElementById("loading-banner");
+
+      if (loadBanner) {
+        if (state.initialLoading && !state.restHydrated && !state.sdkConnected) {
+          loadBanner.classList.remove("hidden");
+        } else {
+          loadBanner.classList.add("hidden");
+        }
+      }
+
+      if (state.syncError && !state.restHydrated && !state.sdkConnected) {
+        if (errBanner) errBanner.classList.remove("hidden");
+        if (errText) errText.innerText = state.syncError;
+        if (pill) pill.className = "sync-pill err";
+        if (dot) dot.className = "dot err";
+        if (text) text.innerText = "Terputus";
+      } else {
+        if (errBanner) errBanner.classList.add("hidden");
+        if (state.sdkConnected) {
+          if (pill) pill.className = "sync-pill";
+          if (dot) dot.className = "dot pulse";
+          if (text) text.innerText = "Live Realtime";
+        } else if (state.restHydrated) {
+          if (pill) pill.className = "sync-pill warn";
+          if (dot) dot.className = "dot warn pulse";
+          if (text) text.innerText = "Auto-Sync";
+        } else {
+          if (pill) pill.className = "sync-pill warn";
+          if (dot) dot.className = "dot warn pulse";
+          if (text) text.innerText = "Memuat...";
+        }
+      }
+
+      if (last) {
+        if (state.lastSyncAt) {
+          const modeLabel = state.sdkConnected ? "Realtime Firestore" : "Sinkronisasi Otomatis";
+          last.innerText = `${modeLabel} • Update ${new Date(state.lastSyncAt).toLocaleTimeString("id-ID")} • Read-Only`;
+        } else {
+          last.innerText = "Pemantauan langsung Firestore tanpa edit data";
+        }
+      }
+    }
+
+    function detachListeners() {
+      unsubscribers.forEach((fn) => { try { fn(); } catch (_) {} });
+      unsubscribers = [];
+    }
+
+    function ensureRestFallbackTimer() {
+      if (restPollTimer) return;
+      restPollTimer = setInterval(() => {
+        if (document.visibilityState === "hidden") return;
+        if (state.quotaCooldownUntil && Date.now() < state.quotaCooldownUntil) return;
+        // Poll via REST ONLY when real-time SDK onSnapshot has not connected
+        if (!state.sdkConnected) {
+          hydrateViaRest(true);
+        }
+      }, 30000);
+    }
+
+    function startRealtimeListeners() {
+      detachListeners();
+      if (!initFirebaseSdk() || !fbDb) {
+        ensureRestFallbackTimer();
+        return;
+      }
+
+      const markLive = () => {
+        state.sdkConnected = true;
+        state.initialLoading = false;
+        state.lastSyncAt = Date.now();
+        state.syncError = "";
+        updateSyncBanner();
+        renderAll();
+      };
+      const onErr = (err) => {
+        if (!state.restHydrated) {
+          state.syncError = err?.message ? `Firestore: ${err.message}` : "Koneksi realtime tertunda.";
+        }
+        updateSyncBanner();
+      };
+
+      try {
+        unsubscribers.push(fbDb.collection("drivers").onSnapshot((snap) => {
+          state.drivers = snap.docs.map((d) => ({ docId: d.id, ...d.data() }))
+            .sort((a, b) => Number(b.lastSeen || b.createdAt || 0) - Number(a.lastSeen || a.createdAt || 0));
+          markLive();
+        }, onErr));
+
+        unsubscribers.push(fbDb.collection("passengers").onSnapshot((snap) => {
+          state.passengers = snap.docs.map((d) => ({ docId: d.id, ...d.data() }))
+            .sort((a, b) => Number(b.lastSeen || b.createdAt || 0) - Number(a.lastSeen || a.createdAt || 0));
+          markLive();
+        }, onErr));
+
+        unsubscribers.push(fbDb.collection("merchants").onSnapshot((snap) => {
+          state.merchants = snap.docs.map((d) => ({ docId: d.id, ...d.data() }))
+            .sort((a, b) => Number(b.lastSeen || b.createdAt || 0) - Number(a.lastSeen || a.createdAt || 0));
+          markLive();
+        }, onErr));
+
+        unsubscribers.push(fbDb.collection("account_locations").onSnapshot((snap) => {
+          state.accountLocations = snap.docs.map((d) => ({ docId: d.id, ...d.data() }));
+          markLive();
+        }, onErr));
+
+        unsubscribers.push(fbDb.collection("orders").orderBy("createdAt", "desc").limit(200).onSnapshot((snap) => {
+          const list = snap.docs.map((d) => ({ docId: d.id, ...d.data() }))
+            .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+          if (list.length > 0 || !state.orders.length) state.orders = list;
+          markLive();
+        }, onErr));
+
+        unsubscribers.push(fbDb.collection("topups").orderBy("createdAt", "desc").limit(100).onSnapshot((snap) => {
+          const list = snap.docs.map((d) => ({ docId: d.id, ...d.data() }))
+            .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+          if (list.length > 0 || !state.topups.length) state.topups = list;
+          markLive();
+        }, onErr));
+
+        unsubscribers.push(fbDb.collection("cs_reports").orderBy("createdAt", "desc").limit(80).onSnapshot((snap) => {
+          state.csReports = snap.docs.map((d) => ({ docId: d.id, ...d.data() }))
+            .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+          markLive();
+        }, onErr));
+
+        unsubscribers.push(fbDb.collection("food_menus").onSnapshot((snap) => {
+          state.foodMenus = snap.docs.map((d) => ({ docId: d.id, ...d.data() }))
+            .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+          markLive();
+        }, () => {}));
+
+        unsubscribers.push(fbDb.collection("app_config").doc("food_config").onSnapshot((snap) => {
+          state.foodConfig = snap.exists ? { docId: snap.id, ...snap.data() } : null;
+          markLive();
+        }, () => {}));
+      } catch (e) {
+        onErr(e);
+      }
+
+      ensureRestFallbackTimer();
+    }
+
+    window.reconnectListeners = async () => {
+      state.initialLoading = true;
+      state.syncError = "";
+      updateSyncBanner();
+      await hydrateViaRest(false);
+      startRealtimeListeners();
+    };
+
+    window.setActiveTab = (tabId) => {
+      state.activeTab = tabId;
+      if (tabId !== "locations" && leafletMap) {
+        try { leafletMap.remove(); } catch (_) {}
+        leafletMap = null;
+        leafletLayer = null;
+      }
+      renderAll();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    };
+
+    window.setFilter = (key, val) => {
+      state.filters[key] = val;
+      renderTabContent();
+      if (state.activeTab === "locations") renderLeafletMarkers();
+    };
+
+    window.onSearchInput = (key, el) => {
+      const pos = el.selectionStart;
+      state.filters[key] = el.value;
+      renderTabContent({ preserveInputId: el.id, caretPos: pos });
+      if (state.activeTab === "locations") renderLeafletMarkers();
+    };
+
+    function renderTabs() {
+      const nav = document.getElementById("main-tabs");
+      const mob = document.getElementById("mobile-bottom-nav");
+      const activeOrdersCnt = state.orders.filter((o) => ["searching", "accepted", "arrived"].includes(o.status)).length;
+      const activeFoodCnt = state.orders.filter((o) => isFoodOrder(o) && !["completed", "cancelled", "no_driver"].includes(o.status)).length;
+      const pendingTopupCnt = state.topups.filter((t) => t.status === "pending").length;
+      const openCsCnt = state.csReports.filter((c) => (c.status || "open") !== "resolved").length;
+
+      const badgeMap = {
+        monitoring: activeOrdersCnt,
+        food: activeFoodCnt,
+        topups: pendingTopupCnt,
+        cs: openCsCnt
+      };
+
+      if (nav) {
+        nav.innerHTML = TABS.map((t) => {
+          const active = state.activeTab === t.id;
+          const badge = badgeMap[t.id] || 0;
+          return `
+            <button type="button" onclick="setActiveTab('${t.id}')" class="tab-btn ${active ? "active" : ""}">
+              <span>${esc(t.label)}</span>
+              ${badge > 0 ? `<span class="tab-badge">${badge}</span>` : ""}
+            </button>
+          `;
+        }).join("");
+      }
+
+      if (mob) {
+        const mobItems = [
+          {
+            id: "overview", label: "Ringkas", badge: 0,
+            icon: `<svg width="19" height="19" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"/></svg>`
+          },
+          {
+            id: "monitoring", label: "Order", badge: activeOrdersCnt,
+            icon: `<svg width="19" height="19" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"/></svg>`
+          },
+          {
+            id: "food", label: "Food", badge: activeFoodCnt,
+            icon: `<svg width="19" height="19" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6m0 0v6m0-6h6m-6 0H6"/></svg>`
+          },
+          {
+            id: "locations", label: "Peta GPS", badge: 0,
+            icon: `<svg width="19" height="19" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"/><path stroke-linecap="round" stroke-linejoin="round" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z"/></svg>`
+          },
+          {
+            id: "accounts", label: "Akun", badge: 0,
+            icon: `<svg width="19" height="19" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z"/></svg>`
+          }
+        ];
+        mob.innerHTML = mobItems.map((it) => `
+          <button type="button" onclick="setActiveTab('${it.id}')" class="mob-nav-btn ${state.activeTab === it.id ? "active" : ""}">
+            ${it.badge > 0 ? `<span class="mob-nav-badge">${it.badge}</span>` : ""}
+            ${it.icon}
+            <span>${it.label}</span>
+          </button>
+        `).join("");
+      }
+    }
+
+    function renderKpiStrip() {
+      const el = document.getElementById("kpi-strip");
+      if (!el) return;
+      const drvOnline = state.drivers.filter((d) => !isDeleted(d) && !isSuspended(d) && d.isOnline).length;
+      const drvTotal = state.drivers.filter((d) => !isDeleted(d)).length;
+      const merchOnline = state.merchants.filter((m) => !isDeleted(m) && !isSuspended(m) && m.isOnline).length;
+      const merchTotal = state.merchants.filter((m) => !isDeleted(m)).length;
+      const activeOrders = state.orders.filter((o) => ["searching", "accepted", "arrived"].includes(o.status)).length;
+      const completedOrders = state.orders.filter((o) => o.status === "completed").length;
+      const foodActive = state.orders.filter((o) => isFoodOrder(o) && !["completed", "cancelled", "no_driver"].includes(o.status)).length;
+      const topupPending = state.topups.filter((t) => t.status === "pending").length;
+      const csOpen = state.csReports.filter((c) => (c.status || "open") !== "resolved").length;
+
+      el.innerHTML = `
+        <button type="button" onclick="setActiveTab('accounts')" class="kpi-card">
+          <span class="kpi-label text-emerald">Driver &amp; Merchant Online</span>
+          <span class="kpi-val">${drvOnline} <span style="font-size:12px; font-weight:600; color:var(--muted);">/ ${drvTotal} Drv</span></span>
+          <span class="kpi-sub">${merchOnline} / ${merchTotal} Merchant buka</span>
+        </button>
+        <button type="button" onclick="setActiveTab('monitoring')" class="kpi-card">
+          <span class="kpi-label text-sky">Order Aktif / Terpantau</span>
+          <span class="kpi-val">${activeOrders} <span style="font-size:12px; font-weight:600; color:var(--muted);">/ ${state.orders.length}</span></span>
+          <span class="kpi-sub">${completedOrders} order selesai</span>
+        </button>
+        <button type="button" onclick="setActiveTab('food')" class="kpi-card">
+          <span class="kpi-label text-orange">Gageh Food</span>
+          <span class="kpi-val">${foodActive} <span style="font-size:12px; font-weight:600; color:var(--muted);">Aktif</span></span>
+          <span class="kpi-sub">${state.foodMenus.length} menu • ${state.foodConfig?.isOnline === false ? "TUTUP" : "BUKA"}</span>
+        </button>
+        <button type="button" onclick="setActiveTab('topups')" class="kpi-card">
+          <span class="kpi-label text-amber">Top Up &amp; CS</span>
+          <span class="kpi-val">${topupPending} <span style="font-size:12px; font-weight:600; color:var(--muted);">Pending</span></span>
+          <span class="kpi-sub">${state.topups.length} top up • ${csOpen} CS aktif</span>
+        </button>
+      `;
+    }
+
+    function renderOrderCard(o) {
+      const trx = o.trxId || o.docId || "-";
+      const isFood = isFoodOrder(o);
+      const foodInfo = isFood ? getFoodStageInfo(o) : null;
+      const payCd = isFood ? getFoodPayCountdown(o) : { waiting: false };
+      const drvOnline = state.drivers.find((d) => (d.id || d.docId) === o.driverId);
+
+      let searchCountdownHtml = "";
+      if (o.status === "searching") {
+        const sentAt = Number(o.offerSentAt || o.createdAt || 0);
+        const remSec = Math.max(0, 60 - Math.floor((state.nowMs - sentAt) / 1000));
+        searchCountdownHtml = `<span class="badge b-amber mono">Tawaran ${remSec}d</span>`;
+      }
+
+      return `
+        <div onclick="openOrderModal('${esc(trx)}')" class="item-card">
+          <div class="card-top">
+            <div class="badges-wrap">
+              <span class="mono" style="font-size:12px; font-weight:800; color:#FFF;">${esc(trx)}</span>
+              <span class="badge b-slate">${esc(o.serviceType || "Bike")}</span>
+              ${getOrderStatusBadge(o.status)}
+              ${searchCountdownHtml}
+              ${foodInfo ? `<span class="badge ${foodInfo.cls}">${esc(foodInfo.label)}</span>` : ""}
+              ${payCd.waiting ? `<span class="badge b-rose mono">QRIS: ${payCd.mmss}</span>` : ""}
+            </div>
+            <div class="price-col">
+              <p class="price-main">Rp ${fmtRp(o.totalBuyerPay || o.fare || 0)}</p>
+              <p class="price-time">${fmtTime(o.createdAt)}</p>
+            </div>
+          </div>
+
+          <div class="sub-grid-2">
+            <div class="info-box">
+              <span class="info-k">Penumpang &amp; Rute</span>
+              <span class="info-v wrap-any">${esc(o.paxName || "-")} <span class="mono text-muted" style="font-size:10.5px; font-weight:500;">(${esc(o.paxId || "-")})</span></span>
+              <span class="info-line wrap-any"><strong class="text-emerald">Jemput:</strong> ${esc(o.pickup || o.merchantName || "-")}</span>
+              <span class="info-line wrap-any"><strong class="text-amber">Tujuan:</strong> ${esc(o.destination || "-")}</span>
+            </div>
+            <div class="info-box">
+              <span class="info-k">Driver ${isFood ? "&amp; Merchant" : "Bertugas"}</span>
+              <span class="info-v wrap-any">${esc(o.driverName || (o.targetDriverName ? `Ditawarkan: ${o.targetDriverName}` : "Belum ada driver"))}${o.driverPlat ? ` <span class="mono text-sky" style="font-size:10.5px;">· ${esc(o.driverPlat)}</span>` : ""}</span>
+              ${isFood ? `<span class="info-line text-orange wrap-any">Merchant: ${esc(o.merchantName || o.merchantId || "-")}</span>` : ""}
+              <span class="info-line text-muted wrap-any">
+                ${drvOnline ? (drvOnline.isOnline ? "Driver saat ini ONLINE" : "Driver saat ini OFFLINE") : `Server ${esc(o.server || "-")}`}
+                ${o.cancelReason ? ` · ${esc(o.cancelReason)}` : ""}
+              </span>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderOverviewTab() {
+      const onlineDrivers = state.drivers.filter((d) => !isDeleted(d) && !isSuspended(d) && d.isOnline);
+      const onlineMerchants = state.merchants.filter((m) => !isDeleted(m) && !isSuspended(m) && m.isOnline);
+      const activeOrders = state.orders.filter((o) => ["searching", "accepted", "arrived"].includes(o.status));
+      const latestOrders = state.orders.slice(0, 8);
+
+      return `
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">Driver &amp; Merchant Online Saat Ini (${onlineDrivers.length + onlineMerchants.length})</h2>
+              <p class="panel-desc">Geser ke samping di HP untuk lihat akun yang sedang aktif. Ketuk untuk detail.</p>
+            </div>
+            <button type="button" onclick="setActiveTab('accounts')" class="chip-btn">Semua (${getAllAccounts().length}) →</button>
+          </div>
+          ${(onlineDrivers.length || onlineMerchants.length) ? `
+            <div class="h-strip no-scrollbar">
+              ${onlineDrivers.map((d) => `
+                <button type="button" onclick="openAccountModal('driver:${esc(d.docId || d.id)}')" class="mini-card">
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">
+                    <span class="badge b-emerald">DRIVER</span>
+                    <span class="mono text-emerald" style="font-size:11px; font-weight:800;">Rp ${fmtRp(d.balance || 0)}</span>
+                  </div>
+                  <span class="truncate" style="font-size:13px; font-weight:800; color:#FFF; margin-top:2px;">${esc(d.name || "-")}</span>
+                  <span class="truncate text-muted" style="font-size:11px;">${esc(d.plat || d.id || "-")} · ${esc(d.kecamatan || "Surian")}</span>
+                  <span class="text-muted" style="font-size:10px;">Aktif ${fmtRelative(d.lastSeen || d.createdAt)}</span>
+                </button>
+              `).join("")}
+              ${onlineMerchants.map((m) => `
+                <button type="button" onclick="openAccountModal('merchant:${esc(m.docId || m.id)}')" class="mini-card">
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">
+                    <span class="badge b-orange">MERCHANT</span>
+                    <span class="mono text-emerald" style="font-size:11px; font-weight:800;">Rp ${fmtRp(m.balance || 0)}</span>
+                  </div>
+                  <span class="truncate" style="font-size:13px; font-weight:800; color:#FFF; margin-top:2px;">${esc(m.merchantName || m.storeName || m.name || "-")}</span>
+                  <span class="truncate text-muted" style="font-size:11px;">${esc(m.ownerName || m.id || "-")}</span>
+                  <span class="text-muted" style="font-size:10px;">Aktif ${fmtRelative(m.lastSeen || m.createdAt)}</span>
+                </button>
+              `).join("")}
+            </div>
+          ` : `<div class="empty-box">Belum ada driver atau merchant yang sedang online.</div>`}
+        </div>
+
+        ${activeOrders.length ? `
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Orderan Sedang Berjalan (${activeOrders.length})</h2>
+                <p class="panel-desc">Ketuk kartu order untuk melihat rute dan chat live secara read-only.</p>
+              </div>
+              <button type="button" onclick="setActiveTab('monitoring')" class="chip-btn active">Pantau Semua</button>
+            </div>
+            <div class="cards-stack">${activeOrders.map(renderOrderCard).join("")}</div>
+          </div>
+        ` : ""}
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">Transaksi Order Terbaru (${state.orders.length} terekam)</h2>
+              <p class="panel-desc">Menampilkan order terbaru langsung dari Firestore.</p>
+            </div>
+            <button type="button" onclick="setActiveTab('orders')" class="chip-btn">Lihat Semua →</button>
+          </div>
+          <div class="cards-stack">
+            ${latestOrders.length ? latestOrders.map(renderOrderCard).join("") : `<div class="empty-box">Belum ada transaksi order di database.</div>`}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderMonitoringTab() {
+      const f = state.filters.monitoring;
+      const kw = state.filters.monitoringKw.trim().toLowerCase();
+      const activeList = state.orders.filter((o) => ["searching", "accepted", "arrived"].includes(o.status));
+      const searchList = state.orders.filter((o) => o.status === "searching");
+      const ongoingList = state.orders.filter((o) => o.status === "accepted" || o.status === "arrived");
+      const failedList = state.orders.filter((o) => o.status === "cancelled" || o.status === "no_driver");
+
+      const base = f === "all_recent" ? state.orders
+        : (f === "active" ? activeList : (f === "searching" ? searchList : (f === "ongoing" ? ongoingList : failedList)));
+      const filtered = base.filter((o) => {
+        if (!kw) return true;
+        return [o.trxId, o.docId, o.paxName, o.driverName, o.merchantName, o.pickup, o.destination, o.serviceType]
+          .some((v) => String(v || "").toLowerCase().includes(kw));
+      });
+
+      return `
+        <div class="panel">
+          <div>
+            <h2 class="panel-title">Monitoring Orderan Real-Time</h2>
+            <p class="panel-desc">Ketuk kartu order untuk melihat detail lengkap dan log chat secara read-only.</p>
+          </div>
+          <div class="chips-row">
+            ${[
+              { k: "all_recent", l: `Semua Terbaru (${state.orders.length})` },
+              { k: "active", l: `Aktif (${activeList.length})` },
+              { k: "searching", l: `Cari Driver (${searchList.length})` },
+              { k: "ongoing", l: `Jalan (${ongoingList.length})` },
+              { k: "failed", l: `Batal / No Driver (${failedList.length})` }
+            ].map((b) => `<button type="button" onclick="setFilter('monitoring','${b.k}')" class="chip-btn ${f === b.k ? "active" : ""}">${b.l}</button>`).join("")}
+          </div>
+          <input id="inp-mon-kw" type="text" value="${esc(state.filters.monitoringKw)}" oninput="onSearchInput('monitoringKw', this)" placeholder="Cari ID order, penumpang, driver, merchant, alamat..." class="search-inp" />
+        </div>
+        <div class="cards-stack">
+          ${filtered.length ? filtered.map(renderOrderCard).join("") : `<div class="empty-box">Tidak ada orderan pada filter ini.</div>`}
+        </div>
+      `;
+    }
+
+    function renderFoodTab() {
+      const sub = state.filters.foodSub;
+      const stage = state.filters.foodStage;
+      const kw = state.filters.foodKw.trim().toLowerCase();
+      const foodOrders = state.orders.filter(isFoodOrder);
+
+      const activeFood = foodOrders.filter((o) => !["completed", "cancelled", "no_driver"].includes(o.status));
+      const waitingPay = foodOrders.filter((o) => getFoodStageInfo(o).key === "waiting_payment");
+      const waitingVerify = foodOrders.filter((o) => getFoodStageInfo(o).key === "verify");
+      const preparing = foodOrders.filter((o) => getFoodStageInfo(o).key === "preparing");
+      const delivering = foodOrders.filter((o) => ["delivering", "arrived"].includes(getFoodStageInfo(o).key));
+
+      let contentHtml = "";
+      if (sub === "tracking") {
+        const list = foodOrders.filter((o) => {
+          const info = getFoodStageInfo(o);
+          if (stage === "active" && ["completed", "cancelled", "no_driver"].includes(o.status)) return false;
+          if (stage !== "all" && stage !== "active" && info.key !== stage) return false;
+          if (!kw) return true;
+          return [o.trxId, o.paxName, o.driverName, o.merchantName, o.destination].some((v) => String(v || "").toLowerCase().includes(kw));
+        });
+
+        contentHtml = `
+          <div class="chips-row">
+            ${[
+              { k: "all", l: `Semua (${foodOrders.length})` },
+              { k: "active", l: `Aktif (${activeFood.length})` },
+              { k: "waiting_payment", l: `QRIS (${waitingPay.length})` },
+              { k: "verify", l: `Verifikasi (${waitingVerify.length})` },
+              { k: "preparing", l: `Masak (${preparing.length})` },
+              { k: "delivering", l: `Diantar (${delivering.length})` }
+            ].map((b) => `<button type="button" onclick="setFilter('foodStage','${b.k}')" class="chip-btn ${stage === b.k ? "active-orange" : ""}">${b.l}</button>`).join("")}
+          </div>
+          <div class="cards-stack">
+            ${list.length ? list.map((o) => {
+              const info = getFoodStageInfo(o);
+              const payCd = getFoodPayCountdown(o);
+              const drv = state.drivers.find((d) => (d.id || d.docId) === o.driverId);
+              const merch = state.merchants.find((m) => (m.id || m.docId) === o.merchantId);
+              const dLat = isCoord(drv?.lat, drv?.lng) ? Number(drv.lat) : (isCoord(o.driverLat, o.driverLng) ? Number(o.driverLat) : null);
+              const dLng = isCoord(drv?.lat, drv?.lng) ? Number(drv.lng) : (isCoord(o.driverLat, o.driverLng) ? Number(o.driverLng) : null);
+              const mLat = isCoord(o.merchantLat, o.merchantLng) ? Number(o.merchantLat) : (isCoord(merch?.lat, merch?.lng) ? Number(merch.lat) : null);
+              const mLng = isCoord(o.merchantLat, o.merchantLng) ? Number(o.merchantLng) : (isCoord(merch?.lat, merch?.lng) ? Number(merch.lng) : null);
+              const pLat = isCoord(o.destLat, o.destLng) ? Number(o.destLat) : (isCoord(o.paxLat, o.paxLng) ? Number(o.paxLat) : null);
+              const pLng = isCoord(o.destLat, o.destLng) ? Number(o.destLng) : (isCoord(o.paxLat, o.paxLng) ? Number(o.paxLng) : null);
+              const dToM = fmtDist(calcDistKm(dLat, dLng, mLat, mLng));
+              const dToP = fmtDist(calcDistKm(dLat, dLng, pLat, pLng));
+              const items = Array.isArray(o.items) && o.items.length ? o.items : (Array.isArray(o.foodItems) ? o.foodItems : []);
+              return `
+                <div onclick="openOrderModal('${esc(o.trxId || o.docId)}')" class="item-card">
+                  <div class="card-top">
+                    <div class="badges-wrap">
+                      <span class="mono" style="font-size:12px; font-weight:800; color:#FFF;">${esc(o.trxId || o.docId)}</span>
+                      <span class="badge ${info.cls}">Tahap ${info.step}/7 · ${esc(info.label)}</span>
+                      ${payCd.waiting ? `<span class="badge b-rose mono">QRIS ${payCd.mmss}</span>` : ""}
+                    </div>
+                    <div class="price-col">
+                      <p class="price-main">Rp ${fmtRp(o.totalBuyerPay || o.fare || 0)}</p>
+                      <p class="price-time">${fmtTime(o.createdAt)}</p>
+                    </div>
+                  </div>
+                  <div class="sub-grid-3">
+                    <div class="info-box">
+                      <span class="info-k">Pembeli</span>
+                      <span class="info-v wrap-any">${esc(o.paxName || "-")}</span>
+                      <span class="info-line text-muted wrap-any">${esc(o.destination || "-")}</span>
+                    </div>
+                    <div class="info-box">
+                      <span class="info-k">Merchant</span>
+                      <span class="info-v text-orange wrap-any">${esc(o.merchantName || o.merchantId || "-")}</span>
+                      <span class="info-line text-muted">${items.length} menu · Subtotal Rp ${fmtRp(o.foodSubtotal || 0)}</span>
+                    </div>
+                    <div class="info-box">
+                      <span class="info-k">Kurir / Jarak GPS</span>
+                      <span class="info-v text-sky wrap-any">${esc(o.driverName || "Mencari driver...")}</span>
+                      <span class="info-line mono text-muted" style="font-size:10.5px;">Drv→Mrc ${dToM} · Drv→Pmb ${dToP}</span>
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join("") : `<div class="empty-box">Belum ada orderan Food di tahap ini.</div>`}
+          </div>
+        `;
+      } else if (sub === "merchants") {
+        const list = state.merchants.filter((m) => !isDeleted(m)).filter((m) => !kw || [m.merchantName, m.storeName, m.ownerName, m.id, m.wa].some((v) => String(v || "").toLowerCase().includes(kw)));
+        contentHtml = `
+          <div class="cards-grid-2">
+            ${list.map((m) => `
+              <div onclick="openAccountModal('merchant:${esc(m.docId || m.id)}')" class="item-card">
+                <div class="card-top">
+                  <div style="min-width:0; flex:1;">
+                    <div class="badges-wrap">
+                      <span style="font-size:14px; font-weight:800; color:#FFF;" class="wrap-any">${esc(m.merchantName || m.storeName || m.name || "-")}</span>
+                      <span class="badge ${m.isOnline ? "b-emerald" : "b-slate"}">${m.isOnline ? "BUKA" : "TUTUP"}</span>
+                      ${isSuspended(m) ? `<span class="badge b-rose">SUSPEND</span>` : ""}
+                    </div>
+                    <p class="mono text-muted" style="margin:5px 0 0; font-size:11px;">${esc(m.id || m.docId)} · ${esc(m.ownerName || "-")}</p>
+                    <p class="text-muted" style="margin:3px 0 0; font-size:11px;">Aktif: ${fmtRelative(m.lastSeen || m.createdAt)}</p>
+                  </div>
+                  <div class="price-col">
+                    <p class="price-main">Rp ${fmtRp(m.balance || 0)}</p>
+                    <p class="price-time">${m.activationStatus === "approved" || m.isActivated ? "Disetujui" : "Menunggu"}</p>
+                  </div>
+                </div>
+              </div>
+            `).join("") || `<div class="empty-box">Tidak ada merchant terdaftar.</div>`}
+          </div>
+        `;
+      } else {
+        const list = state.foodMenus.filter((mn) => !kw || [mn.name, mn.merchantName, mn.category].some((v) => String(v || "").toLowerCase().includes(kw)));
+        contentHtml = `
+          <div class="cards-grid-3">
+            ${list.map((mn) => {
+              const photo = (Array.isArray(mn.photos) ? mn.photos.find(isSafeImg) : "") || (isSafeImg(mn.imageUrl) ? mn.imageUrl : "");
+              return `
+                <div class="item-card static" style="flex-direction:row; align-items:center; gap:11px;">
+                  ${photo ? `<img src="${esc(photo)}" onclick="openImageModal('${esc(mn.name)}','${esc(photo)}')" class="thumb-img" alt="Menu" />` : `<div class="thumb-fallback">MENU</div>`}
+                  <div style="min-width:0; flex:1;">
+                    <p class="truncate" style="margin:0; font-size:13px; font-weight:800; color:#FFF;">${esc(mn.name || "-")}</p>
+                    <p class="truncate text-orange" style="margin:2px 0 0; font-size:11px;">${esc(mn.merchantName || mn.merchantId || "-")}</p>
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:5px;">
+                      <span class="mono text-emerald" style="font-size:12px; font-weight:800;">Rp ${fmtRp(mn.price || 0)}</span>
+                      <span class="badge ${mn.approvalStatus === "approved" ? "b-emerald" : (mn.approvalStatus === "rejected" ? "b-rose" : "b-amber")}">${esc((mn.approvalStatus || "pending").toUpperCase())}</span>
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join("") || `<div class="empty-box">Belum ada menu terdaftar.</div>`}
+          </div>
+        `;
+      }
+
+      return `
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">Gageh Food Live Monitor</h2>
+              <p class="panel-desc">Status Layanan: <strong class="${state.foodConfig?.isOnline === false ? "text-rose" : "text-emerald"}">${state.foodConfig?.isOnline === false ? "OFFLINE" : "ONLINE"}</strong>${state.foodConfig?.scheduleEnabled ? ` · Jadwal ${esc(state.foodConfig.openTime || "06:00")} - ${esc(state.foodConfig.closeTime || "22:00")}` : ""}</p>
+            </div>
+            <div class="chips-row">
+              ${[
+                { k: "tracking", l: `Order (${foodOrders.length})` },
+                { k: "merchants", l: `Merchant (${state.merchants.filter((m) => !isDeleted(m)).length})` },
+                { k: "menus", l: `Menu (${state.foodMenus.length})` }
+              ].map((b) => `<button type="button" onclick="setFilter('foodSub','${b.k}')" class="chip-btn ${sub === b.k ? "active" : ""}">${b.l}</button>`).join("")}
+            </div>
+          </div>
+          <input id="inp-food-kw" type="text" value="${esc(state.filters.foodKw)}" oninput="onSearchInput('foodKw', this)" placeholder="Cari transaksi Food, nama menu, atau merchant..." class="search-inp" />
+        </div>
+        ${contentHtml}
+      `;
+    }
+
+    function renderAllOrdersTab() {
+      const st = state.filters.ordersStatus;
+      const kw = state.filters.ordersKw.trim().toLowerCase();
+      const filtered = state.orders.filter((o) => {
+        if (st !== "all" && o.status !== st) return false;
+        if (!kw) return true;
+        return [o.trxId, o.docId, o.paxName, o.driverName, o.merchantName, o.pickup, o.destination].some((v) => String(v || "").toLowerCase().includes(kw));
+      });
+      return `
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Semua Orderan (${state.orders.length} data)</h2>
+          </div>
+          <div class="chips-row">
+            ${["all", "searching", "accepted", "arrived", "completed", "cancelled", "no_driver"].map((k) => `<button type="button" onclick="setFilter('ordersStatus','${k}')" class="chip-btn ${st === k ? "active" : ""}">${k === "all" ? "Semua" : esc(k)}</button>`).join("")}
+          </div>
+          <input id="inp-ord-kw" type="text" value="${esc(state.filters.ordersKw)}" oninput="onSearchInput('ordersKw', this)" placeholder="Cari TRX, nama penumpang, driver, alamat..." class="search-inp" />
+        </div>
+        <div class="cards-stack">
+          ${filtered.length ? filtered.map(renderOrderCard).join("") : `<div class="empty-box">Tidak ada orderan cocok.</div>`}
+        </div>
+      `;
+    }
+
+    function renderLocationsTab() {
+      const fRole = state.filters.mapRole;
+      const fOnline = state.filters.mapOnline;
+      const kw = state.filters.mapKw.trim().toLowerCase();
+      const filtered = state.accountLocations.filter((l) => {
+        if (!isCoord(l.lat, l.lng)) return false;
+        if (fRole !== "all" && l.role !== fRole) return false;
+        if (fOnline === "online" && !l.isOnline) return false;
+        if (fOnline === "offline" && l.isOnline) return false;
+        if (!kw) return true;
+        return [l.accountName, l.accountId, l.currentLocation, l.kecamatan, l.server].some((v) => String(v || "").toLowerCase().includes(kw));
+      }).sort((a, b) => Number(b.locUpdatedAt || b.updatedAt || 0) - Number(a.locUpdatedAt || a.updatedAt || 0));
+
+      return `
+        <div class="panel">
+          <div>
+            <h2 class="panel-title">Peta GPS Live (${filtered.length} titik)</h2>
+            <p class="panel-desc">Hijau: Driver Online · Abu: Offline · Oranye: Merchant / Penumpang</p>
+          </div>
+          <div class="chips-row">
+            ${[
+              { k: "all", l: "Semua Role" },
+              { k: "driver", l: "Driver" },
+              { k: "merchant", l: "Merchant" },
+              { k: "passenger", l: "Penumpang" }
+            ].map((b) => `<button type="button" onclick="setFilter('mapRole','${b.k}')" class="chip-btn ${fRole === b.k ? "active" : ""}">${b.l}</button>`).join("")}
+            <button type="button" onclick="setFilter('mapOnline','${fOnline === "online" ? "all" : "online"}')" class="chip-btn ${fOnline === "online" ? "active-sky" : ""}">Hanya Online</button>
+          </div>
+          <input id="inp-map-kw" type="text" value="${esc(state.filters.mapKw)}" oninput="onSearchInput('mapKw', this)" placeholder="Cari nama akun, ID, kecamatan..." class="search-inp" />
+          <div id="live-map" class="map-box"></div>
+        </div>
+        <div class="cards-grid-2">
+          ${filtered.slice(0, 40).map((loc) => `
+            <div class="item-card static">
+              <div class="card-top">
+                <div style="min-width:0; flex:1;">
+                  <div class="badges-wrap">
+                    <span style="font-size:13px; font-weight:800; color:#FFF;">${esc(loc.accountName || "-")}</span>
+                    <span class="badge ${loc.role === "driver" ? "b-sky" : (loc.role === "merchant" ? "b-orange" : "b-purple")}">${esc(loc.role || "-")}</span>
+                    <span class="badge ${loc.isOnline ? "b-emerald" : "b-slate"}">${loc.isOnline ? "ONLINE" : "OFFLINE"}</span>
+                  </div>
+                  <p class="text-muted wrap-any" style="margin:5px 0 0; font-size:11.5px;">${esc(loc.currentLocation || loc.kecamatan || "-")}</p>
+                  <p class="mono text-muted" style="margin:3px 0 0; font-size:10.5px;">${Number(loc.lat).toFixed(5)}, ${Number(loc.lng).toFixed(5)} · ${fmtRelative(loc.locUpdatedAt || loc.updatedAt)}</p>
+                </div>
+                <a href="https://maps.google.com/?q=${Number(loc.lat)},${Number(loc.lng)}" target="_blank" rel="noopener noreferrer" class="chip-btn" style="text-decoration:none; display:inline-flex; align-items:center;">Maps ↗</a>
+              </div>
+            </div>
+          `).join("") || `<div class="empty-box">Belum ada data koordinat GPS cocok.</div>`}
+        </div>
+      `;
+    }
+
+    function renderLeafletMarkers() {
+      const mapEl = document.getElementById("live-map");
+      if (!mapEl) return;
+      if (typeof L === "undefined") {
+        mapEl.innerHTML = `<div style="height:100%; display:flex; align-items:center; justify-content:center; padding:16px; text-align:center; color:var(--muted); font-size:12px;">Peta visual membutuhkan akses CDN Leaflet. Silakan gunakan daftar koordinat GPS &amp; tombol Maps di bawah.</div>`;
+        return;
+      }
+      if (!leafletMap) {
+        leafletMap = L.map(mapEl, { center: [-1.14, 100.81], zoom: 12 });
+        L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
+          attribution: "&copy; OpenStreetMap &copy; CARTO",
+          maxZoom: 19
+        }).addTo(leafletMap);
+        leafletLayer = L.layerGroup().addTo(leafletMap);
+      }
+      if (!leafletLayer) return;
+      leafletLayer.clearLayers();
+
+      const fRole = state.filters.mapRole;
+      const fOnline = state.filters.mapOnline;
+      const kw = state.filters.mapKw.trim().toLowerCase();
+      const filtered = state.accountLocations.filter((l) => {
+        if (!isCoord(l.lat, l.lng)) return false;
+        if (fRole !== "all" && l.role !== fRole) return false;
+        if (fOnline === "online" && !l.isOnline) return false;
+        if (fOnline === "offline" && l.isOnline) return false;
+        if (!kw) return true;
+        return [l.accountName, l.accountId, l.currentLocation, l.kecamatan, l.server].some((v) => String(v || "").toLowerCase().includes(kw));
+      });
+
+      const bounds = [];
+      filtered.forEach((loc) => {
+        const lat = Number(loc.lat), lng = Number(loc.lng);
+        bounds.push([lat, lng]);
+        const color = loc.role === "driver" ? (loc.isOnline ? "#10b981" : "#64748b") : (loc.role === "merchant" ? "#fb923c" : "#f59e0b");
+        const m = L.circleMarker([lat, lng], { radius: 8, fillColor: color, color: "#ffffff", weight: 2, fillOpacity: 0.92 });
+        m.bindPopup(`
+          <div style="font-family:sans-serif; color:#0f172a; min-width:165px;">
+            <strong style="font-size:13px;">${esc(loc.accountName || "-")}</strong><br/>
+            <span style="font-size:11px; color:#475569;">${esc(String(loc.role || "").toUpperCase())} · ${esc(loc.accountId || "-")}</span><br/>
+            <span style="font-size:11px;">Status: <b>${loc.isOnline ? "ONLINE" : "OFFLINE"}</b></span><br/>
+            <span style="font-size:11px;">${esc(loc.currentLocation || loc.kecamatan || "-")}</span><br/>
+            <span style="font-size:10px; color:#64748b;">Update: ${fmtRelative(loc.locUpdatedAt || loc.updatedAt)}</span>
+          </div>
+        `);
+        m.addTo(leafletLayer);
+      });
+      if (bounds.length > 0 && !selectedMapKey) {
+        selectedMapKey = "fitted";
+        try { leafletMap.fitBounds(bounds, { padding: [32, 32], maxZoom: 15 }); } catch (_) {}
+      }
+      setTimeout(() => { try { leafletMap.invalidateSize(); } catch (_) {} }, 150);
+    }
+
+    function renderAccountsTab() {
+      const fRole = state.filters.accountsRole;
+      const fSt = state.filters.accountsStatus;
+      const kw = state.filters.accountsKw.trim().toLowerCase();
+      const all = getAllAccounts();
+      const filtered = all.filter((a) => {
+        if (fRole !== "all" && a.role !== fRole) return false;
+        if (fSt === "online" && !a.isOnline) return false;
+        if (fSt === "suspended" && !isSuspended(a)) return false;
+        if (fSt === "pending" && (a.activationStatus === "approved" || a.isActivated === true)) return false;
+        if (!kw) return true;
+        return [a.name, a.id, a.wa, a.plat, a.ownerName, a.email, a.server].some((v) => String(v || "").toLowerCase().includes(kw));
+      });
+
+      return `
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Direktori Akun &amp; Merchant (${filtered.length} / ${all.length})</h2>
+          </div>
+          <div class="chips-row">
+            ${[
+              { k: "all", l: "Semua Role" },
+              { k: "driver", l: "Driver" },
+              { k: "passenger", l: "Penumpang" },
+              { k: "merchant", l: "Merchant" }
+            ].map((b) => `<button type="button" onclick="setFilter('accountsRole','${b.k}')" class="chip-btn ${fRole === b.k ? "active" : ""}">${b.l}</button>`).join("")}
+          </div>
+          <div class="chips-row">
+            ${[
+              { k: "all", l: "Semua Status" },
+              { k: "online", l: "Online" },
+              { k: "pending", l: "Menunggu Aktivasi" },
+              { k: "suspended", l: "Suspend" }
+            ].map((b) => `<button type="button" onclick="setFilter('accountsStatus','${b.k}')" class="chip-btn ${fSt === b.k ? "active-sky" : ""}">${b.l}</button>`).join("")}
+          </div>
+          <input id="inp-acc-kw" type="text" value="${esc(state.filters.accountsKw)}" oninput="onSearchInput('accountsKw', this)" placeholder="Cari nama, ID, WA, plat nomor, atau email..." class="search-inp" />
+        </div>
+        <div class="cards-grid-2">
+          ${filtered.map((a) => `
+            <div onclick="openAccountModal('${esc(a.key)}')" class="item-card">
+              <div class="card-top">
+                <div style="min-width:0; flex:1;">
+                  <div class="badges-wrap">
+                    <span style="font-size:14px; font-weight:800; color:#FFF;" class="wrap-any">${esc(a.name || "-")}</span>
+                    <span class="badge ${a.role === "driver" ? "b-sky" : (a.role === "merchant" ? "b-orange" : "b-purple")}">${esc(a.role)}</span>
+                    ${(a.role === "driver" || a.role === "merchant") ? `<span class="badge ${a.isOnline ? "b-emerald" : "b-slate"}">${a.isOnline ? "ONLINE" : "OFFLINE"}</span>` : ""}
+                    ${isSuspended(a) ? `<span class="badge b-rose">SUSPEND</span>` : ""}
+                  </div>
+                  <p class="mono text-muted wrap-any" style="margin:6px 0 0; font-size:11px;">${esc(a.id || a.docId)} · ${esc(a.wa || "-")}${a.plat ? ` · ${esc(a.plat)}` : ""}</p>
+                  <p class="text-muted" style="margin:3px 0 0; font-size:11px;">Server ${esc(a.server || "27373")} · Aktif: ${fmtRelative(a.lastSeen || a.createdAt)}</p>
+                </div>
+                <div class="price-col">
+                  ${(a.role === "driver" || a.role === "merchant") ? `<p class="price-main">Rp ${fmtRp(a.balance || 0)}</p>` : ""}
+                  <p class="price-time text-sky" style="font-weight:700;">Lihat Detail →</p>
+                </div>
+              </div>
+            </div>
+          `).join("") || `<div class="empty-box">Tidak ada akun cocok.</div>`}
+        </div>
+      `;
+    }
+
+    function renderTopupsTab() {
+      const f = state.filters.topupsStatus;
+      const kw = state.filters.topupsKw.trim().toLowerCase();
+      const filtered = state.topups.filter((t) => {
+        if (f !== "all" && t.status !== f) return false;
+        if (!kw) return true;
+        return [t.trxId, t.docId, t.driverName, t.merchantName, t.driverId, t.merchantId].some((v) => String(v || "").toLowerCase().includes(kw));
+      });
+      return `
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Riwayat Top Up (${state.topups.length} data)</h2>
+          </div>
+          <div class="chips-row">
+            ${["all", "pending", "approved", "rejected"].map((k) => `<button type="button" onclick="setFilter('topupsStatus','${k}')" class="chip-btn ${f === k ? "active" : ""}">${k === "all" ? "Semua" : esc(k)}</button>`).join("")}
+          </div>
+          <input id="inp-top-kw" type="text" value="${esc(state.filters.topupsKw)}" oninput="onSearchInput('topupsKw', this)" placeholder="Cari ID top up, nama driver atau merchant..." class="search-inp" />
+        </div>
+        <div class="cards-stack">
+          ${filtered.map((t) => {
+            const proof = isSafeImg(t.proofImage || t.proofUrl || t.receiptUrl) ? (t.proofImage || t.proofUrl || t.receiptUrl) : "";
+            const badge = t.status === "approved" ? "b-emerald" : (t.status === "rejected" ? "b-rose" : "b-amber");
+            return `
+              <div class="item-card static" style="flex-direction:row; align-items:center; justify-content:space-between; gap:12px;">
+                <div style="display:flex; align-items:center; gap:11px; min-width:0; flex:1;">
+                  ${proof ? `<img src="${esc(proof)}" onclick="openImageModal('Bukti Top Up ${esc(t.trxId || t.docId)}','${esc(proof)}')" class="thumb-img" alt="Bukti" />` : `<div class="thumb-fallback">TOPUP</div>`}
+                  <div style="min-width:0;">
+                    <div class="badges-wrap">
+                      <span class="mono" style="font-size:12px; font-weight:800; color:#FFF;">${esc(t.trxId || t.docId)}</span>
+                      <span class="badge ${badge}">${esc(t.status || "pending")}</span>
+                    </div>
+                    <p class="wrap-any" style="margin:4px 0 0; font-size:12.5px; font-weight:700; color:#E2E8F0;">${esc(t.merchantName || t.driverName || t.accountName || "-")} <span class="mono text-muted" style="font-size:10.5px;">(${esc(t.merchantId || t.driverId || t.accountId || "-")})</span></p>
+                    <p class="text-muted" style="margin:2px 0 0; font-size:11px;">${fmtTime(t.createdAt)}</p>
+                  </div>
+                </div>
+                <p class="price-main" style="flex-shrink:0;">Rp ${fmtRp(t.amount || 0)}</p>
+              </div>
+            `;
+          }).join("") || `<div class="empty-box">Tidak ada data top up.</div>`}
+        </div>
+      `;
+    }
+
+    function renderCsTab() {
+      const f = state.filters.csStatus;
+      const kw = state.filters.csKw.trim().toLowerCase();
+      const filtered = state.csReports.filter((c) => {
+        const st = c.status || "open";
+        if (f !== "all" && st !== f) return false;
+        if (!kw) return true;
+        return [c.ticketId, c.docId, c.name, c.wa, c.message, c.kecamatan].some((v) => String(v || "").toLowerCase().includes(kw));
+      });
+      return `
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Laporan Customer Service (${state.csReports.length} tiket)</h2>
+          </div>
+          <div class="chips-row">
+            ${["all", "open", "in_progress", "resolved"].map((k) => `<button type="button" onclick="setFilter('csStatus','${k}')" class="chip-btn ${f === k ? "active" : ""}">${k === "all" ? "Semua" : esc(k)}</button>`).join("")}
+          </div>
+          <input id="inp-cs-kw" type="text" value="${esc(state.filters.csKw)}" oninput="onSearchInput('csKw', this)" placeholder="Cari tiket, nama pelapor, WA, atau isi laporan..." class="search-inp" />
+        </div>
+        <div class="cards-stack">
+          ${filtered.map((c) => {
+            const st = c.status || "open";
+            const cls = st === "resolved" ? "b-emerald" : (st === "in_progress" ? "b-sky" : "b-rose");
+            return `
+              <div class="item-card static">
+                <div class="card-top">
+                  <div class="badges-wrap">
+                    <span class="mono" style="font-size:12px; font-weight:800; color:#FFF;">${esc(c.ticketId || c.docId)}</span>
+                    <span class="badge ${cls}">${esc(st)}</span>
+                    <span class="badge b-slate">${esc(c.role || "user")}</span>
+                  </div>
+                  <span class="price-time">${fmtTime(c.createdAt)}</span>
+                </div>
+                <p style="margin:0; font-size:12.5px; font-weight:700; color:#FFF;">${esc(c.name || "-")} · <span class="mono text-sky">${esc(c.wa || "-")}</span> · ${esc(c.kecamatan || "-")}</p>
+                <div class="info-box"><span class="info-line wrap-any" style="white-space:pre-wrap;">${esc(c.message || "-")}</span></div>
+                ${c.adminNote ? `<p class="text-emerald" style="margin:0; font-size:11.5px;">Catatan Admin: ${esc(c.adminNote)}</p>` : ""}
+              </div>
+            `;
+          }).join("") || `<div class="empty-box">Belum ada laporan CS di database.</div>`}
+        </div>
+      `;
+    }
+
+    function renderAnalyticsTab() {
+      const done = state.orders.filter((o) => o.status === "completed");
+      const totalFare = done.reduce((acc, o) => acc + (Number(o.totalBuyerPay || o.fare || 0)), 0);
+      const topupOk = state.topups.filter((t) => t.status === "approved");
+      const totalTopup = topupOk.reduce((acc, t) => acc + (Number(t.amount || 0)), 0);
+
+      const days = [];
+      for (let i = 6; i >= 0; i--) {
+        const d = new Date();
+        d.setHours(0, 0, 0, 0);
+        d.setDate(d.getDate() - i);
+        const start = d.getTime();
+        const end = start + 86400000;
+        const dayDone = done.filter((o) => {
+          const t = Number(o.completedAt || o.createdAt || 0);
+          return t >= start && t < end;
+        });
+        days.push({
+          label: d.toLocaleDateString("id-ID", { weekday: "short" }),
+          count: dayDone.length,
+          fare: dayDone.reduce((s, o) => s + Number(o.totalBuyerPay || o.fare || 0), 0)
+        });
+      }
+      const maxFare = Math.max(1, ...days.map((d) => d.fare));
+
+      return `
+        <div class="sub-grid-3">
+          <div class="panel">
+            <span class="kpi-label text-muted">Order Selesai</span>
+            <span class="kpi-val">${done.length}</span>
+            <span class="kpi-sub text-emerald mono">Total Nilai: Rp ${fmtRp(totalFare)}</span>
+          </div>
+          <div class="panel">
+            <span class="kpi-label text-muted">Top Up Disetujui</span>
+            <span class="kpi-val">${topupOk.length}</span>
+            <span class="kpi-sub text-sky mono">Volume: Rp ${fmtRp(totalTopup)}</span>
+          </div>
+          <div class="panel">
+            <span class="kpi-label text-muted">Populasi Akun</span>
+            <span class="kpi-val">${getAllAccounts().length}</span>
+            <span class="kpi-sub text-amber">${state.drivers.length} Drv · ${state.passengers.length} Pmp · ${state.merchants.length} Mrc</span>
+          </div>
+        </div>
+        <div class="panel">
+          <div>
+            <h3 class="panel-title">Grafik Order Selesai 7 Hari Terakhir</h3>
+            <p class="panel-desc">Dihitung dari order selesai yang tersinkronisasi realtime.</p>
+          </div>
+          <div class="chart-bars">
+            ${days.map((d) => {
+              const hPct = Math.max(10, Math.round((d.fare / maxFare) * 100));
+              return `
+                <div class="chart-col">
+                  <span class="mono text-emerald" style="font-size:10.5px; font-weight:800;">${d.count}</span>
+                  <div class="chart-bar" style="height:${hPct}%;" title="Rp ${fmtRp(d.fare)}"></div>
+                  <span style="font-size:11px; font-weight:700; color:var(--muted);">${esc(d.label)}</span>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderTabContent(opts = {}) {
+      const container = document.getElementById("tab-content");
+      if (!container) return;
+      const html = (() => {
+        switch (state.activeTab) {
+          case "overview": return renderOverviewTab();
+          case "monitoring": return renderMonitoringTab();
+          case "food": return renderFoodTab();
+          case "orders": return renderAllOrdersTab();
+          case "locations": return renderLocationsTab();
+          case "accounts": return renderAccountsTab();
+          case "topups": return renderTopupsTab();
+          case "cs": return renderCsTab();
+          case "analytics": return renderAnalyticsTab();
+          default: return renderOverviewTab();
+        }
+      })();
+      container.innerHTML = html;
+      if (opts.preserveInputId) {
+        const inp = document.getElementById(opts.preserveInputId);
+        if (inp) {
+          inp.focus();
+          if (typeof opts.caretPos === "number") {
+            try { inp.setSelectionRange(opts.caretPos, opts.caretPos); } catch (_) {}
+          }
+        }
+      }
+      if (state.activeTab === "locations") renderLeafletMarkers();
+    }
+
+    window.openOrderModal = (orderId) => {
+      state.selectedOrderId = orderId;
+      state.selectedOrderChat = [];
+      state.selectedOrderChatLoading = true;
+      document.getElementById("modal-order")?.classList.remove("hidden");
+      if (unsubOrderChat) { try { unsubOrderChat(); } catch (_) {} unsubOrderChat = null; }
+
+      // Instant REST load for chat messages
+      fetchRestCollection(`orders/${encodeURIComponent(orderId)}/messages`, 1, 100)
+        .then((msgs) => {
+          if (state.selectedOrderId === orderId && (!state.selectedOrderChat.length || state.selectedOrderChatLoading)) {
+            state.selectedOrderChat = msgs.sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0));
+            state.selectedOrderChatLoading = false;
+            renderOrderModalBody();
+          }
+        })
+        .catch(() => {
+          if (state.selectedOrderId === orderId && state.selectedOrderChatLoading) {
+            state.selectedOrderChatLoading = false;
+            renderOrderModalBody();
+          }
+        });
+
+      // Live listener if SDK ready
+      if (fbDb) {
+        try {
+          unsubOrderChat = fbDb.collection("orders").doc(orderId).collection("messages").onSnapshot((snap) => {
+            state.selectedOrderChat = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+              .sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0));
+            state.selectedOrderChatLoading = false;
+            renderOrderModalBody();
+          }, () => {
+            state.selectedOrderChatLoading = false;
+            renderOrderModalBody();
+          });
+        } catch (_) {}
+      }
+      renderOrderModalBody();
+    };
+
+    window.closeOrderModal = () => {
+      state.selectedOrderId = null;
+      document.getElementById("modal-order")?.classList.add("hidden");
+      if (unsubOrderChat) { try { unsubOrderChat(); } catch (_) {} unsubOrderChat = null; }
+    };
+
+    function renderOrderModalBody() {
+      const id = state.selectedOrderId;
+      if (!id) return;
+      const o = state.orders.find((x) => (x.trxId || x.docId) === id);
+      const titleEl = document.getElementById("modal-order-title");
+      const bodyEl = document.getElementById("modal-order-body");
+      if (titleEl) titleEl.innerText = id;
+      if (!bodyEl) return;
+      if (!o) {
+        bodyEl.innerHTML = `<p class="text-muted" style="font-size:12px;">Data order tidak ditemukan atau sudah dihapus.</p>`;
+        return;
+      }
+      const isFood = isFoodOrder(o);
+      const foodInfo = isFood ? getFoodStageInfo(o) : null;
+      const items = Array.isArray(o.items) && o.items.length ? o.items : (Array.isArray(o.foodItems) ? o.foodItems : []);
+      const proof = isSafeImg(o.buyerPaymentProofUrl) ? o.buyerPaymentProofUrl : "";
+
+      bodyEl.innerHTML = `
+        <div class="badges-wrap">
+          ${getOrderStatusBadge(o.status)}
+          <span class="badge b-slate">${esc(o.serviceType || "Bike")}</span>
+          ${foodInfo ? `<span class="badge ${foodInfo.cls}">${esc(foodInfo.label)}</span>` : ""}
+        </div>
+        <div class="sub-grid-2">
+          <div class="info-box">
+            <span class="info-k">Pelanggan &amp; Rute</span>
+            <span class="info-v wrap-any">${esc(o.paxName || "-")}</span>
+            <span class="mono text-muted" style="font-size:11px;">${esc(o.paxId || "-")} · ${esc(o.paxWa || "-")}</span>
+            <span class="info-line wrap-any"><b>Jemput:</b> ${esc(o.pickup || o.merchantName || "-")}</span>
+            <span class="info-line wrap-any"><b>Tujuan:</b> ${esc(o.destination || "-")}</span>
+          </div>
+          <div class="info-box">
+            <span class="info-k">Driver &amp; Tarif</span>
+            <span class="info-v wrap-any">${esc(o.driverName || "Belum ada driver")} ${o.driverPlat ? `(${esc(o.driverPlat)})` : ""}</span>
+            <span class="mono text-emerald" style="font-size:12px; font-weight:800;">Total: Rp ${fmtRp(o.totalBuyerPay || o.fare || 0)}</span>
+            <span class="text-muted" style="font-size:11px;">Dibuat: ${fmtTime(o.createdAt)}</span>
+            ${o.cancelReason ? `<span class="text-rose" style="font-size:11px;">Alasan Batal: ${esc(o.cancelReason)}</span>` : ""}
+          </div>
+        </div>
+        ${isFood && items.length ? `
+          <div class="info-box">
+            <span class="info-k text-orange">Item Pesanan Food (${esc(o.merchantName || "-")})</span>
+            ${items.map((it) => `
+              <div class="kv-row">
+                <span>${Number(it.qty || 1)}x ${esc(it.name || "-")}</span>
+                <span class="mono text-emerald">Rp ${fmtRp(it.lineSubtotal ?? it.subtotal ?? ((Number(it.price || 0)) * (Number(it.qty || 1))))}</span>
+              </div>
+            `).join("")}
+          </div>
+        ` : ""}
+        ${proof ? `
+          <div class="info-box" style="flex-direction:row; align-items:center; justify-content:space-between;">
+            <span style="font-size:12px; font-weight:700;">Bukti Pembayaran Pembeli</span>
+            <button type="button" onclick="openImageModal('Bukti Bayar ${esc(id)}','${esc(proof)}')" class="chip-btn active-sky">Lihat Foto</button>
+          </div>
+        ` : ""}
+        <div class="info-box" style="gap:8px;">
+          <div style="display:flex; align-items:center; justify-content:space-between;">
+            <span style="font-size:12px; font-weight:800; color:#FFF;">Riwayat Chat Live</span>
+            <span class="text-amber" style="font-size:10.5px; font-weight:700;">Mode Baca Saja</span>
+          </div>
+          <div style="max-height:240px; overflow-y:auto; display:flex; flex-direction:column; gap:7px;" class="custom-scroll">
+            ${state.selectedOrderChatLoading
+              ? `<p class="text-muted" style="font-size:12px; margin:0;">Memuat percakapan...</p>`
+              : (state.selectedOrderChat.length
+                ? state.selectedOrderChat.map((m) => `
+                  <div style="padding:8px 10px; border-radius:10px; background:var(--card-2); border:1px solid var(--border);">
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:3px;">
+                      <span class="text-emerald" style="font-size:11.5px; font-weight:800;">${esc(m.senderName || m.senderId || "Pengguna")}</span>
+                      <span class="mono text-muted" style="font-size:10px;">${fmtTime(m.timestamp)}</span>
+                    </div>
+                    ${m.imageData && isSafeImg(m.imageData) ? `<img src="${esc(m.imageData)}" onclick="openImageModal('Lampiran Chat','${esc(m.imageData)}')" style="max-height:130px; border-radius:8px; border:1px solid var(--border); cursor:pointer; margin-top:4px;" alt="Lampiran" />` : ""}
+                    ${m.text ? `<p class="wrap-any" style="margin:0; font-size:12px; color:#E2E8F0; white-space:pre-wrap;">${esc(m.text)}</p>` : ""}
+                  </div>
+                `).join("")
+                : `<p class="text-muted" style="font-size:12px; margin:0;">Belum ada pesan pada orderan ini.</p>`)
+            }
+          </div>
+        </div>
+      `;
+    }
+
+    window.openAccountModal = (key) => {
+      state.selectedAccountKey = key;
+      document.getElementById("modal-account")?.classList.remove("hidden");
+      const acc = getAllAccounts().find((a) => a.key === key);
+      const titleEl = document.getElementById("modal-account-title");
+      const bodyEl = document.getElementById("modal-account-body");
+      if (!acc) {
+        if (titleEl) titleEl.innerText = "Akun Tidak Ditemukan";
+        if (bodyEl) bodyEl.innerHTML = `<p class="text-muted" style="font-size:12px;">Data akun tidak tersedia.</p>`;
+        return;
+      }
+      if (titleEl) titleEl.innerText = `${acc.name || "-"} (${acc.id || acc.docId})`;
+      const photos = [acc.formalPhoto, acc.ownerPhoto, acc.frontPhoto, acc.sidePhoto, acc.storeFrontPhoto].filter(isSafeImg);
+      bodyEl.innerHTML = `
+        <div class="info-box" style="padding:12px;">
+          <div class="kv-row"><span class="kv-k">Role</span><span class="kv-v" style="text-transform:uppercase;">${esc(acc.role)}</span></div>
+          <div class="kv-row"><span class="kv-k">Aktivasi</span><span class="kv-v text-emerald">${acc.activationStatus === "approved" || acc.isActivated ? "DISETUJUI" : esc(acc.activationStatus || "PENDING")}</span></div>
+          ${(acc.role === "driver" || acc.role === "merchant") ? `<div class="kv-row"><span class="kv-k">Status</span><span class="kv-v ${acc.isOnline ? "text-emerald" : "text-muted"}">${acc.isOnline ? "ONLINE" : "OFFLINE"}</span></div>` : ""}
+          ${(acc.role === "driver" || acc.role === "merchant") ? `<div class="kv-row"><span class="kv-k">Saldo</span><span class="kv-v mono text-emerald">Rp ${fmtRp(acc.balance || 0)}</span></div>` : ""}
+          <div class="kv-row"><span class="kv-k">WhatsApp / HP</span><span class="kv-v mono">${esc(acc.wa || "-")}</span></div>
+          <div class="kv-row"><span class="kv-k">Email</span><span class="kv-v mono">${esc(acc.email || "-")}</span></div>
+          ${acc.plat ? `<div class="kv-row"><span class="kv-k">Kendaraan</span><span class="kv-v mono text-sky">${esc(acc.vehicle || "-")} · ${esc(acc.plat)}</span></div>` : ""}
+          ${acc.ownerName ? `<div class="kv-row"><span class="kv-k">Pemilik Gerai</span><span class="kv-v">${esc(acc.ownerName)}</span></div>` : ""}
+          ${acc.bankName ? `<div class="kv-row"><span class="kv-k">Rekening</span><span class="kv-v mono">${esc(acc.bankName)} · ${esc(acc.bankAccountNumber || "-")} (${esc(acc.bankAccountHolder || "-")})</span></div>` : ""}
+          <div class="kv-row"><span class="kv-k">Server</span><span class="kv-v mono">${esc(acc.server || "27373")}</span></div>
+          <div class="kv-row"><span class="kv-k">Terakhir Aktif</span><span class="kv-v">${fmtTime(acc.lastSeen || acc.createdAt)}</span></div>
+        </div>
+        ${photos.length ? `
+          <div class="info-box" style="gap:8px;">
+            <span class="info-k">Foto Terdaftar (Ketuk untuk perbesar)</span>
+            <div style="display:flex; flex-wrap:wrap; gap:8px;">
+              ${photos.map((src, idx) => `<img src="${esc(src)}" onclick="openImageModal('Foto Akun #${idx + 1}','${esc(src)}')" style="width:76px; height:76px; border-radius:12px; object-fit:cover; border:1px solid var(--border); cursor:pointer;" alt="Foto" />`).join("")}
+            </div>
+          </div>
+        ` : ""}
+      `;
+    };
+
+    window.closeAccountModal = () => {
+      state.selectedAccountKey = null;
+      document.getElementById("modal-account")?.classList.add("hidden");
+    };
+
+    window.openImageModal = (title, src) => {
+      const tEl = document.getElementById("modal-image-title");
+      const iEl = document.getElementById("modal-image-src");
+      if (tEl) tEl.innerText = title || "Pratinjau Gambar";
+      if (iEl) iEl.src = src;
+      document.getElementById("modal-image")?.classList.remove("hidden");
+    };
+
+    window.closeImageModal = () => {
+      document.getElementById("modal-image")?.classList.add("hidden");
+    };
+
+    function renderAll() {
+      renderTabs();
+      renderKpiStrip();
+      const activeEl = document.activeElement;
+      const preserveId = activeEl && activeEl.tagName === "INPUT" ? activeEl.id : null;
+      const caretPos = preserveId && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
+      renderTabContent({ preserveInputId: preserveId, caretPos });
+      if (state.selectedOrderId) renderOrderModalBody();
+    }
+
+    setInterval(() => {
+      state.nowMs = Date.now();
+      if (state.activeTab === "monitoring" || state.activeTab === "food") {
+        const activeEl = document.activeElement;
+        if (!activeEl || activeEl.tagName !== "INPUT") {
+          renderTabContent();
+        }
+      }
+    }, 1000);
+
+    window.addEventListener("online", updateSyncBanner);
+    window.addEventListener("offline", updateSyncBanner);
+
+    (function initMonitor() {
+      renderAll();
+      updateSyncBanner();
+      // 1. Hydrate immediately via Firestore REST API (non-blocking, works even if Firebase SDK / WebChannel / Auth is blocked on HP)
+      hydrateViaRest(false);
+      // 2. Attach realtime Firestore SDK listeners in parallel without blocking on anonymous auth
+      if (initFirebaseSdk()) {
+        startRealtimeListeners();
+        if (fbAuth && typeof fbAuth.signInAnonymously === "function") {
+          fbAuth.signInAnonymously().catch(() => {});
+        }
+      } else {
+        ensureRestFallbackTimer();
+      }
+    })();
+  </script>
+</body>
+</html>

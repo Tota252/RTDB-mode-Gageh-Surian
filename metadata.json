@@ -1,0 +1,6 @@
+{
+  "name": "Gageh Surian",
+  "description": "Transportasi dan Kurir Online Berbasis Lokasi Terkini & Server Terpadu",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
