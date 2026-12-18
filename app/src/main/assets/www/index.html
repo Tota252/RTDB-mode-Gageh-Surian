@@ -2978,8 +2978,391 @@
             console.error("Firebase Init Error:", err);
         }
 
-        const getPublicCol = (colName) => db.collection(colName);
-        const getPublicDoc = (colName, docId) => db.collection(colName).doc(docId);
+        function rtdbResolveColBasePath(colName, filters = []) {
+            const c = String(colName || '').trim();
+            if (c === 'drivers' || c === 'merchants' || c === 'passengers') return `rtdb_users/${c}`;
+            if (c === 'orders' && Array.isArray(filters)) {
+                for (const f of filters) {
+                    if (f && f.op === '==' && f.val !== undefined && f.val !== null && String(f.val).trim()) {
+                        const v = String(f.val).trim();
+                        if (f.field === 'paxId') return `rtdb_orders_by_pax/${v}`;
+                        if (f.field === 'driverId') return `rtdb_orders_by_driver/${v}`;
+                        if (f.field === 'targetDriverId') return `rtdb_orders_by_target/${v}`;
+                        if (f.field === 'merchantId') return `rtdb_orders_by_merchant/${v}`;
+                    }
+                }
+                return 'rtdb_orders';
+            }
+            if (c === 'calls' && Array.isArray(filters)) {
+                for (const f of filters) {
+                    if (f && f.op === '==' && f.field === 'receiverId' && f.val) {
+                        return `rtdb_calls_by_user/${String(f.val).trim()}`;
+                    }
+                }
+                return 'rtdb_calls';
+            }
+            return `rtdb_${c}`;
+        }
+
+        function rtdbResolveDocPath(colName, docId) {
+            const c = String(colName || '').trim();
+            const id = String(docId || '').trim();
+            if (!c || !id) return '';
+            if (c === 'drivers' || c === 'merchants' || c === 'passengers') return `rtdb_users/${c}/${id}`;
+            return `rtdb_${c}/${id}`;
+        }
+
+        function rtdbExtractCleanMirrorObj(colName, docId, payloadObj) {
+            const out = {};
+            if (!payloadObj || typeof payloadObj !== 'object') return out;
+            Object.keys(payloadObj).forEach((k) => {
+                const v = payloadObj[k];
+                if (v === undefined || typeof v === 'function') return;
+                if (v && typeof v === 'object' && typeof v.isEqual === 'function') return; // skip Firestore FieldValue sentinels
+                out[k] = v;
+            });
+            if (colName === 'orders' && !out.trxId && docId) out.trxId = docId;
+            if (colName !== 'orders' && !out.id && docId) out.id = docId;
+            return out;
+        }
+
+        function rtdbMirrorDocWriteSafe(colName, docId, payloadObj, isFullSet = false) {
+            try {
+                const c = String(colName || '').trim();
+                const id = String(docId || '').trim();
+                if (!c || !id || !payloadObj || typeof payloadObj !== 'object') return;
+                const clean = rtdbExtractCleanMirrorObj(c, id, payloadObj);
+                if (c === 'orders') {
+                    rtdbMirrorOrder({ ...clean, trxId: id }).catch(() => {});
+                    return;
+                }
+                if (c === 'calls') {
+                    rtdbMirrorCall({ ...clean, trxId: id }).catch(() => {});
+                    return;
+                }
+                if (c === 'drivers' || c === 'merchants') {
+                    if (!isFullSet && (clean.name || clean.merchantName) && clean.googleUid) {
+                        rtdbMirrorAccountRecord(c === 'drivers' ? 'driver' : 'merchant', { ...clean, id }).catch(() => {});
+                    } else if (isFullSet) {
+                        rtdbMirrorAccountRecord(c === 'drivers' ? 'driver' : 'merchant', { ...clean, id }).catch(() => {});
+                    } else {
+                        rtdbPatchUserFields(c, id, clean).catch(() => {});
+                    }
+                    return;
+                }
+                if (c === 'passengers') {
+                    rtdbMirrorGenericDoc('passengers', id, clean).catch(() => {});
+                    return;
+                }
+                rtdbRequest(`rtdb_${c}/${id}`, 'PATCH', sanitizeObjForRtdb({ ...clean, id, updatedAt: Date.now() }), 4200).catch(() => {});
+            } catch (_) {}
+        }
+
+        function rtdbSeparateBalanceForWrite(colName, docId, payloadObj) {
+            const c = String(colName || '').trim();
+            const id = String(docId || '').trim();
+            if (!payloadObj || typeof payloadObj !== 'object') return { fsPayload: payloadObj, balancePromise: null };
+            if ((c === 'drivers' || c === 'merchants') && Object.prototype.hasOwnProperty.call(payloadObj, 'balance')) {
+                const nextBal = Math.max(0, Number(payloadObj.balance) || 0);
+                const balancePromise = rtdbPatchUserFields(c, id, { balance: nextBal }).catch(() => false);
+                const fsPayload = { ...payloadObj };
+                delete fsPayload.balance;
+                return { fsPayload, balancePromise };
+            }
+            return { fsPayload: payloadObj, balancePromise: null };
+        }
+
+        function rtdbMatchQueryFilters(row, filters = []) {
+            if (!row || typeof row !== 'object') return false;
+            for (const f of filters) {
+                if (!f) continue;
+                const rv = row[f.field];
+                if (f.op === '==') {
+                    if (rv !== f.val) return false;
+                } else if (f.op === 'in') {
+                    if (!Array.isArray(f.val) || !f.val.includes(rv)) return false;
+                } else if (f.op === '!=') {
+                    if (rv === f.val) return false;
+                }
+            }
+            return true;
+        }
+
+        function rtdbBuildDocSnap(colName, docId, data) {
+            const exists = Boolean(data && typeof data === 'object');
+            const normalized = exists ? { ...data, ...(colName === 'orders' ? { trxId: data.trxId || docId } : { id: data.id || docId }) } : undefined;
+            return {
+                id: docId,
+                exists,
+                metadata: { fromCache: false, hasPendingWrites: false },
+                data: () => normalized
+            };
+        }
+
+        function rtdbBuildQuerySnap(colName, rows, docChangesList = null) {
+            const docs = (Array.isArray(rows) ? rows : []).map((row) => {
+                const docId = String(row.id || row.trxId || row.docId || '');
+                return {
+                    id: docId,
+                    exists: true,
+                    metadata: { fromCache: false, hasPendingWrites: false },
+                    data: () => row
+                };
+            });
+            const changes = Array.isArray(docChangesList)
+                ? docChangesList
+                : docs.map((d, idx) => ({ type: 'added', doc: d, oldIndex: -1, newIndex: idx }));
+            return {
+                docs,
+                empty: docs.length === 0,
+                size: docs.length,
+                metadata: { fromCache: false, hasPendingWrites: false },
+                forEach(fn) { docs.forEach(fn); },
+                docChanges() { return changes; }
+            };
+        }
+
+        async function rtdbQuerySnapshotRows(colName, filters = [], orderBys = [], limitCount = 0, customPath = '') {
+            const c = String(colName || '').trim();
+            if (!customPath && (c === 'drivers' || c === 'merchants')) {
+                const idF = filters.find(f => f && f.op === '==' && f.field === 'id' && f.val);
+                if (idF) {
+                    const one = await rtdbFetchUserProfile(c, String(idF.val).trim()).catch(() => null);
+                    const arr = (one && rtdbMatchQueryFilters(one, filters)) ? [one] : [];
+                    return { ok: true, rows: arr };
+                }
+                const uidF = filters.find(f => f && f.op === '==' && f.field === 'googleUid' && f.val);
+                const emailF = filters.find(f => f && f.op === '==' && f.field === 'email' && f.val);
+                if (uidF || emailF) {
+                    const matched = await rtdbFindAccountByGoogle(c, uidF ? String(uidF.val) : '', emailF ? String(emailF.val) : '').catch(() => null);
+                    if (matched && rtdbMatchQueryFilters(matched, filters)) {
+                        return { ok: true, rows: [matched] };
+                    }
+                }
+            }
+            const path = customPath || rtdbResolveColBasePath(c, filters);
+            const res = await rtdbRequest(path, 'GET', null, 4500);
+            if (!res || !res.ok) return { ok: false, rows: [] };
+            const rawMap = res.data;
+            let rows = [];
+            if (rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)) {
+                const idKey = (c === 'orders' || c === 'calls') ? 'trxId' : 'id';
+                Object.entries(rawMap).forEach(([k, val]) => {
+                    if (!val || typeof val !== 'object') return;
+                    if (c === 'topups' && !val.trxId && (k === 'driver' || k === 'merchant')) return;
+                    const item = { ...val, [idKey]: val[idKey] || k, ...(c !== 'orders' && c !== 'calls' ? { id: val.id || k } : {}) };
+                    if (rtdbMatchQueryFilters(item, filters)) rows.push(item);
+                });
+            }
+            if (Array.isArray(orderBys) && orderBys.length > 0) {
+                rows.sort((a, b) => {
+                    for (const ob of orderBys) {
+                        const av = a?.[ob.field] ?? 0;
+                        const bv = b?.[ob.field] ?? 0;
+                        if (av === bv) continue;
+                        const cmp = av > bv ? 1 : -1;
+                        return ob.dir === 'desc' ? -cmp : cmp;
+                    }
+                    return 0;
+                });
+            }
+            if (limitCount > 0 && rows.length > limitCount) rows = rows.slice(0, limitCount);
+            return { ok: true, rows };
+        }
+
+        function rtdbCreatePollingSnapshot(pollIntervalMs, fetchFn, onNext, onErr) {
+            let active = true;
+            let timer = null;
+            let inFlight = false;
+            let firstEmit = true;
+            let prevSig = null;
+            let prevMap = new Map();
+
+            const tick = async () => {
+                if (!active || inFlight) return;
+                if (!firstEmit && document.visibilityState === 'hidden' && pollIntervalMs > 2500) return;
+                inFlight = true;
+                try {
+                    const out = await fetchFn(firstEmit, prevMap);
+                    if (!active || !out || !out.ok) return;
+                    if (out.skipEmit) return;
+                    if (out.sig !== prevSig || firstEmit) {
+                        prevSig = out.sig;
+                        if (out.nextMap) prevMap = out.nextMap;
+                        firstEmit = false;
+                        onNext(out.snap);
+                    }
+                } catch (e) {
+                    if (typeof onErr === 'function') onErr(e);
+                } finally {
+                    inFlight = false;
+                }
+            };
+
+            tick();
+            timer = setInterval(tick, pollIntervalMs);
+            return () => {
+                active = false;
+                if (timer) clearInterval(timer);
+            };
+        }
+
+        function rtdbColInterval(colName, subCol = '') {
+            if (subCol === 'callerCandidates' || subCol === 'calleeCandidates' || colName === 'calls') return 1400;
+            if (subCol === 'messages' || colName === 'orders') return 2200;
+            if (colName === 'app_config' || colName === 'server_configs' || colName === 'broadcasts' || colName === 'status_notifications') return 15000;
+            return 4000;
+        }
+
+        function rtdbCreateSubColRef(parentCol, parentId, subCol) {
+            const basePath = (parentCol === 'orders' && subCol === 'messages')
+                ? `rtdb_chats/${parentId}/messages`
+                : `rtdb_${parentCol}/${parentId}/${subCol}`;
+            const fetchSub = async (_isFirst, prevMap) => {
+                const res = await rtdbRequest(basePath, 'GET', null, 4000);
+                if (!res || !res.ok) return { ok: false };
+                const rows = rtdbMapToArray(res.data || {}, 'id').sort((a, b) => (Number(a.timestamp || a.createdAt || 0) - Number(b.timestamp || b.createdAt || 0)));
+                const nextMap = new Map();
+                const changes = [];
+                rows.forEach((r, idx) => {
+                    const id = String(r.id || idx);
+                    const rowSig = JSON.stringify(r);
+                    nextMap.set(id, { row: r, sig: rowSig });
+                    const prev = prevMap ? prevMap.get(id) : null;
+                    const docObj = { id, exists: true, metadata: { fromCache: false }, data: () => r };
+                    if (!prev) changes.push({ type: 'added', doc: docObj, oldIndex: -1, newIndex: idx });
+                    else if (prev.sig !== rowSig) changes.push({ type: 'modified', doc: docObj, oldIndex: idx, newIndex: idx });
+                });
+                const sig = rows.map(r => `${r.id}:${r.timestamp || r.createdAt || ''}`).join('|');
+                return { ok: true, sig, nextMap, snap: rtdbBuildQuerySnap(subCol, rows, changes) };
+            };
+            return {
+                async get() {
+                    const out = await fetchSub(true, new Map());
+                    return out.ok ? out.snap : rtdbBuildQuerySnap(subCol, [], []);
+                },
+                onSnapshot(onNext, onErr) {
+                    return rtdbCreatePollingSnapshot(rtdbColInterval(parentCol, subCol), fetchSub, onNext, onErr);
+                },
+                async add(payload) {
+                    const clean = rtdbExtractCleanMirrorObj(subCol, '', payload);
+                    let newId = 'm_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+                    if (db) {
+                        const docRef = await db.collection(parentCol).doc(parentId).collection(subCol).add(payload);
+                        if (docRef && docRef.id) newId = docRef.id;
+                    }
+                    rtdbRequest(`${basePath}/${newId}`, 'PUT', sanitizeObjForRtdb({ ...clean, id: newId }), 3800).catch(() => {});
+                    return { id: newId };
+                }
+            };
+        }
+
+        const getPublicDoc = (colName, docId) => {
+            const c = String(colName || '').trim();
+            const id = String(docId || '').trim();
+            const rtdbPath = rtdbResolveDocPath(c, id);
+            const seenKey = `rtdb_seen_${c}_${id}`;
+            const fetchOne = async (isFirst) => {
+                const res = await rtdbRequest(rtdbPath, 'GET', null, 4200);
+                if (!res || !res.ok) return { ok: false };
+                const data = (res.data && typeof res.data === 'object') ? res.data : null;
+                if (data) {
+                    try { localStorage.setItem(seenKey, '1'); } catch (_) {}
+                } else if ((c === 'drivers' || c === 'merchants' || c === 'passengers') && appState.userData?.id === id) {
+                    let wasSeen = false;
+                    try { wasSeen = localStorage.getItem(seenKey) === '1'; } catch (_) {}
+                    if (!wasSeen && isFirst) return { ok: true, skipEmit: true };
+                }
+                const snap = rtdbBuildDocSnap(c, id, data);
+                return { ok: true, sig: data ? JSON.stringify(data) : 'NULL', snap };
+            };
+            return {
+                id,
+                async get() {
+                    const out = await fetchOne(false);
+                    return out && out.snap ? out.snap : rtdbBuildDocSnap(c, id, null);
+                },
+                onSnapshot(onNext, onErr) {
+                    return rtdbCreatePollingSnapshot(rtdbColInterval(c), fetchOne, onNext, onErr);
+                },
+                async set(payload, opts) {
+                    const isMerge = Boolean(opts && opts.merge);
+                    const { fsPayload, balancePromise } = rtdbSeparateBalanceForWrite(c, id, payload);
+                    if (db && fsPayload && Object.keys(fsPayload).length > 0) {
+                        await (opts ? db.collection(c).doc(id).set(fsPayload, opts) : db.collection(c).doc(id).set(fsPayload));
+                    } else if (balancePromise) {
+                        await balancePromise;
+                    }
+                    rtdbMirrorDocWriteSafe(c, id, payload, !isMerge);
+                },
+                async update(payload) {
+                    const { fsPayload, balancePromise } = rtdbSeparateBalanceForWrite(c, id, payload);
+                    if (db && fsPayload && Object.keys(fsPayload).length > 0) {
+                        await db.collection(c).doc(id).update(fsPayload);
+                    } else if (balancePromise) {
+                        await balancePromise;
+                    }
+                    rtdbMirrorDocWriteSafe(c, id, payload, false);
+                },
+                async delete() {
+                    if (db) await db.collection(c).doc(id).delete();
+                    if (rtdbPath) rtdbRequest(rtdbPath, 'DELETE', null, 4000).catch(() => {});
+                },
+                collection(subCol) {
+                    return rtdbCreateSubColRef(c, id, subCol);
+                }
+            };
+        };
+
+        function rtdbBuildColQuery(colName, filters = [], orderBys = [], limitCount = 0) {
+            const fetchList = async (_isFirst, prevMap) => {
+                const res = await rtdbQuerySnapshotRows(colName, filters, orderBys, limitCount);
+                if (!res || !res.ok) return { ok: false };
+                const nextMap = new Map();
+                const changes = [];
+                const rows = res.rows || [];
+                rows.forEach((r, idx) => {
+                    const rid = String(r.id || r.trxId || idx);
+                    const rowSig = JSON.stringify(r);
+                    nextMap.set(rid, { row: r, sig: rowSig });
+                    const prev = prevMap ? prevMap.get(rid) : null;
+                    const docObj = { id: rid, exists: true, metadata: { fromCache: false }, data: () => r };
+                    if (!prev) changes.push({ type: 'added', doc: docObj, oldIndex: -1, newIndex: idx });
+                    else if (prev.sig !== rowSig) changes.push({ type: 'modified', doc: docObj, oldIndex: idx, newIndex: idx });
+                });
+                if (prevMap) {
+                    prevMap.forEach((v, k) => {
+                        if (!nextMap.has(k)) {
+                            changes.push({ type: 'removed', doc: { id: k, exists: false, metadata: { fromCache: false }, data: () => v.row }, oldIndex: 0, newIndex: -1 });
+                        }
+                    });
+                }
+                const sig = rows.map(r => `${r.id || r.trxId}:${JSON.stringify(r).length}:${r.updatedAt || r.status || r.balance || ''}`).join('|');
+                return { ok: true, sig, nextMap, snap: rtdbBuildQuerySnap(colName, rows, changes) };
+            };
+            return {
+                where(field, op, val) { return rtdbBuildColQuery(colName, [...filters, { field, op, val }], orderBys, limitCount); },
+                orderBy(field, dir = 'asc') { return rtdbBuildColQuery(colName, filters, [...orderBys, { field, dir }], limitCount); },
+                limit(n) { return rtdbBuildColQuery(colName, filters, orderBys, Number(n) || 0); },
+                doc(docId) { return getPublicDoc(colName, docId); },
+                async get() {
+                    const res = await rtdbQuerySnapshotRows(colName, filters, orderBys, limitCount);
+                    return rtdbBuildQuerySnap(colName, res.ok ? res.rows : [], []);
+                },
+                onSnapshot(onNext, onErr) {
+                    return rtdbCreatePollingSnapshot(rtdbColInterval(colName), fetchList, onNext, onErr);
+                },
+                async add(payload) {
+                    const newId = 'doc_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+                    const ref = db ? await db.collection(colName).add(payload) : { id: newId };
+                    const finalId = ref?.id || newId;
+                    rtdbMirrorDocWriteSafe(colName, finalId, payload, true);
+                    return { id: finalId };
+                }
+            };
+        }
+
+        const getPublicCol = (colName) => rtdbBuildColQuery(colName, [], [], 0);
         const DEFAULT_ACCOUNT_SERVER = '27373';
 
         let currentUserAuth = null;
@@ -5521,47 +5904,19 @@
         }
 
         async function fetchFirestoreDocViaRestSafe(colName, docId, timeoutMs = 4500, fieldPaths = null) {
-            if (!colName || !docId || isFirestoreQuotaCoolingDown()) return null;
-            const maskQs = (Array.isArray(fieldPaths) && fieldPaths.length)
-                ? fieldPaths.map((f) => `&mask.fieldPaths=${encodeURIComponent(f)}`).join('')
-                : '';
-            const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents/${encodeURIComponent(colName)}/${encodeURIComponent(docId)}?key=${encodeURIComponent(firebaseConfig.apiKey)}${maskQs}`;
-            const doFetch = async (token) => {
-                const controller = new AbortController();
-                const timer = setTimeout(() => controller.abort(), timeoutMs);
-                try {
-                    const headers = token ? { Authorization: `Bearer ${token}` } : {};
-                    const resp = await fetch(url, { method: 'GET', headers, signal: controller.signal });
-                    if (resp.status === 429) {
-                        markFirestoreQuotaExceeded(60000);
-                        throw createFirestoreQuotaError();
-                    }
-                    if (!resp.ok) {
-                        const err = new Error(`HTTP ${resp.status}`);
-                        err.httpStatus = resp.status;
-                        throw err;
-                    }
-                    const doc = await resp.json();
-                    const decoded = doc && doc.fields ? decodeFirestoreRestDoc(doc) : null;
-                    if (decoded && maskQs) decoded.__lightProjection = true;
-                    return decoded;
-                } finally {
-                    clearTimeout(timer);
-                }
-            };
-            const idToken = getFastCachedFirebaseIdToken();
+            if (!colName || !docId) return null;
+            const c = String(colName).trim();
+            const id = String(docId).trim();
             try {
-                return await doFetch(idToken);
-            } catch (err) {
-                if (isFirestoreQuotaError(err)) {
-                    markFirestoreQuotaExceeded(60000);
-                    return null;
+                if (c === 'drivers' || c === 'merchants' || c === 'passengers') {
+                    return await rtdbFetchUserProfile(c, id);
                 }
-                if (idToken && (err?.httpStatus === 401 || err?.httpStatus === 403)) {
-                    try { return await doFetch(null); } catch (retryErr) {
-                        if (isFirestoreQuotaError(retryErr)) markFirestoreQuotaExceeded(60000);
-                    }
+                if (c === 'orders') {
+                    return await rtdbFetchOrderById(id, timeoutMs);
                 }
+                const d = await rtdbFetchNode(`rtdb_${c}/${id}`, timeoutMs);
+                return (d && typeof d === 'object') ? { ...d, id: d.id || id, __fromRtdbServer: true } : null;
+            } catch (_) {
                 return null;
             }
         }
@@ -6059,45 +6414,8 @@
         }
 
         async function fetchOrderViaRestSafe(trxId, timeoutMs = 4500) {
-            if (!trxId || isFirestoreQuotaCoolingDown()) return null;
-            const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents/orders/${encodeURIComponent(trxId)}?key=${encodeURIComponent(firebaseConfig.apiKey)}`;
-            const idToken = getFastCachedFirebaseIdToken();
-            const doFetch = async (useToken) => {
-                const controller = new AbortController();
-                const timer = setTimeout(() => controller.abort(), timeoutMs);
-                try {
-                    const headers = {};
-                    if (useToken && idToken) headers['Authorization'] = `Bearer ${idToken}`;
-                    const resp = await fetch(url, { method: 'GET', headers, signal: controller.signal });
-                    if (resp.status === 429) {
-                        markFirestoreQuotaExceeded(60000);
-                        throw createFirestoreQuotaError();
-                    }
-                    if (!resp.ok) {
-                        const err = new Error(`HTTP ${resp.status}`);
-                        err.httpStatus = resp.status;
-                        throw err;
-                    }
-                    const doc = await resp.json();
-                    return doc && doc.fields ? decodeFirestoreRestDoc(doc) : null;
-                } finally {
-                    clearTimeout(timer);
-                }
-            };
-            try {
-                return await doFetch(Boolean(idToken));
-            } catch (err) {
-                if (isFirestoreQuotaError(err)) {
-                    markFirestoreQuotaExceeded(60000);
-                    return null;
-                }
-                if (idToken && (err?.httpStatus === 401 || err?.httpStatus === 403)) {
-                    try { return await doFetch(false); } catch (retryErr) {
-                        if (isFirestoreQuotaError(retryErr)) markFirestoreQuotaExceeded(60000);
-                    }
-                }
-                return null;
-            }
+            if (!trxId) return null;
+            return await rtdbFetchOrderById(trxId, timeoutMs).catch(() => null);
         }
 
         async function fetchOrderSnapshotSafe(trxId) {
@@ -9373,83 +9691,35 @@
         }
 
         async function queryDriversViaRest(fieldPath, stringValue, timeoutMs = 7500) {
-            if (isFirestoreQuotaCoolingDown()) throw createFirestoreQuotaError();
-            const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents:runQuery?key=${encodeURIComponent(firebaseConfig.apiKey)}`;
-            const payload = JSON.stringify({
-                structuredQuery: {
-                    from: [{ collectionId: 'drivers' }],
-                    where: {
-                        fieldFilter: {
-                            field: { fieldPath },
-                            op: 'EQUAL',
-                            value: { stringValue: String(stringValue) }
-                        }
-                    },
-                    limit: 5
-                }
-            });
-            const idToken = getFastCachedFirebaseIdToken();
-            const doFetch = async (useToken) => {
-                const controller = new AbortController();
-                const timer = setTimeout(() => controller.abort(), timeoutMs);
-                try {
-                    const headers = { 'Content-Type': 'application/json' };
-                    if (useToken && idToken) headers['Authorization'] = `Bearer ${idToken}`;
-                    const resp = await fetch(url, { method: 'POST', headers, body: payload, signal: controller.signal });
-                    if (resp.status === 429) {
-                        markFirestoreQuotaExceeded(60000);
-                        throw createFirestoreQuotaError();
-                    }
-                    if (!resp.ok) {
-                        const err = new Error(`HTTP ${resp.status}`);
-                        err.httpStatus = resp.status;
-                        throw err;
-                    }
-                    const rows = await resp.json();
-                    const docs = [];
-                    if (Array.isArray(rows)) {
-                        rows.forEach((row) => {
-                            if (row && row.document) {
-                                const parsed = decodeFirestoreRestDoc(row.document);
-                                if (parsed) docs.push(parsed);
-                            }
-                        });
-                    }
-                    return docs;
-                } finally {
-                    clearTimeout(timer);
-                }
-            };
-            try {
-                return await doFetch(Boolean(idToken));
-            } catch (err) {
-                if (isFirestoreQuotaError(err)) {
-                    markFirestoreQuotaExceeded(60000);
-                    throw err;
-                }
-                if (idToken && (err?.httpStatus === 401 || err?.httpStatus === 403)) {
-                    return await doFetch(false);
-                }
-                throw err;
-            }
+            const res = await rtdbQuerySnapshotRows('drivers', [{ field: fieldPath, op: '==', val: String(stringValue) }], [], 5);
+            return res.ok ? res.rows : [];
         }
 
         async function writeDriverDocSafe(driverId, payloadObj, isMerge = false) {
             const timeoutMs = 6500;
+            const { fsPayload, balancePromise } = rtdbSeparateBalanceForWrite('drivers', driverId, payloadObj);
             try {
-                if (db) {
-                    const ref = getPublicDoc('drivers', driverId);
-                    const op = isMerge ? ref.set(payloadObj, { merge: true }) : ref.set(payloadObj);
+                if (db && fsPayload && Object.keys(fsPayload).length > 0) {
+                    const ref = db.collection('drivers').doc(driverId);
+                    const op = isMerge ? ref.set(fsPayload, { merge: true }) : ref.set(fsPayload);
                     await withTimeoutPromise(op, timeoutMs, 'Firestore write timeout');
-                    rtdbPatchUserFields('drivers', driverId, payloadObj).catch(() => {});
+                    rtdbMirrorDocWriteSafe('drivers', driverId, payloadObj, !isMerge);
+                    return;
+                }
+                if (!fsPayload || Object.keys(fsPayload).length === 0) {
+                    if (balancePromise) await balancePromise;
                     return;
                 }
             } catch (_) {}
 
             const fields = {};
-            Object.keys(payloadObj).forEach((k) => {
-                if (payloadObj[k] !== undefined) fields[k] = encodeFirestoreRestValue(payloadObj[k]);
+            Object.keys(fsPayload || {}).forEach((k) => {
+                if (fsPayload[k] !== undefined) fields[k] = encodeFirestoreRestValue(fsPayload[k]);
             });
+            if (Object.keys(fields).length === 0) {
+                rtdbMirrorDocWriteSafe('drivers', driverId, payloadObj, !isMerge);
+                return;
+            }
             const masks = isMerge
                 ? Object.keys(fields).map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&')
                 : '';
@@ -9478,11 +9748,11 @@
             };
             try {
                 await doPatch(Boolean(idToken));
-                rtdbPatchUserFields('drivers', driverId, payloadObj).catch(() => {});
+                rtdbMirrorDocWriteSafe('drivers', driverId, payloadObj, !isMerge);
             } catch (err) {
                 if (idToken && (err?.httpStatus === 401 || err?.httpStatus === 403)) {
                     await doPatch(false);
-                    rtdbPatchUserFields('drivers', driverId, payloadObj).catch(() => {});
+                    rtdbMirrorDocWriteSafe('drivers', driverId, payloadObj, !isMerge);
                     return;
                 }
                 throw err;
@@ -9517,121 +9787,27 @@
             });
         }
 
+        function decodeRestFieldValForRtdb(restVal) {
+            if (!restVal || typeof restVal !== 'object') return restVal;
+            if ('stringValue' in restVal) return restVal.stringValue;
+            if ('booleanValue' in restVal) return Boolean(restVal.booleanValue);
+            if ('integerValue' in restVal) return Number(restVal.integerValue);
+            if ('doubleValue' in restVal) return Number(restVal.doubleValue);
+            if ('arrayValue' in restVal && Array.isArray(restVal.arrayValue?.values)) {
+                return restVal.arrayValue.values.map(decodeRestFieldValForRtdb);
+            }
+            return restVal;
+        }
+
         async function runFirestoreQueryViaRest(collectionId, fieldPath, op, restValue, limit = 120, timeoutMs = 5000, selectFields = null) {
-            if (isFirestoreQuotaCoolingDown()) throw createFirestoreQuotaError();
-            const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents:runQuery?key=${encodeURIComponent(firebaseConfig.apiKey)}`;
-            const structuredQuery = {
-                from: [{ collectionId }],
-                where: {
-                    fieldFilter: {
-                        field: { fieldPath },
-                        op,
-                        value: restValue
-                    }
-                },
-                limit
-            };
-            const hasProjection = Array.isArray(selectFields) && selectFields.length > 0;
-            if (hasProjection) {
-                structuredQuery.select = {
-                    fields: selectFields.map((f) => ({ fieldPath: f }))
-                };
-            }
-            const payload = JSON.stringify({ structuredQuery });
-            const idToken = getFastCachedFirebaseIdToken();
-            const doFetch = async (useToken) => {
-                const controller = new AbortController();
-                const timer = setTimeout(() => controller.abort(), timeoutMs);
-                try {
-                    const headers = { 'Content-Type': 'application/json' };
-                    if (useToken && idToken) headers['Authorization'] = `Bearer ${idToken}`;
-                    const resp = await fetch(url, { method: 'POST', headers, body: payload, signal: controller.signal });
-                    if (resp.status === 429) {
-                        markFirestoreQuotaExceeded(60000);
-                        throw createFirestoreQuotaError();
-                    }
-                    if (!resp.ok) {
-                        const err = new Error(`HTTP ${resp.status}`);
-                        err.httpStatus = resp.status;
-                        throw err;
-                    }
-                    const rows = await resp.json();
-                    const docs = [];
-                    if (Array.isArray(rows)) {
-                        rows.forEach((row) => {
-                            if (row && row.document) {
-                                const parsed = decodeFirestoreRestDoc(row.document);
-                                if (parsed) {
-                                    if (hasProjection) parsed.__lightProjection = true;
-                                    docs.push(parsed);
-                                }
-                            }
-                        });
-                    }
-                    return docs;
-                } finally {
-                    clearTimeout(timer);
-                }
-            };
-            try {
-                return await doFetch(Boolean(idToken));
-            } catch (err) {
-                if (isFirestoreQuotaError(err)) {
-                    markFirestoreQuotaExceeded(60000);
-                    throw err;
-                }
-                if (idToken && (err?.httpStatus === 401 || err?.httpStatus === 403)) {
-                    return await doFetch(false);
-                }
-                throw err;
-            }
+            const rawVal = decodeRestFieldValForRtdb(restValue);
+            const jsOp = op === 'IN' ? 'in' : (op === 'NOT_EQUAL' ? '!=' : '==');
+            const res = await rtdbQuerySnapshotRows(collectionId, [{ field: fieldPath, op: jsOp, val: rawVal }], [], limit);
+            return res.ok ? res.rows : [];
         }
 
         async function raceServerFirestoreQuery(restFn, sdkFn, timeoutMs = 5000) {
-            if (isFirestoreQuotaCoolingDown()) {
-                throw createFirestoreQuotaError();
-            }
-            try {
-                return await withTimeoutPromise(Promise.resolve().then(restFn), timeoutMs, 'Waktu tunggu server habis.');
-            } catch (restErr) {
-                if (isFirestoreQuotaError(restErr) || isFirestoreQuotaCoolingDown()) {
-                    markFirestoreQuotaExceeded(60000);
-                    throw createFirestoreQuotaError();
-                }
-                if (!db || typeof sdkFn !== 'function') {
-                    throw restErr;
-                }
-                let cacheFallback = null;
-                try {
-                    return await withTimeoutPromise(
-                        Promise.resolve().then(sdkFn).then((snap) => {
-                            const rows = [];
-                            if (snap && typeof snap.forEach === 'function') {
-                                snap.forEach((docSnap) => {
-                                    const d = docSnap.data();
-                                    if (d) {
-                                        if (!d.id && docSnap.id) d.id = docSnap.id;
-                                        rows.push(d);
-                                    }
-                                });
-                            }
-                            if (snap && snap.metadata && snap.metadata.fromCache) {
-                                cacheFallback = rows;
-                                throw new Error('Cache only');
-                            }
-                            return rows;
-                        }),
-                        Math.min(4500, timeoutMs),
-                        'Waktu tunggu server habis.'
-                    );
-                } catch (sdkErr) {
-                    if (isFirestoreQuotaError(sdkErr)) {
-                        markFirestoreQuotaExceeded(60000);
-                    }
-                    if (cacheFallback !== null) return cacheFallback;
-                    throw sdkErr || restErr;
-                }
-            }
+            return await withTimeoutPromise(Promise.resolve().then(restFn), timeoutMs, 'Waktu tunggu server habis.');
         }
 
         async function writeOrderDocFast(trxId, orderPayload, isMerge = false, timeoutMs = 5500) {
@@ -12847,7 +13023,9 @@
         async function finalizeDriverOrderCompletion(order) {
             const isFood = typeof isFoodOrderService === 'function' && isFoodOrderService(order);
             const fareVal = isFood ? Number(order.shippingFee || order.fare || 0) : Number(order.fare || 0);
-            const newBalance = Math.max(0, (appState.userData.balance || 0) - 1500);
+            const liveDrvRtdb = await rtdbFetchUserProfile('drivers', appState.userData.id).catch(() => null);
+            const curBal = Number(liveDrvRtdb?.balance ?? appState.userData.balance ?? 0);
+            const newBalance = Math.max(0, curBal - 1500);
             const isDelivery = isDeliveryOrderService(order);
             const proofCnt = deliveryProofPhotos.filter(Boolean).length;
             const updatePayload = isFood
@@ -12857,8 +13035,13 @@
                     : { status: 'completed', completedAt: Date.now() });
             await Promise.all([
                 writeOrderDocFast(order.trxId, updatePayload, true, 5500),
-                writeDriverDocSafe(appState.userData.id, {
+                rtdbPatchUserFields('drivers', appState.userData.id, {
                     balance: newBalance,
+                    isOnline: newBalance >= 1500 ? appState.userData.isOnline : false,
+                    isBusy: false,
+                    activeOrderId: null
+                }),
+                writeDriverDocSafe(appState.userData.id, {
                     isOnline: newBalance >= 1500 ? appState.userData.isOnline : false,
                     isBusy: false,
                     activeOrderId: null
@@ -14957,20 +15140,29 @@
 
         async function writeGenericDocSafe(colName, docId, payloadObj, isMerge = false) {
             const timeoutMs = 6500;
+            const { fsPayload, balancePromise } = rtdbSeparateBalanceForWrite(colName, docId, payloadObj);
             try {
-                if (db) {
-                    const ref = getPublicDoc(colName, docId);
-                    const op = isMerge ? ref.set(payloadObj, { merge: true }) : ref.set(payloadObj);
+                if (db && fsPayload && Object.keys(fsPayload).length > 0) {
+                    const ref = db.collection(colName).doc(docId);
+                    const op = isMerge ? ref.set(fsPayload, { merge: true }) : ref.set(fsPayload);
                     await withTimeoutPromise(op, timeoutMs, 'Firestore write timeout');
-                    rtdbMirrorGenericDoc(colName, docId, payloadObj).catch(() => {});
+                    rtdbMirrorDocWriteSafe(colName, docId, payloadObj, !isMerge);
+                    return true;
+                }
+                if (!fsPayload || Object.keys(fsPayload).length === 0) {
+                    if (balancePromise) await balancePromise;
                     return true;
                 }
             } catch (_) {}
 
             const fields = {};
-            Object.keys(payloadObj).forEach((k) => {
-                if (payloadObj[k] !== undefined) fields[k] = encodeFirestoreRestValue(payloadObj[k]);
+            Object.keys(fsPayload || {}).forEach((k) => {
+                if (fsPayload[k] !== undefined) fields[k] = encodeFirestoreRestValue(fsPayload[k]);
             });
+            if (Object.keys(fields).length === 0) {
+                rtdbMirrorDocWriteSafe(colName, docId, payloadObj, !isMerge);
+                return true;
+            }
             const masks = isMerge
                 ? Object.keys(fields).map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&')
                 : '';
@@ -15000,12 +15192,12 @@
             };
             try {
                 const ok = await doPatch(Boolean(idToken));
-                rtdbMirrorGenericDoc(colName, docId, payloadObj).catch(() => {});
+                rtdbMirrorDocWriteSafe(colName, docId, payloadObj, !isMerge);
                 return ok;
             } catch (err) {
                 if (idToken && (err?.httpStatus === 401 || err?.httpStatus === 403)) {
                     const ok = await doPatch(false);
-                    rtdbMirrorGenericDoc(colName, docId, payloadObj).catch(() => {});
+                    rtdbMirrorDocWriteSafe(colName, docId, payloadObj, !isMerge);
                     return ok;
                 }
                 throw err;
@@ -18328,41 +18520,37 @@
                     return;
                 }
 
-                // Stage 2: Serahkan ke Kurir -> potong saldo merchant Rp 1.500 & ubah ke courier_delivering
+                // Stage 2: Serahkan ke Kurir -> baca & potong saldo merchant Rp 1.500 di RTDB, tulis status order ke Firestore
                 const nowMs = Date.now();
                 await ensureFirebaseAuth();
-                let finalMerchBal = Math.max(0, Number(appState.userData.balance || 0) - 1500);
-                await db.runTransaction(async (tx) => {
-                    const oRef = getPublicDoc('orders', order.trxId);
-                    const mRef = getPublicDoc('merchants', appState.userData.id);
-                    const [oSnap, mSnap] = await Promise.all([tx.get(oRef), tx.get(mRef)]);
-                    if (!oSnap.exists) throw new Error('Pesanan tidak ditemukan');
-                    const oData = oSnap.data() || {};
-                    if (oData.foodStatus === 'courier_delivering') return;
-                    const curBal = Number(mSnap.exists ? (mSnap.data()?.balance || 0) : (appState.userData.balance || 0));
-                    const nextBal = Math.max(0, curBal - 1500);
-                    finalMerchBal = nextBal;
-                    tx.set(oRef, {
+                const [liveOrd, liveMerch] = await Promise.all([
+                    rtdbFetchOrderById(order.trxId, 4000).catch(() => null),
+                    rtdbFetchUserProfile('merchants', appState.userData.id).catch(() => null)
+                ]);
+                if (liveOrd && liveOrd.foodStatus === 'courier_delivering') {
+                    closeModal('modal-merchant-order-popup');
+                    activeMerchantPopupOrder = null;
+                    return;
+                }
+                const curBal = Number(liveMerch?.balance ?? appState.userData.balance ?? 0);
+                const finalMerchBal = Math.max(0, curBal - 1500);
+                const merchBalPatch = {
+                    balance: finalMerchBal,
+                    ...(finalMerchBal < 1500 ? { isOnline: false } : {})
+                };
+                await Promise.all([
+                    rtdbPatchUserFields('merchants', appState.userData.id, merchBalPatch),
+                    writeOrderDocFast(order.trxId, {
                         foodStatus: 'courier_delivering',
                         merchantHandedOverAt: nowMs,
                         merchantFeeDeducted: 1500
-                    }, { merge: true });
-                    tx.set(mRef, {
-                        balance: nextBal,
-                        ...(nextBal < 1500 ? { isOnline: false } : {})
-                    }, { merge: true });
-                });
-                rtdbMirrorOrder({
-                    ...order,
-                    trxId: order.trxId,
-                    foodStatus: 'courier_delivering',
-                    merchantHandedOverAt: nowMs,
-                    merchantFeeDeducted: 1500
-                }).catch(() => {});
-                rtdbPatchUserFields('merchants', appState.userData.id, {
-                    balance: finalMerchBal,
-                    ...(finalMerchBal < 1500 ? { isOnline: false } : {})
-                }).catch(() => {});
+                    }, true, 5500),
+                    ...(finalMerchBal < 1500 ? [writeMerchantDocSafe(appState.userData.id, { isOnline: false }, true).catch(() => {})] : [])
+                ]);
+                appState.userData.balance = finalMerchBal;
+                if (finalMerchBal < 1500) appState.userData.isOnline = false;
+                if (typeof updateMerchantUI === 'function') updateMerchantUI(appState.userData);
+                saveSessionState();
 
                 closeModal('modal-merchant-order-popup');
                 activeMerchantPopupOrder = null;
