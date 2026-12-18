@@ -385,6 +385,19 @@ object SessionPrefs {
         p.edit().putString(KEY_TOPUP_STATUSES, serialized).apply()
     }
 
+    @Synchronized
+    fun getPendingTopupIds(context: Context): List<String> {
+        val raw = ledgerPrefs(context).getString(KEY_TOPUP_STATUSES, null) ?: return emptyList()
+        return raw.split(";")
+            .filter { it.contains("=") }
+            .mapNotNull { entry ->
+                val idx = entry.indexOf('=')
+                val k = entry.substring(0, idx).trim()
+                val v = entry.substring(idx + 1).trim()
+                if (k.isNotBlank() && v == "pending") k else null
+            }
+    }
+
     @SuppressLint("ApplySharedPref")
     fun recordBgWake(context: Context, source: String) {
         runCatching {
