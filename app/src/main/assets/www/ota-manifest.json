@@ -1,11 +1,11 @@
 {
-  "version": "2.1.6",
+  "version": "2.1.7",
   "minNativeVersionCode": 1,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.1.6 • Food Cepat & Sinkronisasi Penuh RTDB",
-  "message": "Perbaikan Food kosong akibat foto berat, pencegahan order batal aktif lagi, dan sinkronisasi saldo 100% RTDB."
+  "title": "Gageh Surian v2.1.7 • Mode Penuh RTDB",
+  "message": "Seluruh operasi baca, tulis, tambah, dan hapus data di WebView kini 100% melalui Firebase RTDB tanpa ketergantungan Firestore."
 }

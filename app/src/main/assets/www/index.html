@@ -2945,7 +2945,6 @@
 
     <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
 
     <script>
         const firebaseConfig = {
@@ -2957,22 +2956,11 @@
             appId: "1:156906661043:web:af2e3d561edca735487cc6"
         };
 
-        let fbApp = null, auth = null, db = null;
+        let fbApp = null, auth = null, db = { __rtdbOnly: true };
         try {
             if (typeof firebase !== 'undefined') {
                 fbApp = firebase.apps && firebase.apps.length ? firebase.app() : firebase.initializeApp(firebaseConfig);
                 auth = firebase.auth();
-                db = firebase.firestore();
-                try {
-                    db.settings({ experimentalForceLongPolling: true, experimentalAutoDetectLongPolling: false });
-                } catch (_) {
-                    try { db.settings({ experimentalForceLongPolling: true }); } catch (__) {}
-                }
-                try {
-                    if (typeof db.enablePersistence === 'function') {
-                        db.enablePersistence({ synchronizeTabs: false }).catch(() => {});
-                    }
-                } catch (_) {}
             }
         } catch (err) {
             console.error("Firebase Init Error:", err);
@@ -3039,18 +3027,16 @@
                     return await rtdbMirrorCall({ ...clean, trxId: id }).catch(() => false);
                 }
                 if (c === 'drivers' || c === 'merchants') {
-                    if (!isFullSet && (clean.name || clean.merchantName) && clean.googleUid) {
+                    if (isFullSet || ((clean.name || clean.merchantName) && (clean.googleUid || clean.email))) {
                         return await rtdbMirrorAccountRecord(c === 'drivers' ? 'driver' : 'merchant', { ...clean, id }).catch(() => false);
-                    } else if (isFullSet) {
-                        return await rtdbMirrorAccountRecord(c === 'drivers' ? 'driver' : 'merchant', { ...clean, id }).catch(() => false);
-                    } else {
-                        return await rtdbPatchUserFields(c, id, clean).catch(() => false);
                     }
+                    return await rtdbPatchUserFields(c, id, clean).catch(() => false);
                 }
                 if (c === 'passengers') {
                     return await rtdbMirrorGenericDoc('passengers', id, clean).catch(() => false);
                 }
-                const writeTimeoutMs = c === 'food_menus' ? 16000 : 4500;
+                const hasHeavyPayload = c === 'food_menus' || JSON.stringify(clean).length > 16000;
+                const writeTimeoutMs = hasHeavyPayload ? 18000 : 5000;
                 const res = await rtdbRequest(`rtdb_${c}/${id}`, 'PATCH', sanitizeObjForRtdb({ ...clean, id, updatedAt: Date.now() }), writeTimeoutMs).catch(() => null);
                 return Boolean(res?.ok);
             } catch (_) {
@@ -3058,17 +3044,53 @@
             }
         }
 
-        function rtdbSeparateBalanceForWrite(colName, docId, payloadObj) {
-            const c = String(colName || '').trim();
-            const id = String(docId || '').trim();
-            if (!payloadObj || typeof payloadObj !== 'object') return { fsPayload: payloadObj, balancePromise: null };
-            if ((c === 'drivers' || c === 'merchants') && Object.prototype.hasOwnProperty.call(payloadObj, 'balance')) {
-                const nextBal = Math.max(0, Number(payloadObj.balance) || 0);
-                const balancePromise = rtdbPatchUserFields(c, id, { balance: nextBal }).catch(() => false);
-                const fsPayload = { ...payloadObj };
-                delete fsPayload.balance;
-                return { fsPayload, balancePromise };
+        async function rtdbDeleteDocSafe(colName, docId) {
+            try {
+                const c = String(colName || '').trim();
+                const id = String(docId || '').trim();
+                if (!c || !id) return false;
+                if (c === 'orders') {
+                    const existing = _knownOrderTargetCache.get(id) || await rtdbFetchOrderById(id, 2500).catch(() => null);
+                    const updates = {
+                        [`rtdb_orders/${id}`]: null,
+                        [`rtdb_chats/${id}`]: null
+                    };
+                    if (existing?.paxId) updates[`rtdb_orders_by_pax/${existing.paxId}/${id}`] = null;
+                    if (existing?.driverId) updates[`rtdb_orders_by_driver/${existing.driverId}/${id}`] = null;
+                    if (existing?.targetDriverId) updates[`rtdb_orders_by_target/${existing.targetDriverId}/${id}`] = null;
+                    if (existing?.merchantId) updates[`rtdb_orders_by_merchant/${existing.merchantId}/${id}`] = null;
+                    _knownOrderTargetCache.delete(id);
+                    const res = await rtdbRequest('', 'PATCH', updates, 5000).catch(() => null);
+                    return Boolean(res?.ok);
+                }
+                if (c === 'calls') {
+                    const existing = await rtdbFetchNode(`rtdb_calls/${id}`, 2200).catch(() => null);
+                    const updates = { [`rtdb_calls/${id}`]: null };
+                    if (existing?.receiverId) updates[`rtdb_calls_by_user/${existing.receiverId}/${id}`] = null;
+                    if (existing?.callerId) updates[`rtdb_calls_by_user/${existing.callerId}/${id}`] = null;
+                    const res = await rtdbRequest('', 'PATCH', updates, 4500).catch(() => null);
+                    return Boolean(res?.ok);
+                }
+                if (c === 'drivers' || c === 'merchants') {
+                    const existing = await rtdbFetchUserProfile(c, id).catch(() => null);
+                    const updates = { [`rtdb_users/${c}/${id}`]: null };
+                    const uidKey = toRtdbSafeKey(existing?.googleUid);
+                    const emailKey = toRtdbSafeKey(existing?.email);
+                    if (uidKey) updates[`rtdb_auth_index/${c}/uid/${uidKey}`] = null;
+                    if (emailKey) updates[`rtdb_auth_index/${c}/email/${emailKey}`] = null;
+                    const res = await rtdbRequest('', 'PATCH', updates, 5000).catch(() => null);
+                    return Boolean(res?.ok);
+                }
+                const rtdbPath = rtdbResolveDocPath(c, id);
+                if (!rtdbPath) return false;
+                const res = await rtdbRequest(rtdbPath, 'DELETE', null, 5000).catch(() => null);
+                return Boolean(res?.ok);
+            } catch (_) {
+                return false;
             }
+        }
+
+        function rtdbSeparateBalanceForWrite(colName, docId, payloadObj) {
             return { fsPayload: payloadObj, balancePromise: null };
         }
 
@@ -3099,13 +3121,25 @@
             };
         }
 
-        function rtdbBuildQuerySnap(colName, rows, docChangesList = null) {
+        function rtdbBuildQuerySnap(colName, rows, docChangesList = null, subColBasePath = '') {
             const docs = (Array.isArray(rows) ? rows : []).map((row) => {
                 const docId = String(row.id || row.trxId || row.docId || '');
                 return {
                     id: docId,
                     exists: true,
                     metadata: { fromCache: false, hasPendingWrites: false },
+                    ref: {
+                        id: docId,
+                        delete: async () => {
+                            if (subColBasePath && docId) {
+                                const res = await rtdbRequest(`${subColBasePath}/${docId}`, 'DELETE', null, 4500);
+                                if (!res?.ok) throw new Error('Gagal menghapus subkoleksi di RTDB');
+                                return;
+                            }
+                            const ok = await rtdbDeleteDocSafe(colName, docId);
+                            if (!ok) throw new Error('Gagal menghapus data di RTDB');
+                        }
+                    },
                     data: () => row
                 };
             });
@@ -3231,29 +3265,39 @@
                     const rowSig = JSON.stringify(r);
                     nextMap.set(id, { row: r, sig: rowSig });
                     const prev = prevMap ? prevMap.get(id) : null;
-                    const docObj = { id, exists: true, metadata: { fromCache: false }, data: () => r };
+                    const docObj = {
+                        id,
+                        exists: true,
+                        metadata: { fromCache: false },
+                        ref: {
+                            id,
+                            delete: async () => {
+                                const delRes = await rtdbRequest(`${basePath}/${id}`, 'DELETE', null, 4500);
+                                if (!delRes?.ok) throw new Error('Gagal menghapus item RTDB');
+                            }
+                        },
+                        data: () => r
+                    };
                     if (!prev) changes.push({ type: 'added', doc: docObj, oldIndex: -1, newIndex: idx });
                     else if (prev.sig !== rowSig) changes.push({ type: 'modified', doc: docObj, oldIndex: idx, newIndex: idx });
                 });
                 const sig = rows.map(r => `${r.id}:${r.timestamp || r.createdAt || ''}`).join('|');
-                return { ok: true, sig, nextMap, snap: rtdbBuildQuerySnap(subCol, rows, changes) };
+                return { ok: true, sig, nextMap, snap: rtdbBuildQuerySnap(subCol, rows, changes, basePath) };
             };
             return {
                 async get() {
                     const out = await fetchSub(true, new Map());
-                    return out.ok ? out.snap : rtdbBuildQuerySnap(subCol, [], []);
+                    return out.ok ? out.snap : rtdbBuildQuerySnap(subCol, [], [], basePath);
                 },
                 onSnapshot(onNext, onErr) {
                     return rtdbCreatePollingSnapshot(rtdbColInterval(parentCol, subCol), fetchSub, onNext, onErr);
                 },
                 async add(payload) {
                     const clean = rtdbExtractCleanMirrorObj(subCol, '', payload);
-                    let newId = 'm_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
-                    if (db) {
-                        const docRef = await db.collection(parentCol).doc(parentId).collection(subCol).add(payload);
-                        if (docRef && docRef.id) newId = docRef.id;
-                    }
-                    rtdbRequest(`${basePath}/${newId}`, 'PUT', sanitizeObjForRtdb({ ...clean, id: newId }), 3800).catch(() => {});
+                    const newId = 'm_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+                    const writeTimeoutMs = JSON.stringify(clean).length > 16000 ? 18000 : 5000;
+                    const res = await rtdbRequest(`${basePath}/${newId}`, 'PUT', sanitizeObjForRtdb({ ...clean, id: newId }), writeTimeoutMs);
+                    if (!res?.ok) throw new Error('Gagal menyimpan pesan/subdata ke RTDB');
                     return { id: newId };
                 }
             };
@@ -3265,7 +3309,7 @@
             const rtdbPath = rtdbResolveDocPath(c, id);
             const seenKey = `rtdb_seen_${c}_${id}`;
             const fetchOne = async (isFirst) => {
-                const res = await rtdbRequest(rtdbPath, 'GET', null, 4200);
+                const res = await rtdbRequest(rtdbPath, 'GET', null, 4500);
                 if (!res || !res.ok) return { ok: false };
                 const data = (res.data && typeof res.data === 'object') ? res.data : null;
                 if (data) {
@@ -3289,32 +3333,16 @@
                 },
                 async set(payload, opts) {
                     const isMerge = Boolean(opts && opts.merge);
-                    const { fsPayload, balancePromise } = rtdbSeparateBalanceForWrite(c, id, payload);
-                    const rtdbOk = await rtdbMirrorDocWriteSafe(c, id, payload, !isMerge).catch(() => false);
-                    if (balancePromise) await balancePromise;
-                    if (db && fsPayload && Object.keys(fsPayload).length > 0) {
-                        try {
-                            await (opts ? db.collection(c).doc(id).set(fsPayload, opts) : db.collection(c).doc(id).set(fsPayload));
-                        } catch (fsErr) {
-                            if (!rtdbOk) throw fsErr;
-                        }
-                    }
+                    const rtdbOk = await rtdbMirrorDocWriteSafe(c, id, payload, !isMerge);
+                    if (!rtdbOk) throw new Error(`Gagal menyimpan data ${c} ke RTDB`);
                 },
                 async update(payload) {
-                    const { fsPayload, balancePromise } = rtdbSeparateBalanceForWrite(c, id, payload);
-                    const rtdbOk = await rtdbMirrorDocWriteSafe(c, id, payload, false).catch(() => false);
-                    if (balancePromise) await balancePromise;
-                    if (db && fsPayload && Object.keys(fsPayload).length > 0) {
-                        try {
-                            await db.collection(c).doc(id).update(fsPayload);
-                        } catch (fsErr) {
-                            if (!rtdbOk) throw fsErr;
-                        }
-                    }
+                    const rtdbOk = await rtdbMirrorDocWriteSafe(c, id, payload, false);
+                    if (!rtdbOk) throw new Error(`Gagal memperbarui data ${c} di RTDB`);
                 },
                 async delete() {
-                    if (db) await db.collection(c).doc(id).delete();
-                    if (rtdbPath) rtdbRequest(rtdbPath, 'DELETE', null, 4000).catch(() => {});
+                    const ok = await rtdbDeleteDocSafe(c, id);
+                    if (!ok) throw new Error(`Gagal menghapus data ${c} di RTDB`);
                 },
                 collection(subCol) {
                     return rtdbCreateSubColRef(c, id, subCol);
@@ -3362,10 +3390,9 @@
                 },
                 async add(payload) {
                     const newId = 'doc_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
-                    const ref = db ? await db.collection(colName).add(payload) : { id: newId };
-                    const finalId = ref?.id || newId;
-                    rtdbMirrorDocWriteSafe(colName, finalId, payload, true);
-                    return { id: finalId };
+                    const ok = await rtdbMirrorDocWriteSafe(colName, newId, payload, true);
+                    if (!ok) throw new Error(`Gagal menambah data ${colName} ke RTDB`);
+                    return { id: newId };
                 }
             };
         }
@@ -5324,9 +5351,10 @@
                 }
 
                 const deliveredList = Array.isArray(n.deliveredTo) ? n.deliveredTo.map(x => String(x)) : [];
-                if (!deliveredList.includes(myId) && db && typeof firebase !== 'undefined' && firebase.firestore?.FieldValue?.arrayUnion) {
+                if (!deliveredList.includes(myId)) {
+                    const nextDelivered = Array.from(new Set([...deliveredList, String(myId)]));
                     getPublicDoc('status_notifications', docId).update({
-                        deliveredTo: firebase.firestore.FieldValue.arrayUnion(myId)
+                        deliveredTo: nextDelivered
                     }).catch(() => {});
                 }
             });
@@ -5451,7 +5479,7 @@
         let lastQuotaToastAtMs = 0;
 
         function isFirestoreQuotaCoolingDown() {
-            return Date.now() < firestoreQuotaCooldownUntilMs;
+            return false;
         }
 
         function isFirestoreQuotaError(err) {
@@ -5671,15 +5699,21 @@
                 const cleanRole = String(role || doc?.role || '').trim().toLowerCase();
                 const col = cleanRole === 'merchant' ? 'merchants' : (cleanRole === 'driver' ? 'drivers' : '');
                 if (!col) return false;
-                const payload = buildLightRtdbAccountPayload(cleanRole, doc);
-                if (!payload || !payload.id) return false;
+                const lightPayload = buildLightRtdbAccountPayload(cleanRole, doc);
+                if (!lightPayload || !lightPayload.id) return false;
+                const rawClean = sanitizeObjForRtdb(doc);
+                const mergedDoc = { ...rawClean, ...lightPayload, updatedAt: Date.now() };
+                delete mergedDoc.__lightProjection;
                 const updates = {};
-                updates[`rtdb_users/${col}/${payload.id}`] = payload;
-                const uidKey = toRtdbSafeKey(payload.googleUid);
-                const emailKey = toRtdbSafeKey(payload.email);
-                if (uidKey) updates[`rtdb_auth_index/${col}/uid/${uidKey}`] = payload.id;
-                if (emailKey) updates[`rtdb_auth_index/${col}/email/${emailKey}`] = payload.id;
-                const res = await rtdbRequest('', 'PATCH', updates, 4500);
+                Object.keys(mergedDoc).forEach((k) => {
+                    updates[`rtdb_users/${col}/${mergedDoc.id}/${k}`] = mergedDoc[k];
+                });
+                const uidKey = toRtdbSafeKey(mergedDoc.googleUid);
+                const emailKey = toRtdbSafeKey(mergedDoc.email);
+                if (uidKey) updates[`rtdb_auth_index/${col}/uid/${uidKey}`] = mergedDoc.id;
+                if (emailKey) updates[`rtdb_auth_index/${col}/email/${emailKey}`] = mergedDoc.id;
+                const writeTimeoutMs = JSON.stringify(mergedDoc).length > 16000 ? 18000 : 5500;
+                const res = await rtdbRequest('', 'PATCH', updates, writeTimeoutMs);
                 return Boolean(res?.ok);
             } catch (_) {
                 return false;
@@ -5691,7 +5725,9 @@
                 const col = String(colName || '').trim();
                 const id = String(userId || '').trim();
                 if (!col || !id || !fieldsObj || typeof fieldsObj !== 'object') return false;
-                const res = await rtdbRequest(`rtdb_users/${col}/${id}`, 'PATCH', { ...fieldsObj, updatedAt: Date.now() }, 4000);
+                const payload = sanitizeObjForRtdb({ ...fieldsObj, updatedAt: Date.now() });
+                const writeTimeoutMs = JSON.stringify(payload).length > 16000 ? 18000 : 5000;
+                const res = await rtdbRequest(`rtdb_users/${col}/${id}`, 'PATCH', payload, writeTimeoutMs);
                 return Boolean(res?.ok);
             } catch (_) {
                 return false;
@@ -5810,7 +5846,7 @@
                     existingCached = await rtdbFetchOrderById(trxId, 2200).catch(() => null);
                 }
                 if (existingCached && (existingCached.status === 'cancelled' || existingCached.status === 'completed') && clean.status === 'searching' && Number(clean.reactivatedByAdminAt || 0) <= Math.max(Number(existingCached.cancelledAt || 0), Number(existingCached.completedAt || 0))) {
-                    return false;
+                    return true;
                 }
                 const mergedPreview = { ...(existingCached || {}), ...clean, trxId, updatedAt: nowMs };
                 const isFullSnapshot = Object.keys(clean).length >= 6 && Boolean(clean.paxId);
@@ -5908,13 +5944,12 @@
                 const col = String(colName || '').trim();
                 const id = String(docId || '').trim();
                 if (!col || !id || !payloadObj || typeof payloadObj !== 'object') return false;
+                const payload = sanitizeObjForRtdb({ ...payloadObj, id, updatedAt: Date.now() });
+                const writeTimeoutMs = (col === 'food_menus' || JSON.stringify(payload).length > 16000) ? 18000 : 5000;
                 if (col === 'passengers') {
-                    return Boolean((await rtdbRequest(`rtdb_users/passengers/${id}`, 'PATCH', sanitizeObjForRtdb({ ...payloadObj, id, updatedAt: Date.now() }), 4000))?.ok);
+                    return Boolean((await rtdbRequest(`rtdb_users/passengers/${id}`, 'PATCH', payload, writeTimeoutMs))?.ok);
                 }
-                if (['app_config', 'server_configs', 'broadcasts', 'status_notifications', 'topups', 'food_menus'].includes(col)) {
-                    return Boolean((await rtdbRequest(`rtdb_${col}/${id}`, 'PATCH', sanitizeObjForRtdb({ ...payloadObj, id, updatedAt: Date.now() }), 4200))?.ok);
-                }
-                return false;
+                return Boolean((await rtdbRequest(`rtdb_${col}/${id}`, 'PATCH', payload, writeTimeoutMs))?.ok);
             } catch (_) {
                 return false;
             }
@@ -9679,61 +9714,11 @@
         }
 
         async function writeDriverDocSafe(driverId, payloadObj, isMerge = false) {
-            const timeoutMs = 6500;
-            const { fsPayload, balancePromise } = rtdbSeparateBalanceForWrite('drivers', driverId, payloadObj);
             const rtdbOk = await rtdbMirrorDocWriteSafe('drivers', driverId, payloadObj, !isMerge).catch(() => false);
-            if (balancePromise) await balancePromise;
-            if (!fsPayload || Object.keys(fsPayload).length === 0) return;
-
-            try {
-                if (db) {
-                    const ref = db.collection('drivers').doc(driverId);
-                    const op = isMerge ? ref.set(fsPayload, { merge: true }) : ref.set(fsPayload);
-                    await withTimeoutPromise(op, timeoutMs, 'Firestore write timeout');
-                    return;
-                }
-            } catch (_) {}
-
-            const fields = {};
-            Object.keys(fsPayload || {}).forEach((k) => {
-                if (fsPayload[k] !== undefined) fields[k] = encodeFirestoreRestValue(fsPayload[k]);
-            });
-            if (Object.keys(fields).length === 0) return;
-            const masks = isMerge
-                ? Object.keys(fields).map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&')
-                : '';
-            const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents/drivers/${encodeURIComponent(driverId)}?key=${encodeURIComponent(firebaseConfig.apiKey)}${masks ? `&${masks}` : ''}`;
-            const idToken = await getOptionalFirebaseIdToken();
-            const doPatch = async (useToken) => {
-                const controller = new AbortController();
-                const timer = setTimeout(() => controller.abort(), 8000);
-                try {
-                    const headers = { 'Content-Type': 'application/json' };
-                    if (useToken && idToken) headers['Authorization'] = `Bearer ${idToken}`;
-                    const resp = await fetch(url, {
-                        method: 'PATCH',
-                        headers,
-                        body: JSON.stringify({ fields }),
-                        signal: controller.signal
-                    });
-                    if (!resp.ok) {
-                        const err = new Error(`Gagal menyimpan ke server (HTTP ${resp.status})`);
-                        err.httpStatus = resp.status;
-                        throw err;
-                    }
-                } finally {
-                    clearTimeout(timer);
-                }
-            };
-            try {
-                await doPatch(Boolean(idToken));
-            } catch (err) {
-                if (idToken && (err?.httpStatus === 401 || err?.httpStatus === 403)) {
-                    try { await doPatch(false); return; } catch (e2) { if (rtdbOk) return; throw e2; }
-                }
-                if (rtdbOk) return;
-                throw err;
+            if (!rtdbOk) {
+                throw new Error('Gagal menyimpan data driver ke RTDB. Periksa koneksi internet Anda.');
             }
+            return true;
         }
 
         function firstFulfilledPromise(promises) {
@@ -9788,80 +9773,16 @@
         }
 
         async function writeOrderDocFast(trxId, orderPayload, isMerge = false, timeoutMs = 5500) {
-            const fields = {};
-            Object.keys(orderPayload).forEach((k) => {
-                if (orderPayload[k] !== undefined) fields[k] = encodeFirestoreRestValue(orderPayload[k]);
-            });
-            const masks = isMerge
-                ? Object.keys(fields).map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&')
-                : '';
-            const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents/orders/${encodeURIComponent(trxId)}?key=${encodeURIComponent(firebaseConfig.apiKey)}${masks ? `&${masks}` : ''}`;
-
-            const sendRestOnce = async (perAttemptMs) => {
-                const idToken = await getOptionalFirebaseIdToken();
-                const doPatch = async (useToken) => {
-                    const controller = new AbortController();
-                    const timer = setTimeout(() => controller.abort(), perAttemptMs);
-                    try {
-                        const headers = { 'Content-Type': 'application/json' };
-                        if (useToken && idToken) headers['Authorization'] = `Bearer ${idToken}`;
-                        const resp = await fetch(url, {
-                            method: 'PATCH',
-                            headers,
-                            body: JSON.stringify({ fields }),
-                            signal: controller.signal
-                        });
-                        if (!resp.ok) {
-                            const err = new Error(`Gagal mengirim pesanan ke server (HTTP ${resp.status})`);
-                            err.httpStatus = resp.status;
-                            throw err;
-                        }
-                        return true;
-                    } finally {
-                        clearTimeout(timer);
-                    }
-                };
-                try {
-                    return await doPatch(Boolean(idToken));
-                } catch (err) {
-                    if (idToken && (err?.httpStatus === 401 || err?.httpStatus === 403)) {
-                        return await doPatch(false);
-                    }
-                    throw err;
-                }
+            const writeOnce = async () => {
+                const ok = await rtdbMirrorOrder({ ...orderPayload, trxId }).catch(() => false);
+                if (!ok) throw new Error('Gagal mengirim pesanan ke RTDB');
+                return true;
             };
-
-            const restWithRetry = async () => {
-                const halfMs = Math.max(2200, Math.floor(timeoutMs * 0.55));
-                try {
-                    return await sendRestOnce(halfMs);
-                } catch (firstErr) {
-                    if (firstErr && firstErr.httpStatus && firstErr.httpStatus >= 400 && firstErr.httpStatus < 500 && firstErr.httpStatus !== 408 && firstErr.httpStatus !== 429) {
-                        throw firstErr;
-                    }
-                    return await sendRestOnce(Math.max(2500, timeoutMs - halfMs + 800));
-                }
-            };
-
-            const rtdbPromise = rtdbMirrorOrder({ ...orderPayload, trxId }).catch(() => false);
-
-            const sdkPromise = db
-                ? (isMerge
-                    ? getPublicDoc('orders', trxId).set(orderPayload, { merge: true })
-                    : getPublicDoc('orders', trxId).set(orderPayload))
-                : Promise.reject(new Error('No Firestore SDK'));
-            sdkPromise.catch(() => {});
-
             const ok = await withTimeoutPromise(
-                firstFulfilledPromise([
-                    rtdbPromise.then((rOk) => (rOk ? true : Promise.reject(new Error('RTDB order write skipped')))),
-                    restWithRetry(),
-                    sdkPromise
-                ]),
-                timeoutMs + 1200,
-                'Koneksi ke server terlalu lambat. Silakan coba klik lagi.'
+                writeOnce().catch(() => writeOnce()),
+                Math.max(5500, timeoutMs + 1500),
+                'Koneksi ke server RTDB terlalu lambat. Silakan coba klik lagi.'
             );
-            restWithRetry().catch(() => {});
             return ok;
         }
 
@@ -13601,15 +13522,10 @@
 
         async function clearCallSubcollections(trxId) {
             try {
-                const callDoc = getPublicDoc('calls', trxId);
-                const [callerSnap, calleeSnap] = await Promise.all([
-                    callDoc.collection('callerCandidates').get(),
-                    callDoc.collection('calleeCandidates').get()
+                await Promise.all([
+                    rtdbRequest(`rtdb_calls/${trxId}/callerCandidates`, 'DELETE', null, 4200),
+                    rtdbRequest(`rtdb_calls/${trxId}/calleeCandidates`, 'DELETE', null, 4200)
                 ]);
-                const deletions = [];
-                callerSnap.forEach(d => deletions.push(d.ref.delete()));
-                calleeSnap.forEach(d => deletions.push(d.ref.delete()));
-                await Promise.all(deletions);
             } catch (e) {}
         }
 
@@ -15121,62 +15037,11 @@
         };
 
         async function writeGenericDocSafe(colName, docId, payloadObj, isMerge = false) {
-            const timeoutMs = 6500;
-            const { fsPayload, balancePromise } = rtdbSeparateBalanceForWrite(colName, docId, payloadObj);
             const rtdbOk = await rtdbMirrorDocWriteSafe(colName, docId, payloadObj, !isMerge).catch(() => false);
-            if (balancePromise) await balancePromise;
-            if (!fsPayload || Object.keys(fsPayload).length === 0) return true;
-
-            try {
-                if (db) {
-                    const ref = db.collection(colName).doc(docId);
-                    const op = isMerge ? ref.set(fsPayload, { merge: true }) : ref.set(fsPayload);
-                    await withTimeoutPromise(op, timeoutMs, 'Firestore write timeout');
-                    return true;
-                }
-            } catch (_) {}
-
-            const fields = {};
-            Object.keys(fsPayload || {}).forEach((k) => {
-                if (fsPayload[k] !== undefined) fields[k] = encodeFirestoreRestValue(fsPayload[k]);
-            });
-            if (Object.keys(fields).length === 0) return true;
-            const masks = isMerge
-                ? Object.keys(fields).map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&')
-                : '';
-            const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents/${encodeURIComponent(colName)}/${encodeURIComponent(docId)}?key=${encodeURIComponent(firebaseConfig.apiKey)}${masks ? `&${masks}` : ''}`;
-            const idToken = await getOptionalFirebaseIdToken();
-            const doPatch = async (useToken) => {
-                const controller = new AbortController();
-                const timer = setTimeout(() => controller.abort(), 8000);
-                try {
-                    const headers = { 'Content-Type': 'application/json' };
-                    if (useToken && idToken) headers['Authorization'] = `Bearer ${idToken}`;
-                    const resp = await fetch(url, {
-                        method: 'PATCH',
-                        headers,
-                        body: JSON.stringify({ fields }),
-                        signal: controller.signal
-                    });
-                    if (!resp.ok) {
-                        const err = new Error(`Gagal menyimpan ke server (HTTP ${resp.status})`);
-                        err.httpStatus = resp.status;
-                        throw err;
-                    }
-                    return true;
-                } finally {
-                    clearTimeout(timer);
-                }
-            };
-            try {
-                return await doPatch(Boolean(idToken));
-            } catch (err) {
-                if (idToken && (err?.httpStatus === 401 || err?.httpStatus === 403)) {
-                    try { return await doPatch(false); } catch (e2) { if (rtdbOk) return true; throw e2; }
-                }
-                if (rtdbOk) return true;
-                throw err;
+            if (!rtdbOk) {
+                throw new Error(`Gagal menyimpan data ${colName} ke RTDB. Periksa koneksi internet Anda.`);
             }
+            return true;
         }
 
         async function writeMerchantDocSafe(merchantId, payloadObj, isMerge = true) {
