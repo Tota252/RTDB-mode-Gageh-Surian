@@ -1,11 +1,11 @@
 {
-  "version": "2.1.1",
+  "version": "2.1.2",
   "minNativeVersionCode": 1,
-  "htmlUrl": "https://raw.githubusercontent.com/Tota252/Update-aplikasi-gageh/main/app/src/main/assets/www/index.html",
+  "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
-    "food_icon.png": "https://raw.githubusercontent.com/Tota252/Update-aplikasi-gageh/main/app/src/main/assets/www/food_icon.png",
-    "qris_payment.png": "https://raw.githubusercontent.com/Tota252/Update-aplikasi-gageh/main/app/src/main/assets/www/qris_payment.png"
+    "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
+    "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.1.1 • Pemantauan Versi Akun & Stabilitas Panel",
-  "message": "Penambahan fitur pemantauan versi aplikasi yang digunakan oleh seluruh akun di jendela rincian Admin Kontrol, penyempurnaan penanganan CORS/local file, serta kestabilan transaksi RTDB."
+  "title": "Gageh Surian v2.1.2 • Menu Masuk Mitra Merchant & Sinkronisasi OTA",
+  "message": "Memastikan menu Masuk Mitra Merchant tampil rapi di layar utama aplikasi pengguna dan mengarahkan jalur update WebView OTA ke repositori terbaru."
 }
