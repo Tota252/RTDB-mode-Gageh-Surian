@@ -3026,37 +3026,36 @@
             return out;
         }
 
-        function rtdbMirrorDocWriteSafe(colName, docId, payloadObj, isFullSet = false) {
+        async function rtdbMirrorDocWriteSafe(colName, docId, payloadObj, isFullSet = false) {
             try {
                 const c = String(colName || '').trim();
                 const id = String(docId || '').trim();
-                if (!c || !id || !payloadObj || typeof payloadObj !== 'object') return;
+                if (!c || !id || !payloadObj || typeof payloadObj !== 'object') return false;
                 const clean = rtdbExtractCleanMirrorObj(c, id, payloadObj);
                 if (c === 'orders') {
-                    rtdbMirrorOrder({ ...clean, trxId: id }).catch(() => {});
-                    return;
+                    return await rtdbMirrorOrder({ ...clean, trxId: id }).catch(() => false);
                 }
                 if (c === 'calls') {
-                    rtdbMirrorCall({ ...clean, trxId: id }).catch(() => {});
-                    return;
+                    return await rtdbMirrorCall({ ...clean, trxId: id }).catch(() => false);
                 }
                 if (c === 'drivers' || c === 'merchants') {
                     if (!isFullSet && (clean.name || clean.merchantName) && clean.googleUid) {
-                        rtdbMirrorAccountRecord(c === 'drivers' ? 'driver' : 'merchant', { ...clean, id }).catch(() => {});
+                        return await rtdbMirrorAccountRecord(c === 'drivers' ? 'driver' : 'merchant', { ...clean, id }).catch(() => false);
                     } else if (isFullSet) {
-                        rtdbMirrorAccountRecord(c === 'drivers' ? 'driver' : 'merchant', { ...clean, id }).catch(() => {});
+                        return await rtdbMirrorAccountRecord(c === 'drivers' ? 'driver' : 'merchant', { ...clean, id }).catch(() => false);
                     } else {
-                        rtdbPatchUserFields(c, id, clean).catch(() => {});
+                        return await rtdbPatchUserFields(c, id, clean).catch(() => false);
                     }
-                    return;
                 }
                 if (c === 'passengers') {
-                    rtdbMirrorGenericDoc('passengers', id, clean).catch(() => {});
-                    return;
+                    return await rtdbMirrorGenericDoc('passengers', id, clean).catch(() => false);
                 }
                 const writeTimeoutMs = c === 'food_menus' ? 16000 : 4500;
-                rtdbRequest(`rtdb_${c}/${id}`, 'PATCH', sanitizeObjForRtdb({ ...clean, id, updatedAt: Date.now() }), writeTimeoutMs).catch(() => {});
-            } catch (_) {}
+                const res = await rtdbRequest(`rtdb_${c}/${id}`, 'PATCH', sanitizeObjForRtdb({ ...clean, id, updatedAt: Date.now() }), writeTimeoutMs).catch(() => null);
+                return Boolean(res?.ok);
+            } catch (_) {
+                return false;
+            }
         }
 
         function rtdbSeparateBalanceForWrite(colName, docId, payloadObj) {
@@ -3291,21 +3290,27 @@
                 async set(payload, opts) {
                     const isMerge = Boolean(opts && opts.merge);
                     const { fsPayload, balancePromise } = rtdbSeparateBalanceForWrite(c, id, payload);
+                    const rtdbOk = await rtdbMirrorDocWriteSafe(c, id, payload, !isMerge).catch(() => false);
+                    if (balancePromise) await balancePromise;
                     if (db && fsPayload && Object.keys(fsPayload).length > 0) {
-                        await (opts ? db.collection(c).doc(id).set(fsPayload, opts) : db.collection(c).doc(id).set(fsPayload));
-                    } else if (balancePromise) {
-                        await balancePromise;
+                        try {
+                            await (opts ? db.collection(c).doc(id).set(fsPayload, opts) : db.collection(c).doc(id).set(fsPayload));
+                        } catch (fsErr) {
+                            if (!rtdbOk) throw fsErr;
+                        }
                     }
-                    rtdbMirrorDocWriteSafe(c, id, payload, !isMerge);
                 },
                 async update(payload) {
                     const { fsPayload, balancePromise } = rtdbSeparateBalanceForWrite(c, id, payload);
+                    const rtdbOk = await rtdbMirrorDocWriteSafe(c, id, payload, false).catch(() => false);
+                    if (balancePromise) await balancePromise;
                     if (db && fsPayload && Object.keys(fsPayload).length > 0) {
-                        await db.collection(c).doc(id).update(fsPayload);
-                    } else if (balancePromise) {
-                        await balancePromise;
+                        try {
+                            await db.collection(c).doc(id).update(fsPayload);
+                        } catch (fsErr) {
+                            if (!rtdbOk) throw fsErr;
+                        }
                     }
-                    rtdbMirrorDocWriteSafe(c, id, payload, false);
                 },
                 async delete() {
                     if (db) await db.collection(c).doc(id).delete();
@@ -5794,13 +5799,19 @@
                 const merchCached = Array.isArray(merchantActiveOrdersCache)
                     ? merchantActiveOrdersCache.find((x) => x && x.trxId === trxId)
                     : null;
-                const existingCached = _knownOrderTargetCache.get(trxId) ||
+                let existingCached = _knownOrderTargetCache.get(trxId) ||
                     ((appState.activeOrderData && appState.activeOrderData.trxId === trxId) ? appState.activeOrderData : null) ||
                     ((appState.incomingOrderData && appState.incomingOrderData.trxId === trxId) ? appState.incomingOrderData : null) ||
                     merchCached;
+                const touchesRouting = Object.prototype.hasOwnProperty.call(clean, 'targetDriverId') ||
+                    Object.prototype.hasOwnProperty.call(clean, 'status') ||
+                    Object.prototype.hasOwnProperty.call(clean, 'driverId');
+                if (!existingCached && touchesRouting && !clean.paxId) {
+                    existingCached = await rtdbFetchOrderById(trxId, 2200).catch(() => null);
+                }
                 const mergedPreview = { ...(existingCached || {}), ...clean, trxId, updatedAt: nowMs };
                 const isFullSnapshot = Object.keys(clean).length >= 6 && Boolean(clean.paxId);
-                if (existingCached || isFullSnapshot) {
+                if (existingCached || isFullSnapshot || touchesRouting) {
                     const prevTarget = explicitPrevTarget || existingCached?.targetDriverId || '';
                     if (prevTarget && prevTarget !== mergedPreview.targetDriverId) {
                         updates[`rtdb_orders_by_target/${prevTarget}/${trxId}`] = null;
@@ -6279,21 +6290,34 @@
                         }
                     }
 
-                    // 2. Driver online: cek offer target & orderan aktif ulang via RTDB
-                    if (role === 'driver' && appState.userData.isOnline && !appState.activeOrderId && !isAccountCurrentlySuspended) {
+                    // 2. Driver: cek offer target & bersihkan jika driver offline / saldo kurang
+                    if (role === 'driver' && !appState.activeOrderId) {
                         const targets = await rtdbFetchOrdersByIndex('rtdb_orders_by_target', userId, 2600).catch(() => null);
                         if (Array.isArray(targets)) {
                             const match = targets.find((o) => o && o.status === 'searching' && o.targetDriverId === userId && !isOfferDismissedLocally(o));
-                            const forceUpdOpen = !document.getElementById('modal-force-update')?.classList.contains('hidden');
-                            if (match && !forceUpdOpen) {
-                                const prevInc = appState.incomingOrderData;
-                                const isSame = prevInc && prevInc.trxId === match.trxId && Number(prevInc.offerSentAt || 0) === Number(match.offerSentAt || 0);
-                                if (!isSame) {
-                                    appState.incomingOrderData = match;
-                                    showIncomingOrderPopup(match, false, false);
+                            if (match) {
+                                const canTakeOffer = Boolean(appState.userData.isOnline) &&
+                                    !isAccountCurrentlySuspended &&
+                                    Number(appState.userData.balance || 0) >= 1500;
+                                if (!canTakeOffer) {
+                                    markOfferDismissedLocally(match);
+                                    advanceOrderToNextDriver(match, { explicitDriverReject: true }).catch(() => {});
+                                } else {
+                                    const forceUpdOpen = !document.getElementById('modal-force-update')?.classList.contains('hidden');
+                                    if (!forceUpdOpen) {
+                                        const prevInc = appState.incomingOrderData;
+                                        const isSame = prevInc && prevInc.trxId === match.trxId && Number(prevInc.offerSentAt || 0) === Number(match.offerSentAt || 0);
+                                        if (!isSame) {
+                                            appState.incomingOrderData = match;
+                                            showIncomingOrderPopup(match, false, false);
+                                        }
+                                    }
                                 }
                             }
                         }
+                    }
+                    if (role === 'driver' && appState.userData.isOnline && (rtdbLiveSyncTick % 30 === 0)) {
+                        rtdbPatchUserFields('drivers', userId, { lastSeen: Date.now() }).catch(() => {});
                     }
 
                     // 3. Penumpang / Order aktif: refresh ringan tiap 6 detik untuk menangkap perubahan status/reaktivasi admin
@@ -7744,12 +7768,12 @@
                     ...(nativeFcmToken ? { fcmToken: nativeFcmToken } : {})
                 };
                 if (appState.role === 'driver') {
-                    await getPublicDoc('drivers', appState.userData.id).set(accountUpdate, { merge: true });
-                    rtdbPatchUserFields('drivers', appState.userData.id, accountUpdate).catch(() => {});
+                    await rtdbPatchUserFields('drivers', appState.userData.id, accountUpdate).catch(() => {});
+                    getPublicDoc('drivers', appState.userData.id).set(accountUpdate, { merge: true }).catch(() => {});
                 } else if (appState.role === 'passenger') {
                     const paxTelemetry = { id: appState.userData.id, name: appState.userData.name, ...accountUpdate };
-                    await getPublicDoc('passengers', appState.userData.id).set(paxTelemetry, { merge: true });
-                    rtdbPatchUserFields('passengers', appState.userData.id, paxTelemetry).catch(() => {});
+                    await rtdbPatchUserFields('passengers', appState.userData.id, paxTelemetry).catch(() => {});
+                    getPublicDoc('passengers', appState.userData.id).set(paxTelemetry, { merge: true }).catch(() => {});
                 } else if (appState.role === 'merchant') {
                     const merchTelemetry = {
                         server: serverCode,
@@ -7757,12 +7781,12 @@
                         lastSeen: nowMs,
                         ...(nativeFcmToken ? { fcmToken: nativeFcmToken } : {})
                     };
-                    await getPublicDoc('merchants', appState.userData.id).set(merchTelemetry, { merge: true });
-                    rtdbPatchUserFields('merchants', appState.userData.id, merchTelemetry).catch(() => {});
+                    await rtdbPatchUserFields('merchants', appState.userData.id, merchTelemetry).catch(() => {});
+                    getPublicDoc('merchants', appState.userData.id).set(merchTelemetry, { merge: true }).catch(() => {});
                 }
-                await getPublicDoc('account_locations', `${appState.role}_${appState.userData.id}`).set(telemetryPayload, { merge: true });
+                getPublicDoc('account_locations', `${appState.role}_${appState.userData.id}`).set(telemetryPayload, { merge: true }).catch(() => {});
                 if (forceSync) {
-                    await getPublicCol('device_locations').doc(`${appState.role}_${appState.userData.id}`).set(telemetryPayload, { merge: true });
+                    getPublicCol('device_locations').doc(`${appState.role}_${appState.userData.id}`).set(telemetryPayload, { merge: true }).catch(() => {});
                 }
             } catch (err) {
                 console.error("Sync Telemetry to Admin Error:", err);
@@ -8552,37 +8576,29 @@
         function fetchOrderSearchContext(timeoutMs = 5500) {
             if (orderSearchPrefetchState.inFlight) return orderSearchPrefetchState.inFlight;
             const task = (async () => {
-                // RTDB-FIRST: Baca daftar driver & orderan aktif langsung dari RTDB
-                const [rtdbDriversMap, rtdbOrdersMap] = await Promise.all([
-                    rtdbFetchNode('rtdb_users/drivers', Math.min(timeoutMs, 3800)).catch(() => null),
-                    rtdbFetchNode('rtdb_orders', Math.min(timeoutMs, 3800)).catch(() => null)
+                // RTDB-ONLY: Baca daftar driver & orderan aktif langsung dari RTDB tanpa fallback Firestore basi
+                const [rtdbDrvRes, rtdbOrdRes] = await Promise.all([
+                    rtdbRequest('rtdb_users/drivers', 'GET', null, Math.min(timeoutMs, 4800)).catch(() => null),
+                    rtdbRequest('rtdb_orders', 'GET', null, Math.min(timeoutMs, 4800)).catch(() => null)
                 ]);
-                let driversList = rtdbDriversMap ? rtdbMapToArray(rtdbDriversMap, 'id').filter((d) => Boolean(d && d.isOnline)) : null;
-                let activeOrdersList = rtdbOrdersMap ? rtdbMapToArray(rtdbOrdersMap, 'trxId').filter((o) => o && ['accepted', 'arrived'].includes(o.status)) : null;
-
-                if (!driversList || !driversList.length) {
-                    const [fsDrv, fsAct] = await Promise.all([
-                        raceServerFirestoreQuery(
-                            () => runFirestoreQueryViaRest('drivers', 'isOnline', 'EQUAL', { booleanValue: true }, 200, timeoutMs, LIGHT_SEARCH_DRIVER_FIELDS),
-                            () => getPublicCol('drivers').where('isOnline', '==', true).get(),
-                            timeoutMs
-                        ).catch(() => []),
-                        (!activeOrdersList || !activeOrdersList.length)
-                            ? fetchActiveBusyOrdersSafe(timeoutMs).catch(() => orderSearchPrefetchState.activeOrders || [])
-                            : Promise.resolve(activeOrdersList)
-                    ]);
-                    driversList = Array.isArray(fsDrv) ? fsDrv : [];
-                    activeOrdersList = Array.isArray(fsAct) ? fsAct : [];
-                }
+                const driversList = (rtdbDrvRes && rtdbDrvRes.ok && rtdbDrvRes.data && typeof rtdbDrvRes.data === 'object')
+                    ? rtdbMapToArray(rtdbDrvRes.data, 'id').filter((d) => Boolean(d && d.isOnline))
+                    : [];
+                const activeOrdersList = (rtdbOrdRes && rtdbOrdRes.ok && rtdbOrdRes.data && typeof rtdbOrdRes.data === 'object')
+                    ? rtdbMapToArray(rtdbOrdRes.data, 'trxId').filter((o) => o && ['accepted', 'arrived'].includes(o.status))
+                    : [];
 
                 const result = {
                     fetchedAt: Date.now(),
-                    drivers: Array.isArray(driversList) ? driversList : [],
-                    activeOrders: Array.isArray(activeOrdersList) ? activeOrdersList : []
+                    rtdbOk: Boolean(rtdbDrvRes && rtdbDrvRes.ok),
+                    drivers: driversList,
+                    activeOrders: activeOrdersList
                 };
-                orderSearchPrefetchState.fetchedAt = result.fetchedAt;
-                orderSearchPrefetchState.drivers = result.drivers;
-                orderSearchPrefetchState.activeOrders = result.activeOrders;
+                if (result.rtdbOk) {
+                    orderSearchPrefetchState.fetchedAt = result.fetchedAt;
+                    orderSearchPrefetchState.drivers = result.drivers;
+                    orderSearchPrefetchState.activeOrders = result.activeOrders;
+                }
                 return result;
             })().finally(() => {
                 if (orderSearchPrefetchState.inFlight === task) {
@@ -8705,24 +8721,25 @@
                         3200
                     ).catch(() => null);
 
+                    const liveSearchPromise = fetchOrderSearchContext(5200);
                     const hasFreshPrefetch = Array.isArray(orderSearchPrefetchState.drivers) &&
-                        (Date.now() - orderSearchPrefetchState.fetchedAt) < 25000;
-                    const liveSearchPromise = fetchOrderSearchContext(hasFreshPrefetch ? 1800 : 5500);
+                        (Date.now() - orderSearchPrefetchState.fetchedAt) < 12000;
 
-                    const searchWithFallbackPromise = hasFreshPrefetch
-                        ? Promise.race([
-                            liveSearchPromise.then((res) => ({ ...res, fromPrefetch: false })).catch(() => null),
-                            new Promise((resolve) => setTimeout(() => resolve({
-                                drivers: orderSearchPrefetchState.drivers,
-                                activeOrders: orderSearchPrefetchState.activeOrders || [],
-                                fromPrefetch: true
-                            }), 1700))
-                        ]).then((res) => res || {
-                            drivers: orderSearchPrefetchState.drivers,
-                            activeOrders: orderSearchPrefetchState.activeOrders || [],
-                            fromPrefetch: true
+                    const searchWithFallbackPromise = liveSearchPromise
+                        .then((res) => {
+                            if (res && res.rtdbOk) return { ...res, fromPrefetch: false };
+                            if (hasFreshPrefetch) {
+                                return {
+                                    drivers: orderSearchPrefetchState.drivers,
+                                    activeOrders: orderSearchPrefetchState.activeOrders || [],
+                                    fromPrefetch: true
+                                };
+                            }
+                            return { ...(res || {}), drivers: res?.drivers || [], activeOrders: res?.activeOrders || [], fromPrefetch: false };
                         })
-                        : liveSearchPromise.then((res) => ({ ...res, fromPrefetch: false }));
+                        .catch(() => (hasFreshPrefetch
+                            ? { drivers: orderSearchPrefetchState.drivers, activeOrders: orderSearchPrefetchState.activeOrders || [], fromPrefetch: true }
+                            : { drivers: [], activeOrders: [], fromPrefetch: false }));
 
                     const [freshPos, existingPaxOrders, searchCtx] = await Promise.all([
                         quickGpsPromise,
@@ -8781,24 +8798,10 @@
                         paxServer
                     );
 
-                    if (availableDrivers.length === 0 && searchCtx?.fromPrefetch) {
-                        const freshCtx = await liveSearchPromise.catch(() => null);
-                        if (freshCtx) {
-                            availableDrivers = findAvailableDriversFromContext(
-                                freshCtx.drivers,
-                                freshCtx.activeOrders,
-                                paxLat,
-                                paxLng,
-                                vehicleNeeded,
-                                paxServer
-                            );
-                        }
-                    }
-
-                    if (availableDrivers.length > 0 && searchCtx?.fromPrefetch) {
+                    if (availableDrivers.length > 0) {
                         const checkedDrivers = await Promise.all(
                             availableDrivers.map((d) =>
-                                isDriverEligibleAndFreeForOffer(d.id, '').then((free) => (free ? d : null)).catch(() => d)
+                                isDriverEligibleAndFreeForOffer(d.id, '').then((free) => (free ? d : null)).catch(() => null)
                             )
                         );
                         availableDrivers = checkedDrivers.filter(Boolean);
@@ -8900,30 +8903,12 @@
 
         async function isDriverEligibleAndFreeForOffer(driverId, currentOrderTrxId = '') {
             try {
-                const [drvList, driverOrdersList] = await Promise.all([
-                    raceServerFirestoreQuery(
-                        () => runFirestoreQueryViaRest('drivers', 'id', 'EQUAL', { stringValue: String(driverId) }, 3, 3200),
-                        () => getPublicDoc('drivers', driverId).get().then(s => {
-                            const arr = [];
-                            if (s && s.exists) {
-                                const d = s.data();
-                                if (d) arr.push({ ...d, id: d.id || s.id });
-                            }
-                            return { forEach: (fn) => arr.forEach(item => fn({ id: item.id, data: () => item })), metadata: s?.metadata };
-                        }),
-                        3500
-                    ).catch(() => null),
-                    raceServerFirestoreQuery(
-                        () => runFirestoreQueryViaRest('orders', 'driverId', 'EQUAL', { stringValue: String(driverId) }, 30, 3200),
-                        () => getPublicCol('orders').where('driverId', '==', driverId).get(),
-                        3500
-                    ).catch(() => null)
+                const cleanId = String(driverId || '').trim();
+                if (!cleanId) return false;
+                const [d, driverOrdersList] = await Promise.all([
+                    rtdbFetchUserProfile('drivers', cleanId).catch(() => null),
+                    rtdbFetchOrdersByIndex('rtdb_orders_by_driver', cleanId, 3200).catch(() => null)
                 ]);
-                let d = Array.isArray(drvList) && drvList.length > 0 ? drvList[0] : null;
-                if (!d && db) {
-                    const drvSnap = await getPublicDoc('drivers', driverId).get().catch(() => null);
-                    if (drvSnap && drvSnap.exists) d = drvSnap.data();
-                }
                 if (!d) return false;
                 if (isAccountSuspendedData(d) || d.deletedByAdmin || d.status === 'deleted') return false;
                 if (!hasDriverFormalPhoto(d) || !isDriverActivatedByAdmin(d)) return false;
@@ -8934,18 +8919,10 @@
                     driverOrdersList.forEach(o => {
                         if (o && o.trxId !== currentOrderTrxId && ['accepted', 'arrived'].includes(o.status)) hasActiveOrder = true;
                     });
-                } else if (db) {
-                    const activeSnap = await getPublicCol('orders').where('driverId', '==', driverId).get().catch(() => null);
-                    if (activeSnap) {
-                        activeSnap.forEach(oDoc => {
-                            const o = oDoc.data();
-                            if (o && o.trxId !== currentOrderTrxId && ['accepted', 'arrived'].includes(o.status)) hasActiveOrder = true;
-                        });
-                    }
                 }
                 return !hasActiveOrder;
             } catch (_) {
-                return true;
+                return false;
             }
         }
 
@@ -9701,16 +9678,15 @@
         async function writeDriverDocSafe(driverId, payloadObj, isMerge = false) {
             const timeoutMs = 6500;
             const { fsPayload, balancePromise } = rtdbSeparateBalanceForWrite('drivers', driverId, payloadObj);
+            const rtdbOk = await rtdbMirrorDocWriteSafe('drivers', driverId, payloadObj, !isMerge).catch(() => false);
+            if (balancePromise) await balancePromise;
+            if (!fsPayload || Object.keys(fsPayload).length === 0) return;
+
             try {
-                if (db && fsPayload && Object.keys(fsPayload).length > 0) {
+                if (db) {
                     const ref = db.collection('drivers').doc(driverId);
                     const op = isMerge ? ref.set(fsPayload, { merge: true }) : ref.set(fsPayload);
                     await withTimeoutPromise(op, timeoutMs, 'Firestore write timeout');
-                    rtdbMirrorDocWriteSafe('drivers', driverId, payloadObj, !isMerge);
-                    return;
-                }
-                if (!fsPayload || Object.keys(fsPayload).length === 0) {
-                    if (balancePromise) await balancePromise;
                     return;
                 }
             } catch (_) {}
@@ -9719,10 +9695,7 @@
             Object.keys(fsPayload || {}).forEach((k) => {
                 if (fsPayload[k] !== undefined) fields[k] = encodeFirestoreRestValue(fsPayload[k]);
             });
-            if (Object.keys(fields).length === 0) {
-                rtdbMirrorDocWriteSafe('drivers', driverId, payloadObj, !isMerge);
-                return;
-            }
+            if (Object.keys(fields).length === 0) return;
             const masks = isMerge
                 ? Object.keys(fields).map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&')
                 : '';
@@ -9751,13 +9724,11 @@
             };
             try {
                 await doPatch(Boolean(idToken));
-                rtdbMirrorDocWriteSafe('drivers', driverId, payloadObj, !isMerge);
             } catch (err) {
                 if (idToken && (err?.httpStatus === 401 || err?.httpStatus === 403)) {
-                    await doPatch(false);
-                    rtdbMirrorDocWriteSafe('drivers', driverId, payloadObj, !isMerge);
-                    return;
+                    try { await doPatch(false); return; } catch (e2) { if (rtdbOk) return; throw e2; }
                 }
+                if (rtdbOk) return;
                 throw err;
             }
         }
@@ -9869,6 +9840,8 @@
                 }
             };
 
+            const rtdbPromise = rtdbMirrorOrder({ ...orderPayload, trxId }).catch(() => false);
+
             const sdkPromise = db
                 ? (isMerge
                     ? getPublicDoc('orders', trxId).set(orderPayload, { merge: true })
@@ -9877,11 +9850,15 @@
             sdkPromise.catch(() => {});
 
             const ok = await withTimeoutPromise(
-                firstFulfilledPromise([restWithRetry(), sdkPromise]),
+                firstFulfilledPromise([
+                    rtdbPromise.then((rOk) => (rOk ? true : Promise.reject(new Error('RTDB order write skipped')))),
+                    restWithRetry(),
+                    sdkPromise
+                ]),
                 timeoutMs + 1200,
                 'Koneksi ke server terlalu lambat. Silakan coba klik lagi.'
             );
-            rtdbMirrorOrder({ ...orderPayload, trxId }).catch(() => {});
+            restWithRetry().catch(() => {});
             return ok;
         }
 
@@ -10769,21 +10746,21 @@
                 saveSessionState();
                 updateDriverUI(appState.userData);
                 await ensureFirebaseAuth();
+                const nowOnlineMs = Date.now();
                 const currFcmToken = getNativeFcmToken();
                 const driverUpdateFields = {
-                    isOnline: wantOnline, lat: appState.location.lat, lng: appState.location.lng,
-                    kecamatan: getCurrentLocationLabel(), currentLocation: getCurrentLocationLabel(), server: getActiveAccountServer(), lastSeen: Date.now(),
+                    isOnline: wantOnline, isOnlineUpdatedAt: nowOnlineMs,
+                    lat: appState.location.lat, lng: appState.location.lng,
+                    kecamatan: getCurrentLocationLabel(), currentLocation: getCurrentLocationLabel(), server: getActiveAccountServer(), lastSeen: nowOnlineMs,
                     ...(currFcmToken ? { fcmToken: currFcmToken } : {})
                 };
-                await getPublicDoc('drivers', appState.userData.id).update(driverUpdateFields);
-                rtdbPatchUserFields('drivers', appState.userData.id, {
-                    isOnline: wantOnline,
-                    lat: driverUpdateFields.lat,
-                    lng: driverUpdateFields.lng,
-                    server: driverUpdateFields.server,
-                    lastSeen: driverUpdateFields.lastSeen
-                }).catch(() => {});
-                await syncAccountTelemetryToAdmin(true);
+                const rtdbOk = await rtdbMirrorAccountRecord('driver', { ...appState.userData, ...driverUpdateFields }).catch(() => false);
+                try {
+                    await getPublicDoc('drivers', appState.userData.id).update(driverUpdateFields);
+                } catch (fsErr) {
+                    if (!rtdbOk) throw fsErr;
+                }
+                syncAccountTelemetryToAdmin(true).catch(() => {});
                 if (wantOnline && !window.__exactAlarmPrompted && hasNativeAndroidBridge() &&
                     typeof window.AndroidBridge.canScheduleExactBackgroundAlarms === 'function' &&
                     !window.AndroidBridge.canScheduleExactBackgroundAlarms()) {
@@ -10885,12 +10862,12 @@
                         Boolean(appState.userData?.activeOrderId && appState.userData.activeOrderId !== order.trxId);
 
                     if (order.status === 'searching' && order.targetDriverId === driverId && !isOfferDismissedLocally(order)) {
-                        if (assignedLoaded && driverHasOngoingOtherOrder && order.trxId !== appState.activeOrderId) {
+                        if (assignedLoaded && (driverHasOngoingOtherOrder || !appState.userData.isOnline || Number(appState.userData.balance || 0) < 1500 || isAccountCurrentlySuspended) && order.trxId !== appState.activeOrderId) {
                             markOfferDismissedLocally(order);
                             advanceOrderToNextDriver(order, { explicitDriverReject: true }).catch(() => {});
                             return;
                         }
-                        if (assignedLoaded && !driverHasOngoingOtherOrder && appState.userData.isOnline && !isAccountCurrentlySuspended && !forceUpdOpen) {
+                        if (assignedLoaded && !driverHasOngoingOtherOrder && appState.userData.isOnline && Number(appState.userData.balance || 0) >= 1500 && !isAccountCurrentlySuspended && !forceUpdOpen) {
                             hasIncoming = true;
                             const prevInc = appState.incomingOrderData;
                             const isSameOffer = prevInc &&
@@ -14259,15 +14236,13 @@
                 syncActiveTransactionLockUI();
                 syncFloatingCsVisibility();
                 evaluateAdminUpdateState();
-                if (prevRole === 'driver' && prevUserId && db) {
-                    await Promise.race([getPublicDoc('drivers', prevUserId).update({ isOnline: false }), new Promise(r => setTimeout(r, 1500))]).catch(() => {});
-                    rtdbPatchUserFields('drivers', prevUserId, { isOnline: false }).catch(() => {});
+                if (prevRole === 'driver' && prevUserId) {
+                    await Promise.race([rtdbPatchUserFields('drivers', prevUserId, { isOnline: false, isOnlineUpdatedAt: Date.now() }), new Promise(r => setTimeout(r, 1500))]).catch(() => {});
+                    if (db) getPublicDoc('drivers', prevUserId).update({ isOnline: false }).catch(() => {});
                 } else if (prevRole === 'merchant' && prevUserId) {
                     if (typeof clearLocalMerchantOnlinePref === 'function') clearLocalMerchantOnlinePref(prevUserId);
-                    if (db) {
-                        await Promise.race([getPublicDoc('merchants', prevUserId).update({ isOnline: false, isOnlineUpdatedAt: Date.now() }), new Promise(r => setTimeout(r, 1500))]).catch(() => {});
-                    }
-                    rtdbPatchUserFields('merchants', prevUserId, { isOnline: false, isOnlineUpdatedAt: Date.now() }).catch(() => {});
+                    await Promise.race([rtdbPatchUserFields('merchants', prevUserId, { isOnline: false, isOnlineUpdatedAt: Date.now() }), new Promise(r => setTimeout(r, 1500))]).catch(() => {});
+                    if (db) getPublicDoc('merchants', prevUserId).update({ isOnline: false, isOnlineUpdatedAt: Date.now() }).catch(() => {});
                 }
                 if (prevRole && prevUserId && db) {
                     getPublicDoc('account_locations', `${prevRole}_${prevUserId}`).set({ isOnline: false, lastSeen: Date.now() }, { merge: true }).catch(() => {});
@@ -15145,16 +15120,15 @@
         async function writeGenericDocSafe(colName, docId, payloadObj, isMerge = false) {
             const timeoutMs = 6500;
             const { fsPayload, balancePromise } = rtdbSeparateBalanceForWrite(colName, docId, payloadObj);
+            const rtdbOk = await rtdbMirrorDocWriteSafe(colName, docId, payloadObj, !isMerge).catch(() => false);
+            if (balancePromise) await balancePromise;
+            if (!fsPayload || Object.keys(fsPayload).length === 0) return true;
+
             try {
-                if (db && fsPayload && Object.keys(fsPayload).length > 0) {
+                if (db) {
                     const ref = db.collection(colName).doc(docId);
                     const op = isMerge ? ref.set(fsPayload, { merge: true }) : ref.set(fsPayload);
                     await withTimeoutPromise(op, timeoutMs, 'Firestore write timeout');
-                    rtdbMirrorDocWriteSafe(colName, docId, payloadObj, !isMerge);
-                    return true;
-                }
-                if (!fsPayload || Object.keys(fsPayload).length === 0) {
-                    if (balancePromise) await balancePromise;
                     return true;
                 }
             } catch (_) {}
@@ -15163,10 +15137,7 @@
             Object.keys(fsPayload || {}).forEach((k) => {
                 if (fsPayload[k] !== undefined) fields[k] = encodeFirestoreRestValue(fsPayload[k]);
             });
-            if (Object.keys(fields).length === 0) {
-                rtdbMirrorDocWriteSafe(colName, docId, payloadObj, !isMerge);
-                return true;
-            }
+            if (Object.keys(fields).length === 0) return true;
             const masks = isMerge
                 ? Object.keys(fields).map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&')
                 : '';
@@ -15195,15 +15166,12 @@
                 }
             };
             try {
-                const ok = await doPatch(Boolean(idToken));
-                rtdbMirrorDocWriteSafe(colName, docId, payloadObj, !isMerge);
-                return ok;
+                return await doPatch(Boolean(idToken));
             } catch (err) {
                 if (idToken && (err?.httpStatus === 401 || err?.httpStatus === 403)) {
-                    const ok = await doPatch(false);
-                    rtdbMirrorDocWriteSafe(colName, docId, payloadObj, !isMerge);
-                    return ok;
+                    try { return await doPatch(false); } catch (e2) { if (rtdbOk) return true; throw e2; }
                 }
+                if (rtdbOk) return true;
                 throw err;
             }
         }
@@ -17784,22 +17752,27 @@
             saveSessionState();
             try {
                 const fcmToken = getNativeFcmToken();
-                await writeMerchantDocSafe(appState.userData.id, {
+                const rtdbOk = await rtdbMirrorAccountRecord('merchant', {
+                    ...appState.userData,
                     isOnline: nextOnline,
                     isOnlineUpdatedAt: nowMs,
                     lastSeen: nowMs,
                     server: getActiveAccountServer(),
                     ...(fcmToken ? { fcmToken } : {})
-                }, true);
+                }).catch(() => false);
+                try {
+                    await writeMerchantDocSafe(appState.userData.id, {
+                        isOnline: nextOnline,
+                        isOnlineUpdatedAt: nowMs,
+                        lastSeen: nowMs,
+                        server: getActiveAccountServer(),
+                        ...(fcmToken ? { fcmToken } : {})
+                    }, true);
+                } catch (fsErr) {
+                    if (!rtdbOk) throw fsErr;
+                }
                 setLocalMerchantOnlinePref(appState.userData.id, nextOnline, nowMs, true);
-                rtdbMirrorAccountRecord('merchant', {
-                    ...appState.userData,
-                    isOnline: nextOnline,
-                    isOnlineUpdatedAt: nowMs,
-                    lastSeen: nowMs,
-                    server: getActiveAccountServer()
-                }).catch(() => {});
-                await syncAccountTelemetryToAdmin(true);
+                syncAccountTelemetryToAdmin(true).catch(() => {});
             } catch (err) {
                 appState.userData.isOnline = prevOnline;
                 setLocalMerchantOnlinePref(appState.userData.id, prevOnline, Date.now(), true);
