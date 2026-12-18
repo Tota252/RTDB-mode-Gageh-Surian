@@ -3141,7 +3141,7 @@
                 }
             }
             const path = customPath || rtdbResolveColBasePath(c, filters);
-            const readTimeoutMs = c === 'food_menus' ? 18000 : (c === 'merchants' ? 12000 : 4500);
+            const readTimeoutMs = c === 'food_menus' ? 35000 : (c === 'merchants' ? 25000 : 4500);
             const res = await rtdbRequest(path, 'GET', null, readTimeoutMs);
             if (!res || !res.ok) return { ok: false, rows: [] };
             const rawMap = res.data;
@@ -3211,7 +3211,7 @@
         function rtdbColInterval(colName, subCol = '') {
             if (subCol === 'callerCandidates' || subCol === 'calleeCandidates' || colName === 'calls') return 1400;
             if (subCol === 'messages' || colName === 'orders') return 2200;
-            if (colName === 'food_menus' || colName === 'merchants') return 12000;
+            if (colName === 'food_menus' || colName === 'merchants') return 45000;
             if (colName === 'app_config' || colName === 'server_configs' || colName === 'broadcasts' || colName === 'status_notifications') return 15000;
             return 4000;
         }
@@ -5808,6 +5808,9 @@
                     Object.prototype.hasOwnProperty.call(clean, 'driverId');
                 if (!existingCached && touchesRouting && !clean.paxId) {
                     existingCached = await rtdbFetchOrderById(trxId, 2200).catch(() => null);
+                }
+                if (existingCached && (existingCached.status === 'cancelled' || existingCached.status === 'completed') && clean.status === 'searching' && Number(clean.reactivatedByAdminAt || 0) <= Math.max(Number(existingCached.cancelledAt || 0), Number(existingCached.completedAt || 0))) {
+                    return false;
                 }
                 const mergedPreview = { ...(existingCached || {}), ...clean, trxId, updatedAt: nowMs };
                 const isFullSnapshot = Object.keys(clean).length >= 6 && Boolean(clean.paxId);
@@ -15328,63 +15331,27 @@
             }
         }
 
+        let foodCatalogRefreshTimer = null;
+        let foodCatalogInFlightPromise = null;
+        let foodCatalogLoadError = false;
+
         function startPublicFoodListeners() {
             startPublicFoodConfigListener();
-            const listenersWereIdle = !unsubPublicMerchants || !unsubPublicFoodMenus;
-            if (listenersWereIdle) {
-                lastFoodListenersStartedMs = Date.now();
-            }
-
-            if (!unsubPublicMerchants) {
-                unsubPublicMerchants = getPublicCol('merchants').where('isOnline', '==', true).onSnapshot((snap) => {
-                    const nextMap = new Map();
-                    if (snap) {
-                        snap.forEach((docSnap) => {
-                            const m = docSnap.data();
-                            if (!m) return;
-                            const id = String(m.id || docSnap.id || '').trim();
-                            if (!id) return;
-                            const hasBalanceVal = m.balance !== undefined && m.balance !== null && m.balance !== '';
-                            const active = (m.activationStatus === 'approved' || m.isActivated === true) &&
-                                !m.deletedByAdmin &&
-                                m.status !== 'deleted' &&
-                                !isAccountSuspendedData(m) &&
-                                Boolean(m.isOnline) &&
-                                (!hasBalanceVal || Number(m.balance) >= 1500);
-                            if (active) nextMap.set(id, { ...m, id });
-                        });
+            lastFoodListenersStartedMs = Date.now();
+            if (!foodCatalogRefreshTimer) {
+                foodCatalogRefreshTimer = setInterval(() => {
+                    const modalOpen = !document.getElementById('modal-food-home')?.classList.contains('hidden');
+                    if (modalOpen && document.visibilityState !== 'hidden') {
+                        window.refreshFoodCatalog(false);
                     }
-                    publicMerchantsMap = nextMap;
-                    foodMerchantsInitialized = true;
-                    renderFoodCatalogLists();
-                }, () => {});
-            }
-
-            if (!unsubPublicFoodMenus) {
-                unsubPublicFoodMenus = getPublicCol('food_menus').where('approvalStatus', '==', 'approved').onSnapshot((snap) => {
-                    const list = [];
-                    if (snap) {
-                        snap.forEach((docSnap) => {
-                            const item = docSnap.data();
-                            if (!item) return;
-                            const id = String(item.id || docSnap.id || '').trim();
-                            if (!id) return;
-                            if (item.approvalStatus === 'approved' && item.isAvailable !== false && Number(item.stock || 0) > 0 && !item.deletedByAdmin) {
-                                list.push({ ...item, id });
-                            }
-                        });
-                    }
-                    list.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
-                    publicFoodMenusList = list;
-                    foodCatalogInitialized = true;
-                    renderFoodCatalogLists();
-                }, () => {});
+                }, 45000);
             }
         }
 
         function stopPublicFoodCatalogListeners() {
             if (unsubPublicMerchants) { unsubPublicMerchants(); unsubPublicMerchants = null; }
             if (unsubPublicFoodMenus) { unsubPublicFoodMenus(); unsubPublicFoodMenus = null; }
+            if (foodCatalogRefreshTimer) { clearInterval(foodCatalogRefreshTimer); foodCatalogRefreshTimer = null; }
         }
 
         let activeFoodCategoryFilter = 'all';
@@ -15558,7 +15525,9 @@
                 if (catBarEl) catBarEl.classList.add('hidden');
                 if (merchSecEl) merchSecEl.classList.add('hidden');
                 if (gridSecEl) gridSecEl.classList.add('hidden');
-                recListEl.innerHTML = '<div class="w-full py-8 text-center text-xs text-slate-400">Memuat daftar menu...</div>';
+                recListEl.innerHTML = foodCatalogLoadError
+                    ? '<div class="w-full py-6 px-4 text-center text-xs text-slate-500 bg-white rounded-2xl border border-slate-200 space-y-2"><p>Koneksi lambat saat memuat katalog menu.</p><button type="button" onclick="refreshFoodCatalog(true)" class="px-4 py-2 rounded-xl bg-orange-600 text-white font-bold text-xs">Muat Ulang Menu</button></div>'
+                    : '<div class="w-full py-8 text-center text-xs text-slate-400">Memuat daftar menu...</div>';
                 return;
             }
             if (items.length === 0) {
@@ -15955,62 +15924,78 @@
         window.refreshFoodCatalog = async (forceRefresh = false) => {
             startPublicFoodListeners();
             const now = Date.now();
-            if (!forceRefresh && unsubPublicMerchants && unsubPublicFoodMenus && foodCatalogInitialized && foodMerchantsInitialized && (now - lastFoodCatalogRefreshMs) < 45000) {
+            if (!forceRefresh && foodCatalogInitialized && foodMerchantsInitialized && (now - lastFoodCatalogRefreshMs) < 45000) {
                 renderFoodConfigUiState();
                 renderFoodCatalogLists();
                 return;
             }
+            if (foodCatalogInFlightPromise) {
+                return foodCatalogInFlightPromise;
+            }
             lastFoodCatalogRefreshMs = now;
-            try {
-                const [cfgRes, merchRes, menusRes] = await Promise.all([
-                    rtdbRequest('rtdb_app_config/food_config', 'GET', null, 6000).catch(() => null),
-                    rtdbRequest('rtdb_users/merchants', 'GET', null, 12000).catch(() => null),
-                    rtdbRequest('rtdb_food_menus', 'GET', null, 18000).catch(() => null)
-                ]);
-                if (cfgRes && cfgRes.ok && cfgRes.data && typeof cfgRes.data === 'object') {
-                    const cfgDoc = cfgRes.data;
-                    foodServiceConfig = {
-                        isOnline: cfgDoc.isOnline !== false,
-                        scheduleEnabled: Boolean(cfgDoc.scheduleEnabled),
-                        openTime: String(cfgDoc.openTime || '06:00'),
-                        closeTime: String(cfgDoc.closeTime || '22:00'),
-                        qrisImageUrl: String(cfgDoc.qrisImageUrl || '')
-                    };
+            foodCatalogLoadError = false;
+            foodCatalogInFlightPromise = (async () => {
+                try {
+                    const [cfgRes, merchRes, menusRes] = await Promise.all([
+                        rtdbRequest('rtdb_app_config/food_config', 'GET', null, 8000).catch(() => null),
+                        rtdbRequest('rtdb_users/merchants', 'GET', null, 25000).catch(() => null),
+                        rtdbRequest('rtdb_food_menus', 'GET', null, 35000).catch(() => null)
+                    ]);
+                    if (cfgRes && cfgRes.ok && cfgRes.data && typeof cfgRes.data === 'object') {
+                        const cfgDoc = cfgRes.data;
+                        foodServiceConfig = {
+                            isOnline: cfgDoc.isOnline !== false,
+                            scheduleEnabled: Boolean(cfgDoc.scheduleEnabled),
+                            openTime: String(cfgDoc.openTime || '06:00'),
+                            closeTime: String(cfgDoc.closeTime || '22:00'),
+                            qrisImageUrl: String(cfgDoc.qrisImageUrl || '')
+                        };
+                    }
+                    if (merchRes && merchRes.ok) {
+                        const mRows = (merchRes.data && typeof merchRes.data === 'object')
+                            ? rtdbMapToArray(merchRes.data, 'id').filter((m) => m && m.isOnline === true)
+                            : [];
+                        const nextMap = new Map();
+                        mRows.forEach((m) => {
+                            if (!m) return;
+                            const id = String(m.id || m.docId || '').trim();
+                            const hasBalanceVal = m.balance !== undefined && m.balance !== null && m.balance !== '';
+                            const active = (m.activationStatus === 'approved' || m.isActivated === true) &&
+                                !m.deletedByAdmin && m.status !== 'deleted' && !isAccountSuspendedData(m) &&
+                                Boolean(m.isOnline) && (!hasBalanceVal || Number(m.balance) >= 1500);
+                            if (id && active) nextMap.set(id, { ...m, id });
+                        });
+                        publicMerchantsMap = nextMap;
+                        foodMerchantsInitialized = true;
+                    } else {
+                        foodCatalogLoadError = true;
+                    }
+                    if (menusRes && menusRes.ok) {
+                        const menuRows = (menusRes.data && typeof menusRes.data === 'object')
+                            ? rtdbMapToArray(menusRes.data, 'id').filter((item) => item && item.approvalStatus === 'approved')
+                            : [];
+                        const list = [];
+                        menuRows.forEach((item) => {
+                            if (item && item.approvalStatus === 'approved' && item.isAvailable !== false && Number(item.stock || 0) > 0 && !item.deletedByAdmin) {
+                                list.push({ ...item, id: String(item.id || item.docId || '').trim() });
+                            }
+                        });
+                        list.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
+                        publicFoodMenusList = list;
+                        foodCatalogInitialized = true;
+                    } else {
+                        foodCatalogLoadError = true;
+                    }
+                    renderFoodConfigUiState();
+                    renderFoodCatalogLists();
+                } catch (_) {
+                    foodCatalogLoadError = true;
+                    renderFoodCatalogLists();
+                } finally {
+                    foodCatalogInFlightPromise = null;
                 }
-                if (merchRes && merchRes.ok) {
-                    const mRows = (merchRes.data && typeof merchRes.data === 'object')
-                        ? rtdbMapToArray(merchRes.data, 'id').filter((m) => m && m.isOnline === true)
-                        : [];
-                    const nextMap = new Map();
-                    mRows.forEach((m) => {
-                        if (!m) return;
-                        const id = String(m.id || m.docId || '').trim();
-                        const hasBalanceVal = m.balance !== undefined && m.balance !== null && m.balance !== '';
-                        const active = (m.activationStatus === 'approved' || m.isActivated === true) &&
-                            !m.deletedByAdmin && m.status !== 'deleted' && !isAccountSuspendedData(m) &&
-                            Boolean(m.isOnline) && (!hasBalanceVal || Number(m.balance) >= 1500);
-                        if (id && active) nextMap.set(id, { ...m, id });
-                    });
-                    publicMerchantsMap = nextMap;
-                    foodMerchantsInitialized = true;
-                }
-                if (menusRes && menusRes.ok) {
-                    const menuRows = (menusRes.data && typeof menusRes.data === 'object')
-                        ? rtdbMapToArray(menusRes.data, 'id').filter((item) => item && item.approvalStatus === 'approved')
-                        : [];
-                    const list = [];
-                    menuRows.forEach((item) => {
-                        if (item && item.approvalStatus === 'approved' && item.isAvailable !== false && Number(item.stock || 0) > 0 && !item.deletedByAdmin) {
-                            list.push({ ...item, id: String(item.id || item.docId || '').trim() });
-                        }
-                    });
-                    list.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
-                    publicFoodMenusList = list;
-                    foodCatalogInitialized = true;
-                }
-                renderFoodConfigUiState();
-                renderFoodCatalogLists();
-            } catch (_) {}
+            })();
+            return foodCatalogInFlightPromise;
         };
 
         function getFoodDetailSelectedVariantsTotal() {
