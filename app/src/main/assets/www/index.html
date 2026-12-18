@@ -1877,7 +1877,7 @@
                         </h4>
                         <p class="text-[10px] text-slate-500 font-medium mt-0.5">Geser ke samping untuk lihat menu favorit</p>
                     </div>
-                    <button type="button" onclick="refreshFoodCatalog()" class="text-[11px] font-extrabold text-orange-700 bg-orange-50 hover:bg-orange-100 border border-orange-200/80 px-2.5 py-1.5 rounded-xl flex items-center gap-1.5 shrink-0">
+                    <button type="button" onclick="refreshFoodCatalog(true)" class="text-[11px] font-extrabold text-orange-700 bg-orange-50 hover:bg-orange-100 border border-orange-200/80 px-2.5 py-1.5 rounded-xl flex items-center gap-1.5 shrink-0">
                         <i class="fas fa-rotate-right text-[10px]"></i> Segarkan
                     </button>
                 </div>
@@ -3054,7 +3054,8 @@
                     rtdbMirrorGenericDoc('passengers', id, clean).catch(() => {});
                     return;
                 }
-                rtdbRequest(`rtdb_${c}/${id}`, 'PATCH', sanitizeObjForRtdb({ ...clean, id, updatedAt: Date.now() }), 4200).catch(() => {});
+                const writeTimeoutMs = c === 'food_menus' ? 16000 : 4500;
+                rtdbRequest(`rtdb_${c}/${id}`, 'PATCH', sanitizeObjForRtdb({ ...clean, id, updatedAt: Date.now() }), writeTimeoutMs).catch(() => {});
             } catch (_) {}
         }
 
@@ -3141,7 +3142,8 @@
                 }
             }
             const path = customPath || rtdbResolveColBasePath(c, filters);
-            const res = await rtdbRequest(path, 'GET', null, 4500);
+            const readTimeoutMs = c === 'food_menus' ? 18000 : (c === 'merchants' ? 12000 : 4500);
+            const res = await rtdbRequest(path, 'GET', null, readTimeoutMs);
             if (!res || !res.ok) return { ok: false, rows: [] };
             const rawMap = res.data;
             let rows = [];
@@ -3210,6 +3212,7 @@
         function rtdbColInterval(colName, subCol = '') {
             if (subCol === 'callerCandidates' || subCol === 'calleeCandidates' || colName === 'calls') return 1400;
             if (subCol === 'messages' || colName === 'orders') return 2200;
+            if (colName === 'food_menus' || colName === 'merchants') return 12000;
             if (colName === 'app_config' || colName === 'server_configs' || colName === 'broadcasts' || colName === 'status_notifications') return 15000;
             return 4000;
         }
@@ -14817,6 +14820,7 @@
         };
         let publicMerchantsMap = new Map();
         let publicFoodMenusList = [];
+        let foodMerchantsInitialized = false;
         let foodCatalogInitialized = false;
         let foodScheduleTimer = null;
 
@@ -15324,7 +15328,6 @@
         let lastFoodListenersStartedMs = 0;
 
         function startPublicFoodConfigListener() {
-            if (!db) return;
             if (!unsubFoodConfig && !unsubAppConfigUpdate) {
                 unsubFoodConfig = getPublicDoc('app_config', 'food_config').onSnapshot((snap) => {
                     if (snap && snap.exists) {
@@ -15358,7 +15361,6 @@
         }
 
         function startPublicFoodListeners() {
-            if (!db) return;
             startPublicFoodConfigListener();
             const listenersWereIdle = !unsubPublicMerchants || !unsubPublicFoodMenus;
             if (listenersWereIdle) {
@@ -15374,16 +15376,18 @@
                             if (!m) return;
                             const id = String(m.id || docSnap.id || '').trim();
                             if (!id) return;
+                            const hasBalanceVal = m.balance !== undefined && m.balance !== null && m.balance !== '';
                             const active = (m.activationStatus === 'approved' || m.isActivated === true) &&
                                 !m.deletedByAdmin &&
                                 m.status !== 'deleted' &&
                                 !isAccountSuspendedData(m) &&
                                 Boolean(m.isOnline) &&
-                                Number(m.balance || 0) >= 1500;
+                                (!hasBalanceVal || Number(m.balance) >= 1500);
                             if (active) nextMap.set(id, { ...m, id });
                         });
                     }
                     publicMerchantsMap = nextMap;
+                    foodMerchantsInitialized = true;
                     renderFoodCatalogLists();
                 }, () => {});
             }
@@ -15419,7 +15423,7 @@
         let activeFoodMerchantFilter = '';
 
         function getActiveSellableFoodItems() {
-            return publicFoodMenusList.filter((item) => publicMerchantsMap.has(String(item.merchantId || '')));
+            return publicFoodMenusList.filter((item) => publicMerchantsMap.has(String(item.merchantId || '').trim()));
         }
 
         function renderFoodMenuCardHtml(item) {
@@ -15582,7 +15586,7 @@
                 searchResSec.classList.add('hidden');
             }
 
-            if (!foodCatalogInitialized && items.length === 0) {
+            if ((!foodCatalogInitialized || !foodMerchantsInitialized) && items.length === 0) {
                 if (catBarEl) catBarEl.classList.add('hidden');
                 if (merchSecEl) merchSecEl.classList.add('hidden');
                 if (gridSecEl) gridSecEl.classList.add('hidden');
@@ -15699,6 +15703,9 @@
             renderFoodConfigUiState();
             renderFoodCatalogLists();
             updateFoodFloatingCartBar();
+            if (!foodCatalogInitialized || !foodMerchantsInitialized || getActiveSellableFoodItems().length === 0) {
+                window.refreshFoodCatalog(true);
+            }
         };
 
         window.closeFoodCatalog = () => {
@@ -15977,56 +15984,23 @@
             'lat', 'lng', 'kecamatan', 'currentLocation', 'server'
         ];
 
-        window.refreshFoodCatalog = async () => {
+        window.refreshFoodCatalog = async (forceRefresh = false) => {
             startPublicFoodListeners();
-            if (!db) return;
             const now = Date.now();
-            if (unsubPublicMerchants && unsubPublicFoodMenus && (foodCatalogInitialized || (now - lastFoodListenersStartedMs) < 10000) && (now - lastFoodCatalogRefreshMs) < 90000) {
-                renderFoodConfigUiState();
-                renderFoodCatalogLists();
-                return;
-            }
-            if (isFirestoreQuotaCoolingDown()) {
+            if (!forceRefresh && unsubPublicMerchants && unsubPublicFoodMenus && foodCatalogInitialized && foodMerchantsInitialized && (now - lastFoodCatalogRefreshMs) < 45000) {
                 renderFoodConfigUiState();
                 renderFoodCatalogLists();
                 return;
             }
             lastFoodCatalogRefreshMs = now;
             try {
-                const [rtdbCfg, rtdbMerchMap, rtdbMenusMap] = await Promise.all([
-                    rtdbFetchNode('rtdb_app_config/food_config', 3200).catch(() => null),
-                    rtdbFetchNode('rtdb_users/merchants', 3500).catch(() => null),
-                    rtdbFetchNode('rtdb_food_menus', 3800).catch(() => null)
+                const [cfgRes, merchRes, menusRes] = await Promise.all([
+                    rtdbRequest('rtdb_app_config/food_config', 'GET', null, 6000).catch(() => null),
+                    rtdbRequest('rtdb_users/merchants', 'GET', null, 12000).catch(() => null),
+                    rtdbRequest('rtdb_food_menus', 'GET', null, 18000).catch(() => null)
                 ]);
-                let cfgDoc = (rtdbCfg && typeof rtdbCfg === 'object') ? rtdbCfg : null;
-                let mRows = (rtdbMerchMap && typeof rtdbMerchMap === 'object')
-                    ? rtdbMapToArray(rtdbMerchMap, 'id').filter((m) => m && m.isOnline === true)
-                    : null;
-                let menuRows = (rtdbMenusMap && typeof rtdbMenusMap === 'object')
-                    ? rtdbMapToArray(rtdbMenusMap, 'id').filter((item) => item && item.approvalStatus === 'approved')
-                    : null;
-
-                const needFs = !cfgDoc || !mRows || !menuRows;
-                if (needFs && !isFirestoreQuotaCoolingDown()) {
-                    const [fsCfg, fsMerch, fsMenu] = await Promise.all([
-                        cfgDoc ? Promise.resolve(cfgDoc) : fetchFirestoreDocViaRestSafe('app_config', 'food_config', 4500)
-                            .then(d => d || getPublicDoc('app_config', 'food_config').get().then(s => (s && s.exists ? s.data() : null)).catch(() => null)),
-                        mRows ? Promise.resolve(mRows) : raceServerFirestoreQuery(
-                            () => runFirestoreQueryViaRest('merchants', 'isOnline', 'EQUAL', { booleanValue: true }, 60, 5000, FOOD_MERCHANT_CATALOG_FIELDS),
-                            () => getPublicCol('merchants').where('isOnline', '==', true).get(),
-                            5200
-                        ).catch(() => null),
-                        menuRows ? Promise.resolve(menuRows) : raceServerFirestoreQuery(
-                            () => runFirestoreQueryViaRest('food_menus', 'approvalStatus', 'EQUAL', { stringValue: 'approved' }, 100, 5500),
-                            () => getPublicCol('food_menus').where('approvalStatus', '==', 'approved').get(),
-                            5800
-                        ).catch(() => null)
-                    ]);
-                    if (!cfgDoc && fsCfg) cfgDoc = fsCfg;
-                    if (!mRows && Array.isArray(fsMerch)) mRows = fsMerch;
-                    if (!menuRows && Array.isArray(fsMenu)) menuRows = fsMenu;
-                }
-                if (cfgDoc) {
+                if (cfgRes && cfgRes.ok && cfgRes.data && typeof cfgRes.data === 'object') {
+                    const cfgDoc = cfgRes.data;
                     foodServiceConfig = {
                         isOnline: cfgDoc.isOnline !== false,
                         scheduleEnabled: Boolean(cfgDoc.scheduleEnabled),
@@ -16035,17 +16009,27 @@
                         qrisImageUrl: String(cfgDoc.qrisImageUrl || '')
                     };
                 }
-                if (Array.isArray(mRows)) {
+                if (merchRes && merchRes.ok) {
+                    const mRows = (merchRes.data && typeof merchRes.data === 'object')
+                        ? rtdbMapToArray(merchRes.data, 'id').filter((m) => m && m.isOnline === true)
+                        : [];
                     const nextMap = new Map();
                     mRows.forEach((m) => {
                         if (!m) return;
                         const id = String(m.id || m.docId || '').trim();
-                        const active = (m.activationStatus === 'approved' || m.isActivated === true) && !m.deletedByAdmin && m.status !== 'deleted' && !isAccountSuspendedData(m) && Boolean(m.isOnline) && Number(m.balance || 0) >= 1500;
+                        const hasBalanceVal = m.balance !== undefined && m.balance !== null && m.balance !== '';
+                        const active = (m.activationStatus === 'approved' || m.isActivated === true) &&
+                            !m.deletedByAdmin && m.status !== 'deleted' && !isAccountSuspendedData(m) &&
+                            Boolean(m.isOnline) && (!hasBalanceVal || Number(m.balance) >= 1500);
                         if (id && active) nextMap.set(id, { ...m, id });
                     });
                     publicMerchantsMap = nextMap;
+                    foodMerchantsInitialized = true;
                 }
-                if (Array.isArray(menuRows)) {
+                if (menusRes && menusRes.ok) {
+                    const menuRows = (menusRes.data && typeof menusRes.data === 'object')
+                        ? rtdbMapToArray(menusRes.data, 'id').filter((item) => item && item.approvalStatus === 'approved')
+                        : [];
                     const list = [];
                     menuRows.forEach((item) => {
                         if (item && item.approvalStatus === 'approved' && item.isAvailable !== false && Number(item.stock || 0) > 0 && !item.deletedByAdmin) {
@@ -17808,7 +17792,8 @@
                     ...(fcmToken ? { fcmToken } : {})
                 }, true);
                 setLocalMerchantOnlinePref(appState.userData.id, nextOnline, nowMs, true);
-                rtdbPatchUserFields('merchants', appState.userData.id, {
+                rtdbMirrorAccountRecord('merchant', {
+                    ...appState.userData,
                     isOnline: nextOnline,
                     isOnlineUpdatedAt: nowMs,
                     lastSeen: nowMs,

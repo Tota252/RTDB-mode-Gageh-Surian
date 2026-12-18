@@ -1,11 +1,11 @@
 {
-  "version": "2.1.3",
+  "version": "2.1.4",
   "minNativeVersionCode": 1,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.1.3 • Baca & Saldo Full RTDB (0 Read Firestore)",
-  "message": "Seluruh pembacaan data dan pengaturan saldo kini ditangani penuh lewat RTDB tanpa memakai kuota baca Firestore; tulis & hapus tetap ke Firestore."
+  "title": "Gageh Surian v2.1.4 • Perbaikan Katalog Food RTDB",
+  "message": "Perbaikan pemuatan daftar gerai & menu Gageh Food dari RTDB agar tampil cepat dan sinkron."
 }
