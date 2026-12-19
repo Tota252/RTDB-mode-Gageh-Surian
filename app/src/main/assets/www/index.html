@@ -132,6 +132,27 @@
             -webkit-overflow-scrolling: touch;
             scroll-behavior: smooth;
         }
+        @keyframes gsFoodShimmer {
+            0% { background-position: -220% 0; }
+            100% { background-position: 220% 0; }
+        }
+        .gs-food-shimmer {
+            background: linear-gradient(90deg, #f1f5f9 25%, #e2e8f0 50%, #f1f5f9 75%);
+            background-size: 220% 100%;
+            animation: gsFoodShimmer 1.25s ease-in-out infinite;
+        }
+        @keyframes gsFoodProgressSlide {
+            0% { transform: translateX(-100%); }
+            100% { transform: translateX(300%); }
+        }
+        .gs-food-progress-bar {
+            width: 34%;
+            animation: gsFoodProgressSlide 1.05s ease-in-out infinite;
+        }
+        .gs-food-img-fade {
+            opacity: 0;
+            transition: opacity 0.28s ease-out;
+        }
         .line-clamp-1 {
             display: -webkit-box;
             -webkit-line-clamp: 1;
@@ -1846,6 +1867,16 @@
         </div>
 
         <div id="food-home-body" class="flex-1 min-h-0 overflow-y-auto px-4 pt-3.5 pb-28 space-y-5">
+            <!-- ANIMASI LOADING KATALOG FOOD (SAAT KONEKSI LEMAH) -->
+            <div id="food-loading-banner" class="hidden rounded-2xl bg-orange-50/90 border border-orange-200/80 px-3 py-2 space-y-1.5 shadow-2xs">
+                <div class="flex items-center gap-2 text-[11px] font-bold text-orange-800">
+                    <i class="fas fa-circle-notch fa-spin text-orange-500"></i>
+                    <span id="food-loading-banner-text">Mengambil daftar gerai &amp; menu terbaru...</span>
+                </div>
+                <div class="w-full h-1 rounded-full bg-orange-200/70 overflow-hidden">
+                    <div class="h-full rounded-full bg-gradient-to-r from-orange-500 to-amber-400 gs-food-progress-bar"></div>
+                </div>
+            </div>
             <div id="food-offline-alert" class="hidden p-5 rounded-3xl bg-rose-50 border-2 border-rose-200 text-center space-y-2">
                 <div class="w-14 h-14 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center text-2xl mx-auto">
                     <i class="fas fa-utensils"></i>
@@ -4053,7 +4084,7 @@
         const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
         const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
         const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
-        const OFFICIAL_OTA_MIN_VERSION = '2.1.8';
+        const OFFICIAL_OTA_MIN_VERSION = '2.1.9';
         const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
@@ -4528,8 +4559,8 @@
                             OFFICIAL_OTA_MANIFEST_URL,
                             OFFICIAL_OTA_MIN_VERSION,
                             0,
-                            'Gageh Surian v2.1.8 • Food & Sync Cloud',
-                            'Perbaikan fitur Gageh Food agar tampil stabil dan anti-downgrade.'
+                            'Gageh Surian v2.1.9 • Full Firestore & Food Cepat',
+                            'Sinkronisasi penuh Firestore (tanpa RTDB) & loading foto bertahap Gageh Food.'
                         );
                     } catch (_) {}
                 }
@@ -4881,32 +4912,39 @@
             lastBroadcastFetchMs = now;
             try {
                 await ensureFirebaseAuth().catch(() => {});
-                const [rtdbBcastMap, rtdbAppCfgMap, rtdbSrvCfgMap] = await Promise.all([
-                    rtdbFetchNode('rtdb_broadcasts', 4000).catch(() => null),
-                    rtdbFetchNode('rtdb_app_config', 4000).catch(() => null),
-                    rtdbFetchNode('rtdb_server_configs', 4000).catch(() => null)
+                const [bcastRows, fsFoodCfg, fsUpdCfg, fsOtaCfg, srvRows] = await Promise.all([
+                    raceServerFirestoreQuery(
+                        () => runFirestoreQueryViaRest('broadcasts', undefined, 'EQUAL', undefined, 40, 4000),
+                        () => db ? getPublicCol('broadcasts').limit(40).get().then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))) : Promise.reject(new Error('No SDK')),
+                        4200
+                    ).catch(() => null),
+                    fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3500).catch(() => null),
+                    fetchFirestoreDocViaRestSafe('app_config', 'driver_update', 3500).catch(() => null),
+                    fetchFirestoreDocViaRestSafe('app_config', 'web_ota', 3500).catch(() => null),
+                    raceServerFirestoreQuery(
+                        () => runFirestoreQueryViaRest('server_configs', undefined, 'EQUAL', undefined, 30, 3800),
+                        () => db ? getPublicCol('server_configs').limit(30).get().then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))) : Promise.reject(new Error('No SDK')),
+                        4000
+                    ).catch(() => null)
                 ]);
-                if (rtdbSrvCfgMap && typeof rtdbSrvCfgMap === 'object') {
-                    Object.entries(rtdbSrvCfgMap).forEach(([id, data]) => {
-                        if (data && typeof data === 'object') globalConfigUpdateDocs[`server_configs:${id}`] = data;
+                if (Array.isArray(srvRows)) {
+                    srvRows.forEach((data) => {
+                        const id = String(data?.serverId || data?.id || data?.docId || '').trim();
+                        if (id && data && typeof data === 'object') globalConfigUpdateDocs[`server_configs:${id}`] = data;
                     });
                 }
-                if (rtdbAppCfgMap && typeof rtdbAppCfgMap === 'object') {
-                    Object.entries(rtdbAppCfgMap).forEach(([id, data]) => {
-                        if (data && typeof data === 'object') globalConfigUpdateDocs[`app_config:${id}`] = data;
-                    });
-                    if (rtdbAppCfgMap.food_config && typeof applyFoodConfigFromRemoteDoc === 'function') {
-                        applyFoodConfigFromRemoteDoc(rtdbAppCfgMap.food_config);
-                    }
+                if (fsFoodCfg && typeof fsFoodCfg === 'object') {
+                    globalConfigUpdateDocs['app_config:food_config'] = fsFoodCfg;
+                    if (typeof applyFoodConfigFromRemoteDoc === 'function') applyFoodConfigFromRemoteDoc(fsFoodCfg);
                 }
+                if (fsUpdCfg && typeof fsUpdCfg === 'object') globalConfigUpdateDocs['app_config:driver_update'] = fsUpdCfg;
+                if (fsOtaCfg && typeof fsOtaCfg === 'object') globalConfigUpdateDocs['app_config:web_ota'] = fsOtaCfg;
                 if (evaluateAdminUpdateState() || isAppMaintenanceActive) return;
 
                 const rawList = [];
-                if (rtdbBcastMap && typeof rtdbBcastMap === 'object') {
-                    rtdbMapToArray(rtdbBcastMap, 'id').forEach(d => rawList.push(d));
-                }
-                if (rtdbAppCfgMap && rtdbAppCfgMap.broadcast && typeof rtdbAppCfgMap.broadcast === 'object') {
-                    rawList.push({ id: 'broadcast', ...rtdbAppCfgMap.broadcast });
+                if (Array.isArray(bcastRows)) bcastRows.forEach((d) => { if (d && typeof d === 'object') rawList.push(d); });
+                if (globalConfigUpdateDocs['app_config:broadcast'] && typeof globalConfigUpdateDocs['app_config:broadcast'] === 'object') {
+                    rawList.push({ id: 'broadcast', ...globalConfigUpdateDocs['app_config:broadcast'] });
                 }
                 const normalized = normalizeBroadcastDocs(rawList);
                 activeBroadcastList = normalized;
@@ -4986,8 +5024,6 @@
                 const delivSeenKey = `admin-deliv-${docId}-${myId}`;
                 if (!deliveredList.includes(myId) && !hasPersistentSeenEvent(delivSeenKey)) {
                     markPersistentSeenEvent(delivSeenKey);
-                    const nextDelivered = [...deliveredList, myId];
-                    rtdbRequest(`rtdb_status_notifications/${docId}`, 'PATCH', { deliveredTo: nextDelivered }, 3500).catch(() => {});
                     if (db && typeof firebase !== 'undefined' && firebase.firestore?.FieldValue?.arrayUnion) {
                         getPublicDoc('status_notifications', docId).update({
                             deliveredTo: firebase.firestore.FieldValue.arrayUnion(myId)
@@ -4998,22 +5034,25 @@
         }
 
         function startAdminStatusNotificationListener() {
+            if (!db) return;
             if (!unsubStatusNotifications) {
-                unsubStatusNotifications = rtdbSubscribeNode('rtdb_status_notifications', (rawMap) => {
-                    const list = rtdbMapToArray(rawMap, 'id');
+                unsubStatusNotifications = getPublicCol('status_notifications').limit(40).onSnapshot((snap) => {
+                    const list = snap.docs.map((docSnap) => ({ id: docSnap.id, ...(docSnap.data() || {}) }));
                     list.sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
                     cachedAdminStatusNotifs = list.slice(0, 20);
                     processAdminStatusNotifications(cachedAdminStatusNotifs);
-                }, { pollMs: 6000 });
+                }, (err) => console.warn('Status notifications listener warning:', err?.message || err));
             } else {
                 processAdminStatusNotifications(cachedAdminStatusNotifs);
             }
         }
 
         function startAdminBroadcastAndUpdateListeners() {
+            if (!db) return;
             if (!unsubBroadcasts) {
-                unsubBroadcasts = rtdbSubscribeNode('rtdb_broadcasts', (rawMap) => {
-                    const rawList = rtdbMapToArray(rawMap, 'id');
+                unsubBroadcasts = getPublicCol('broadcasts').limit(40).onSnapshot((snap) => {
+                    if (snap?.metadata?.fromCache && snap.empty && activeBroadcastList.length > 0) return;
+                    const rawList = snap.docs.map((docSnap) => ({ id: docSnap.id, ...(docSnap.data() || {}) }));
                     if (globalConfigUpdateDocs['app_config:broadcast'] && typeof globalConfigUpdateDocs['app_config:broadcast'] === 'object') {
                         rawList.push({ id: 'broadcast', ...globalConfigUpdateDocs['app_config:broadcast'] });
                     }
@@ -5028,51 +5067,41 @@
                         window.__initialBroadcastPromptDone = true;
                         openBroadcastModalWithTimer(true);
                     }
-                }, { pollMs: 8000 });
+                }, (err) => console.warn('Broadcasts listener warning:', err?.message || err));
             }
 
             if (!unsubAppConfigUpdate) {
-                unsubAppConfigUpdate = rtdbSubscribeNode('rtdb_app_config', (rawMap) => {
+                unsubAppConfigUpdate = getPublicCol('app_config').limit(30).onSnapshot((snap) => {
                     let foodCfgUpdated = false;
-                    if (rawMap && typeof rawMap === 'object') {
-                        Object.entries(rawMap).forEach(([docId, data]) => {
-                            if (!data || typeof data !== 'object') return;
-                            globalConfigUpdateDocs[`app_config:${docId}`] = data;
-                            if (docId === 'rtdb_config' && typeof data.rtdbUrl === 'string' && data.rtdbUrl.startsWith('https://')) {
-                                const cleanRtdb = data.rtdbUrl.replace(/\/+$/, '');
-                                try {
-                                    localStorage.setItem('gageh_rtdb_base_url_v1', cleanRtdb);
-                                    cachedRtdbBaseUrl = cleanRtdb;
-                                    if (hasNativeAndroidBridge() && typeof window.AndroidBridge.syncRtdbBaseUrl === 'function') {
-                                        window.AndroidBridge.syncRtdbBaseUrl(cleanRtdb);
-                                    }
-                                } catch (_) {}
+                    snap.forEach((docSnap) => {
+                        const docId = String(docSnap.id || '').trim();
+                        const data = docSnap.data();
+                        if (!docId || !data || typeof data !== 'object') return;
+                        globalConfigUpdateDocs[`app_config:${docId}`] = data;
+                        if (docId === 'food_config' && typeof applyFoodConfigFromRemoteDoc === 'function') {
+                            if (applyFoodConfigFromRemoteDoc(data, false)) {
+                                foodCfgUpdated = true;
                             }
-                            if (docId === 'food_config' && typeof applyFoodConfigFromRemoteDoc === 'function') {
-                                if (applyFoodConfigFromRemoteDoc(data, false)) {
-                                    foodCfgUpdated = true;
-                                }
-                            }
-                        });
-                    }
+                        }
+                    });
                     if (foodCfgUpdated && typeof renderFoodConfigUiState === 'function') {
                         renderFoodConfigUiState();
                     }
                     evaluateAdminUpdateState();
-                }, { pollMs: 7000 });
+                }, (err) => console.warn('App config listener warning:', err?.message || err));
             }
 
             if (!unsubServerConfigsUpdate) {
-                unsubServerConfigsUpdate = rtdbSubscribeNode('rtdb_server_configs', (rawMap) => {
-                    if (rawMap && typeof rawMap === 'object') {
-                        Object.entries(rawMap).forEach(([docId, data]) => {
-                            if (data && typeof data === 'object') {
-                                globalConfigUpdateDocs[`server_configs:${docId}`] = data;
-                            }
-                        });
-                    }
+                unsubServerConfigsUpdate = getPublicCol('server_configs').limit(30).onSnapshot((snap) => {
+                    snap.forEach((docSnap) => {
+                        const docId = String(docSnap.id || '').trim();
+                        const data = docSnap.data();
+                        if (docId && data && typeof data === 'object') {
+                            globalConfigUpdateDocs[`server_configs:${docId}`] = data;
+                        }
+                    });
                     evaluateAdminUpdateState();
-                }, { pollMs: 7000 });
+                }, (err) => console.warn('Server configs listener warning:', err?.message || err));
             }
 
             startAdminStatusNotificationListener();
@@ -5184,7 +5213,10 @@
             return list;
         }
 
+        const RTDB_DISABLED = true;
+
         async function resolveActiveRtdbBaseUrl(timeoutMs = 2600) {
+            if (RTDB_DISABLED) return '';
             if (cachedRtdbBaseUrl) return cachedRtdbBaseUrl;
             if (Date.now() < rtdbNotProvisionedUntilMs) return '';
             if (rtdbResolvePromise) return rtdbResolvePromise;
@@ -5220,6 +5252,7 @@
         }
 
         async function rtdbRequest(path, method = 'GET', bodyObj = null, timeoutMs = 4500) {
+            if (RTDB_DISABLED) return { ok: false, disabled: true, notProvisioned: true, data: null };
             const base = await resolveActiveRtdbBaseUrl(2600);
             if (!base) return { ok: false, notProvisioned: true, data: null };
             const cleanPath = String(path || '').replace(/^\/+|\/+$/g, '');
@@ -5476,6 +5509,7 @@
         }
 
         function rtdbSubscribeNode(path, onValue, opts = {}) {
+            if (RTDB_DISABLED) return () => {};
             const cleanPath = String(path || '').replace(/^\/+|\/+$/g, '');
             if (!cleanPath || typeof onValue !== 'function') return () => {};
             const pollMs = Math.max(1800, Number(opts.pollMs || 3500));
@@ -5776,7 +5810,7 @@
             }
         }
 
-        async function fetchFirestoreDocViaRestSafe(colName, docId, timeoutMs = 4500, fieldPaths = null) {
+        async function fetchFirestoreDocViaRestSafe(colName, docId, timeoutMs = 4500, fieldPaths = null, signalNotFound = false) {
             if (!colName || !docId) return null;
             const col = String(colName).trim();
             const id = String(docId).trim();
@@ -5792,12 +5826,12 @@
                     try {
                         const headers = {};
                         if (useAuth && idToken) headers['Authorization'] = `Bearer ${idToken}`;
-                        const resp = await fetch(url, { method: 'GET', headers, signal: controller.signal });
+                        const resp = await fetch(url, { method: 'GET', headers, signal: controller.signal, cache: 'no-store' });
                         if (resp.status === 429) {
                             markFirestoreQuotaExceeded();
                             throw createFirestoreQuotaError();
                         }
-                        if (resp.status === 404) return null;
+                        if (resp.status === 404) return signalNotFound ? { __notFound: true } : null;
                         if (!resp.ok) {
                             const err = new Error(`HTTP ${resp.status}`);
                             err.httpStatus = resp.status;
@@ -5824,7 +5858,7 @@
             const fetchSdk = async () => {
                 if (!db) throw new Error('No SDK');
                 const snap = await getPublicDoc(col, id).get({ source: 'server' });
-                if (!snap.exists) return null;
+                if (!snap.exists) return signalNotFound ? { __notFound: true } : null;
                 const data = snap.data() || {};
                 if (!data.id) data.id = snap.id;
                 if (col === 'orders' && !data.trxId) data.trxId = snap.id;
@@ -5871,7 +5905,7 @@
 
                     const fetchFirestoreProfile = async () => {
                         if (isFirestoreQuotaCoolingDown()) return null;
-                        return await fetchFirestoreDocViaRestSafe(col, userId, 4200, profileFieldsMask).catch(() => null);
+                        return await fetchFirestoreDocViaRestSafe(col, userId, 4200, profileFieldsMask, true).catch(() => null);
                     };
                     const fetchBoundedOrders = async (field, limitCount) => {
                         if (isFirestoreQuotaCoolingDown()) return null;
@@ -5883,30 +5917,26 @@
                         return Array.isArray(rows) ? rows : null;
                     };
 
-                    // Pembagian tegas: Profil/saldo & orderan operasional dari Firestore (bounded), panggilan/config/login fallback dari RTDB
-                    const [fsProf, rtdbSessionProf, fsOwnedOrders, fsTargetedOrders, rtdbUserCallsMap, rtdbAppCfgMap, rtdbSrvCfgMap] = await Promise.all([
+                    // 100% Firestore (RTDB diputus): profil/status hapus/suspend, saldo, orderan operasional, & food_config
+                    const [fsProf, fsOwnedOrders, fsTargetedOrders, fsFoodCfg, fsUpdCfg, fsOtaCfg] = await Promise.all([
                         fetchFirestoreProfile(),
-                        rtdbFetchUserProfile(col, userId).catch(() => null),
                         fetchBoundedOrders(ownerOrderField, orderLimit),
                         role === 'driver' ? fetchBoundedOrders('targetDriverId', 15) : Promise.resolve(null),
-                        rtdbFetchNode(`rtdb_calls_by_user/${userId}`, 3200).catch(() => null),
-                        rtdbFetchNode('rtdb_app_config', 3200).catch(() => null),
-                        rtdbFetchNode('rtdb_server_configs', 3200).catch(() => null)
+                        fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3200).catch(() => null),
+                        fetchFirestoreDocViaRestSafe('app_config', 'driver_update', 3200).catch(() => null),
+                        fetchFirestoreDocViaRestSafe('app_config', 'web_ota', 3200).catch(() => null)
                     ]);
 
-                    if (rtdbAppCfgMap && typeof rtdbAppCfgMap === 'object') {
-                        Object.entries(rtdbAppCfgMap).forEach(([k, v]) => {
-                            if (v && typeof v === 'object') globalConfigUpdateDocs[`app_config:${k}`] = v;
-                        });
-                        if (rtdbAppCfgMap.food_config && typeof applyFoodConfigFromRemoteDoc === 'function') {
-                            applyFoodConfigFromRemoteDoc(rtdbAppCfgMap.food_config);
-                        }
+                    if (fsProf && fsProf.__notFound === true) {
+                        return handleAccountDeletedByAdmin();
                     }
-                    if (rtdbSrvCfgMap && typeof rtdbSrvCfgMap === 'object') {
-                        Object.entries(rtdbSrvCfgMap).forEach(([k, v]) => {
-                            if (v && typeof v === 'object') globalConfigUpdateDocs[`server_configs:${k}`] = v;
-                        });
+
+                    if (fsFoodCfg && typeof fsFoodCfg === 'object') {
+                        globalConfigUpdateDocs['app_config:food_config'] = fsFoodCfg;
+                        if (typeof applyFoodConfigFromRemoteDoc === 'function') applyFoodConfigFromRemoteDoc(fsFoodCfg);
                     }
+                    if (fsUpdCfg && typeof fsUpdCfg === 'object') globalConfigUpdateDocs['app_config:driver_update'] = fsUpdCfg;
+                    if (fsOtaCfg && typeof fsOtaCfg === 'object') globalConfigUpdateDocs['app_config:web_ota'] = fsOtaCfg;
 
                     const ownedOrdersSnap = Array.isArray(fsOwnedOrders) && fsOwnedOrders.length > 0
                         ? _wrapSnapRows(fsOwnedOrders)
@@ -5915,22 +5945,14 @@
                         ? _wrapSnapRows(fsTargetedOrders)
                         : null;
 
-                    // Gabungkan: status sesi/suspend dari RTDB + saldo & data operasional live dari Firestore
-                    const mergedRemoteProfile = (fsProf || rtdbSessionProf)
-                        ? {
-                            ...(rtdbSessionProf || {}),
-                            ...(fsProf || {}),
-                            ...(!fsProf && appState.userData?.id === userId && typeof appState.userData?.balance === 'number'
-                                ? { balance: appState.userData.balance }
-                                : {})
-                        }
-                        : null;
-                    const serverDriverObj = fsProf || null;
-                    const resolvedProfileObj = mergedRemoteProfile;
+                    const serverDriverObj = (fsProf && !fsProf.__notFound) ? fsProf : null;
+                    const resolvedProfileObj = serverDriverObj;
+                    const rtdbSessionProf = null;
+                    const rtdbUserCallsMap = null;
 
                     if (resolvedProfileObj) {
                         const d = resolvedProfileObj;
-                        const isLiveServerProfile = (role !== 'driver' && role !== 'merchant') || Boolean(serverDriverObj || rtdbSessionProf);
+                        const isLiveServerProfile = (role !== 'driver' && role !== 'merchant') || Boolean(serverDriverObj);
                         if (isAccountSuspendedData(d)) {
                             if (role === 'driver' || role === 'merchant') d.isOnline = false;
                             appState.userData = { ...appState.userData, ...d };
@@ -6175,6 +6197,7 @@
         }
 
         function startRtdbLiveSyncLoop() {
+            if (RTDB_DISABLED) return;
             if (rtdbLiveSyncTimer) return;
             rtdbLiveSyncTimer = setInterval(async () => {
                 if (isLoggingOut || !appState.role || !appState.userData?.id) return;
@@ -8134,14 +8157,17 @@
             if (typeof startPublicFoodConfigListener === 'function') startPublicFoodConfigListener();
             evaluateAdminUpdateState();
 
-            // Hydrate cepat config + RTDB URL dari RTDB di startup (dengan fallback Firestore food_config & web_ota)
+            // Hydrate cepat config langsung dari Firestore (100% Firestore, tanpa RTDB)
             Promise.all([
-                rtdbFetchNode('rtdb_app_config', 2800).catch(() => null),
-                rtdbFetchNode('rtdb_server_configs', 2800).catch(() => null),
                 fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3000).catch(() => null),
-                fetchFirestoreDocViaRestSafe('app_config', 'web_ota', 3000).catch(() => null)
-            ]).then(([cfgMap, srvMap, fsFoodCfg, fsWebOta]) => {
-                let touched = false;
+                fetchFirestoreDocViaRestSafe('app_config', 'web_ota', 3000).catch(() => null),
+                fetchFirestoreDocViaRestSafe('app_config', 'driver_update', 3000).catch(() => null)
+            ]).then(([fsFoodCfg, fsWebOta, fsUpdCfg]) => {
+                const cfgMap = null, srvMap = null;
+                if (fsUpdCfg && typeof fsUpdCfg === 'object') {
+                    globalConfigUpdateDocs['app_config:driver_update'] = fsUpdCfg;
+                }
+                let touched = Boolean(fsUpdCfg);
                 if (cfgMap && typeof cfgMap === 'object') {
                     Object.entries(cfgMap).forEach(([k, v]) => {
                         if (v && typeof v === 'object') {
@@ -8347,14 +8373,19 @@
 
         function listenPassengerDocDeletion() {
             if (unsubPassengerDoc) unsubPassengerDoc();
-            if (!appState.userData || !appState.userData.id) return;
-            let docWasSeen = false;
-            unsubPassengerDoc = rtdbSubscribeNode(`rtdb_users/passengers/${appState.userData.id}`, (data, meta) => {
+            if (!db || !appState.userData || !appState.userData.id) return;
+            unsubPassengerDoc = getPublicDoc('passengers', appState.userData.id).onSnapshot((snap) => {
                 if (isLoggingOut) return;
-                if (!data || typeof data !== 'object') { if (docWasSeen && meta?.exists === false) handleAccountDeletedByAdmin(); return; }
-                docWasSeen = true;
+                if (!snap.exists) {
+                    if (!snap.metadata?.fromCache) handleAccountDeletedByAdmin();
+                    return;
+                }
+                const data = snap.data() || {};
                 const suspendedNow = isAccountSuspendedData(data);
-                if (!suspendedNow && (data.deletedByAdmin || data.status === 'deleted')) { handleAccountDeletedByAdmin(); return; }
+                if (!suspendedNow && (data.deletedByAdmin || data.status === 'deleted')) {
+                    handleAccountDeletedByAdmin();
+                    return;
+                }
                 const prevServer = appState.userData && appState.userData.server ? String(appState.userData.server) : DEFAULT_ACCOUNT_SERVER;
                 const nextServer = data.server ? String(data.server).trim() : prevServer;
                 appState.userData = { ...appState.userData, ...data, server: nextServer };
@@ -9608,29 +9639,16 @@
             const valStr = String(stringValue || '').trim();
             if (!fieldPath || !valStr) return [];
             if (fieldPath === 'id') {
-                const one = await rtdbFetchUserProfile('drivers', valStr);
+                const one = await fetchFirestoreDocViaRestSafe('drivers', valStr, timeoutMs).catch(() => null);
                 return one ? [one] : [];
             }
-            if (fieldPath === 'email' || fieldPath === 'googleUid') {
-                const found = await rtdbFindAccountByGoogle(
-                    'drivers',
-                    fieldPath === 'googleUid' ? valStr : '',
-                    fieldPath === 'email' ? valStr : ''
-                );
-                if (found) return [found];
-            }
-            const rawMap = await rtdbFetchNode('rtdb_users/drivers', timeoutMs);
-            if (!rawMap || typeof rawMap !== 'object') return [];
-            const valLower = valStr.toLowerCase();
-            return rtdbMapToArray(rawMap, 'id')
-                .filter((d) => {
-                    if (!d) return false;
-                    const rawField = d[fieldPath];
-                    if (fieldPath === 'email') return String(rawField || '').trim().toLowerCase() === valLower;
-                    return String(rawField || '').trim() === valStr;
-                })
-                .slice(0, 5)
-                .map((d) => ({ ...d, __fromRtdbServer: true }));
+            const restVal = encodeFirestoreRestValue(fieldPath === 'email' ? valStr.toLowerCase() : valStr);
+            const rows = await raceServerFirestoreQuery(
+                () => runFirestoreQueryViaRest('drivers', fieldPath, 'EQUAL', restVal, 5, timeoutMs),
+                () => db ? getPublicCol('drivers').where(fieldPath, '==', fieldPath === 'email' ? valStr.toLowerCase() : valStr).limit(5).get().then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
+                timeoutMs + 400
+            ).catch(() => []);
+            return Array.isArray(rows) ? rows.slice(0, 5) : [];
         }
 
         async function writeDriverDocSafe(driverId, payloadObj, isMerge = false) {
@@ -11514,12 +11532,13 @@
 
         function startPartnerLiveLocationListener(order) {
             stopPartnerLiveLocationListener();
-            if (!order) return;
+            if (!db || !order) return;
             const col = appState.role === 'driver' ? 'passengers' : 'drivers';
             const targetId = appState.role === 'driver' ? order.paxId : order.driverId;
             if (!targetId) return;
-            unsubPartnerLiveDoc = rtdbSubscribeNode(`rtdb_users/${col}/${targetId}`, (d, meta) => {
-                if (!meta?.exists || !d || typeof d !== 'object') return;
+            unsubPartnerLiveDoc = getPublicDoc(col, targetId).onSnapshot((snap) => {
+                if (!snap.exists) return;
+                const d = snap.data() || {};
                 const lat = Number(d.lat);
                 const lng = Number(d.lng);
                 if (!isNaN(lat) && !isNaN(lng)) {
@@ -11528,7 +11547,7 @@
                         updateActiveOsmMap(appState.activeOrderData);
                     }
                 }
-            }, { pollMs: 3200 });
+            }, () => {});
         }
 
         function resolveOrderMapCoords(order) {
@@ -14040,13 +14059,14 @@
 
         function startUserIncomingCallWatcher() {
             stopUserIncomingCallWatcher();
-            if (!appState.userData?.id) return;
+            if (!db || !appState.userData?.id) return;
             const myId = appState.userData.id;
-            unsubUserCalls = rtdbSubscribeNode(`rtdb_calls_by_user/${myId}`, (rawMap) => {
-                if (isLoggingOut || !rawMap || typeof rawMap !== 'object') return;
-                rtdbMapToArray(rawMap, 'trxId').forEach((call) => {
-                    if (!call) return;
-                    const docId = String(call.trxId || '').trim();
+            unsubUserCalls = getPublicCol('calls').where('receiverId', '==', myId).limit(20).onSnapshot((snap) => {
+                if (isLoggingOut) return;
+                snap.forEach((docSnap) => {
+                    const call = docSnap.data();
+                    if (!call || typeof call !== 'object') return;
+                    const docId = String(call.trxId || docSnap.id || '').trim();
                     if (!docId) return;
                     if (call.status === 'ringing') {
                         handleIncomingCallSnapshotData(docId, call);
@@ -14054,12 +14074,12 @@
                         handleIncomingCallSnapshotData(docId, call);
                     }
                 });
-            }, { pollMs: 1800 });
+            }, () => {});
         }
 
         function listenIncomingCalls(forceCallDocId = null) {
             const targetTrxId = String(forceCallDocId || activeCallDocId || appState.activeOrderId || '').trim();
-            if (!targetTrxId) {
+            if (!targetTrxId || !db) {
                 if (unsubCalls) { unsubCalls(); unsubCalls = null; }
                 currentWatchedCallTrxId = null;
                 return;
@@ -14068,14 +14088,14 @@
             if (unsubCalls) { unsubCalls(); unsubCalls = null; }
             currentWatchedCallTrxId = targetTrxId;
 
-            unsubCalls = rtdbSubscribeNode(`rtdb_calls/${targetTrxId}`, async (callData, meta) => {
+            unsubCalls = getPublicDoc('calls', targetTrxId).onSnapshot(async (snap) => {
                 if (targetTrxId !== currentWatchedCallTrxId && targetTrxId !== activeCallDocId) return;
-                if (!meta?.exists || !callData || typeof callData !== 'object') {
+                if (!snap.exists) {
                     await handleIncomingCallSnapshotData(targetTrxId, null);
                     return;
                 }
-                await handleIncomingCallSnapshotData(targetTrxId, callData);
-            }, { pollMs: 1600 });
+                await handleIncomingCallSnapshotData(targetTrxId, snap.data() || {});
+            }, () => {});
         }
 
         window.answerVoiceCall = async (btnEl = null) => {
@@ -14111,7 +14131,7 @@
                     }
                     document.getElementById('call-status-label').innerText = 'Menghubungkan Suara...';
                     await ensureFirebaseAuth();
-                    const callData = await rtdbFetchNode(`rtdb_calls/${targetCallId}`, 3500).catch(() => null);
+                    const callData = await fetchFirestoreDocViaRestSafe('calls', targetCallId, 3500).catch(() => null);
                     if (!callData) {
                         cleanupWebRTC();
                         activeCallDocId = null;
@@ -15369,24 +15389,144 @@
         let lastFoodCatalogRefreshMs = 0;
         let lastFoodListenersStartedMs = 0;
 
+        const foodMenuPhotoCache = new Map();
+        const foodPhotoFetchInFlight = new Set();
+        let isFoodCatalogLoading = false;
+        let activeFoodPhotoHydrationToken = 0;
+
+        function setFoodLoadingBannerState(active, text = 'Mengambil daftar gerai & menu terbaru...') {
+            const bannerEl = document.getElementById('food-loading-banner');
+            const textEl = document.getElementById('food-loading-banner-text');
+            if (!bannerEl) return;
+            if (textEl && text) textEl.textContent = text;
+            bannerEl.classList.toggle('hidden', !active);
+        }
+
+        function getFoodItemPhotoSrc(item) {
+            if (!item) return '';
+            const id = String(item.id || '').trim();
+            if (Array.isArray(item.photos)) {
+                const found = item.photos.find((p) => isSafeImageSrc(p));
+                if (found) {
+                    if (id) foodMenuPhotoCache.set(id, found);
+                    return found;
+                }
+            }
+            return id ? (foodMenuPhotoCache.get(id) || '') : '';
+        }
+
+        function buildFoodPhotoSlotHtml(item, variant = 'grid') {
+            const safeMenuId = escapeHtml(item.id);
+            const photo = getFoodItemPhotoSrc(item);
+            const altText = escapeHtml(item.name || 'Menu');
+            const iconClass = variant === 'rec' ? 'fa-bowl-food text-3xl' : (variant === 'row' ? 'fa-utensils text-2xl' : 'fa-utensils text-2xl');
+            const imgClass = variant === 'rec'
+                ? 'w-full h-full object-cover group-hover:scale-105 transition duration-300 gs-food-img-fade'
+                : 'w-full h-full object-cover gs-food-img-fade';
+            if (photo) {
+                return `<div data-food-photo-slot="${safeMenuId}" class="relative w-full h-full overflow-hidden"><div class="absolute inset-0 gs-food-shimmer flex items-center justify-center text-orange-300"><i class="fas ${iconClass}"></i></div><img src="${photo}" alt="${altText}" loading="lazy" decoding="async" onload="this.style.opacity='1'; this.previousElementSibling && (this.previousElementSibling.style.display='none');" onerror="this.remove();" class="relative z-[1] ${imgClass}"></div>`;
+            }
+            return `<div data-food-photo-slot="${safeMenuId}" class="relative w-full h-full overflow-hidden"><div class="absolute inset-0 gs-food-shimmer flex items-center justify-center text-orange-400/80"><i class="fas ${iconClass}"></i></div></div>`;
+        }
+
+        function updateFoodPhotoSlotInDom(menuId, photoSrc) {
+            const id = String(menuId || '').trim();
+            if (!id || !isSafeImageSrc(photoSrc)) return;
+            const slots = document.querySelectorAll(`[data-food-photo-slot="${CSS.escape ? CSS.escape(id) : id.replace(/"/g, '')}"]`);
+            slots.forEach((slot) => {
+                if (slot.querySelector('img')) return;
+                const img = document.createElement('img');
+                img.src = photoSrc;
+                img.alt = 'Menu Gageh Food';
+                img.loading = 'lazy';
+                img.decoding = 'async';
+                img.className = 'relative z-[1] w-full h-full object-cover gs-food-img-fade';
+                img.onload = () => {
+                    img.style.opacity = '1';
+                    const ph = slot.querySelector('.gs-food-shimmer');
+                    if (ph) ph.style.display = 'none';
+                };
+                img.onerror = () => img.remove();
+                slot.appendChild(img);
+            });
+        }
+
+        function renderFoodSkeletonLoadingHtml(target = 'rec') {
+            if (target === 'grid') {
+                return Array.from({ length: 4 }).map(() => `
+                    <div class="w-full flex flex-col rounded-2xl bg-white border border-slate-200/80 overflow-hidden shadow-xs">
+                        <div class="w-full aspect-[4/3] gs-food-shimmer"></div>
+                        <div class="p-2.5 space-y-2">
+                            <div class="h-3.5 w-4/5 rounded-md gs-food-shimmer"></div>
+                            <div class="h-2.5 w-3/5 rounded-md gs-food-shimmer"></div>
+                            <div class="flex items-center justify-between pt-1.5">
+                                <div class="h-3.5 w-1/2 rounded-md gs-food-shimmer"></div>
+                                <div class="w-6 h-6 rounded-full gs-food-shimmer"></div>
+                            </div>
+                        </div>
+                    </div>
+                `).join('');
+            }
+            return Array.from({ length: 3 }).map(() => `
+                <div class="w-[168px] shrink-0 flex flex-col rounded-2xl bg-white border border-slate-200/80 overflow-hidden shadow-xs">
+                    <div class="w-full h-[116px] gs-food-shimmer"></div>
+                    <div class="p-2.5 space-y-2">
+                        <div class="h-3.5 w-5/6 rounded-md gs-food-shimmer"></div>
+                        <div class="h-2.5 w-2/3 rounded-md gs-food-shimmer"></div>
+                        <div class="flex items-center justify-between pt-2 border-t border-slate-100">
+                            <div class="h-3.5 w-16 rounded-md gs-food-shimmer"></div>
+                            <div class="w-7 h-7 rounded-full gs-food-shimmer"></div>
+                        </div>
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        async function hydrateFoodMenuPhotosProgressively(items) {
+            const list = Array.isArray(items) ? items : [];
+            const missing = list.filter((it) => it && it.id && !getFoodItemPhotoSrc(it) && !foodPhotoFetchInFlight.has(String(it.id)));
+            if (!missing.length) return;
+            const myToken = ++activeFoodPhotoHydrationToken;
+            const concurrency = 3;
+            let cursor = 0;
+
+            const worker = async () => {
+                while (cursor < missing.length && myToken === activeFoodPhotoHydrationToken) {
+                    const target = missing[cursor++];
+                    const id = String(target.id || '').trim();
+                    if (!id || foodPhotoFetchInFlight.has(id)) continue;
+                    foodPhotoFetchInFlight.add(id);
+                    try {
+                        const docData = await fetchFirestoreDocViaRestSafe('food_menus', id, 4500, ['photos']).catch(() => null);
+                        const firstPhoto = docData && Array.isArray(docData.photos) ? docData.photos.find((p) => isSafeImageSrc(p)) : '';
+                        if (firstPhoto) {
+                            foodMenuPhotoCache.set(id, firstPhoto);
+                            const ref = publicFoodMenusList.find((x) => x.id === id);
+                            if (ref) ref.photos = docData.photos;
+                            if (activeFoodDetailItem && activeFoodDetailItem.id === id) {
+                                activeFoodDetailItem.photos = docData.photos;
+                            }
+                            updateFoodPhotoSlotInDom(id, firstPhoto);
+                        }
+                    } finally {
+                        foodPhotoFetchInFlight.delete(id);
+                    }
+                }
+            };
+
+            const workers = Array.from({ length: Math.min(concurrency, missing.length) }, () => worker());
+            await Promise.allSettled(workers);
+        }
+
         function startPublicFoodConfigListener() {
             if (globalConfigUpdateDocs?.['app_config:food_config']) {
                 applyFoodConfigFromRemoteDoc(globalConfigUpdateDocs['app_config:food_config'], true);
-            }
-            if (!unsubFoodConfig) {
-                unsubFoodConfig = rtdbSubscribeNode('rtdb_app_config/food_config', (d) => {
-                    if (d && typeof d === 'object') {
-                        globalConfigUpdateDocs['app_config:food_config'] = d;
-                        applyFoodConfigFromRemoteDoc(d, true);
-                    } else {
-                        renderFoodConfigUiState();
-                    }
-                }, { pollMs: 12000 });
             }
             if (db && !unsubFoodConfigFirestore) {
                 unsubFoodConfigFirestore = getPublicDoc('app_config', 'food_config').onSnapshot((snap) => {
                     if (snap.exists) {
                         const d = snap.data() || {};
+                        globalConfigUpdateDocs['app_config:food_config'] = d;
                         applyFoodConfigFromRemoteDoc(d, true);
                     }
                 }, () => {});
@@ -15455,6 +15595,12 @@
                             const item = docSnap.data() || {};
                             const id = String(item.id || docSnap.id || '').trim();
                             if (!id) return;
+                            if (Array.isArray(item.photos)) {
+                                const fp = item.photos.find((p) => isSafeImageSrc(p));
+                                if (fp) foodMenuPhotoCache.set(id, fp);
+                            } else if (foodMenuPhotoCache.has(id)) {
+                                item.photos = [foodMenuPhotoCache.get(id)];
+                            }
                             if (item.approvalStatus === 'approved' && item.isAvailable !== false && Number(item.stock || 0) > 0 && !item.deletedByAdmin) {
                                 list.push({ ...item, id });
                             }
@@ -15465,6 +15611,8 @@
                         list.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
                         publicFoodMenusList = list;
                         foodCatalogInitialized = true;
+                        isFoodCatalogLoading = false;
+                        setFoodLoadingBannerState(false);
                         renderFoodCatalogLists();
                     }, (err) => console.warn('Public food menus listener warning:', err?.message || err));
             }
@@ -15484,12 +15632,9 @@
 
         function renderFoodMenuCardHtml(item) {
             const m = publicMerchantsMap.get(String(item.merchantId || '')) || {};
-            const photo = Array.isArray(item.photos) && item.photos.find((p) => isSafeImageSrc(p));
             const cat = String(item.category || 'Makanan').trim();
             const safeMenuId = escapeHtml(item.id);
-            const thumbHtml = photo
-                ? `<img src="${photo}" alt="${escapeHtml(item.name || 'Menu')}" class="w-20 h-20 rounded-xl object-cover shrink-0 border border-slate-200 bg-slate-100">`
-                : `<div class="w-20 h-20 rounded-xl bg-gradient-to-br from-orange-100 to-amber-100 text-orange-600 flex items-center justify-center text-2xl shrink-0"><i class="fas fa-utensils"></i></div>`;
+            const thumbHtml = `<div class="w-20 h-20 rounded-xl overflow-hidden shrink-0 border border-slate-200 bg-slate-100">${buildFoodPhotoSlotHtml(item, 'row')}</div>`;
             return `
                 <div role="button" tabindex="0" data-menu-id="${safeMenuId}" onclick="openFoodItemDetail(this.dataset.menuId)" class="w-full p-2.5 rounded-2xl bg-white border border-slate-200/80 hover:border-orange-400 active:scale-[0.99] transition flex items-center gap-3 text-left shadow-sm cursor-pointer">
                     ${thumbHtml}
@@ -15514,22 +15659,19 @@
 
         function renderFoodRecommendationCardHtml(item) {
             const m = publicMerchantsMap.get(String(item.merchantId || '')) || {};
-            const photo = Array.isArray(item.photos) && item.photos.find((p) => isSafeImageSrc(p));
             const cat = String(item.category || 'Makanan').trim();
             const storeName = m.merchantName || item.merchantName || 'Merchant';
             const safeMenuId = escapeHtml(item.id);
-            const mediaHtml = photo
-                ? `<img src="${photo}" alt="${escapeHtml(item.name || 'Menu')}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300">`
-                : `<div class="w-full h-full bg-gradient-to-br from-orange-100 via-amber-50 to-orange-200 text-orange-500 flex items-center justify-center text-3xl"><i class="fas fa-bowl-food"></i></div>`;
+            const mediaHtml = buildFoodPhotoSlotHtml(item, 'rec');
 
             return `
                 <div role="button" tabindex="0" data-menu-id="${safeMenuId}" onclick="openFoodItemDetail(this.dataset.menuId)" class="group w-[168px] shrink-0 snap-start flex flex-col rounded-2xl bg-white border border-slate-200/80 hover:border-orange-400 active:scale-[0.98] transition-all overflow-hidden text-left shadow-sm cursor-pointer">
                     <div class="relative w-full h-[116px] bg-slate-100 overflow-hidden shrink-0">
                         ${mediaHtml}
-                        <div class="absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-black/45 to-transparent pointer-events-none"></div>
-                        <span class="absolute top-2 left-2 text-[9px] font-extrabold uppercase tracking-wide px-2 py-0.5 rounded-full bg-slate-950/70 backdrop-blur-xs text-white max-w-[92px] truncate">${escapeHtml(cat)}</span>
-                        <span class="absolute top-2 right-2 text-[9px] font-extrabold px-1.5 py-0.5 rounded-full bg-emerald-500 text-white shadow-xs">Stok ${Number(item.stock || 0)}</span>
-                        <button type="button" data-menu-id="${safeMenuId}" onclick="event.stopPropagation(); shareFoodMenuLink(this.dataset.menuId)" title="Bagikan Menu" class="absolute bottom-2 right-2 w-7 h-7 rounded-full bg-white/95 hover:bg-white text-orange-600 flex items-center justify-center text-[11px] shadow-md border border-orange-100 active:scale-90 transition"><i class="fas fa-share-nodes"></i></button>
+                        <div class="absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-black/45 to-transparent pointer-events-none z-[2]"></div>
+                        <span class="absolute top-2 left-2 z-[3] text-[9px] font-extrabold uppercase tracking-wide px-2 py-0.5 rounded-full bg-slate-950/70 backdrop-blur-xs text-white max-w-[92px] truncate">${escapeHtml(cat)}</span>
+                        <span class="absolute top-2 right-2 z-[3] text-[9px] font-extrabold px-1.5 py-0.5 rounded-full bg-emerald-500 text-white shadow-xs">Stok ${Number(item.stock || 0)}</span>
+                        <button type="button" data-menu-id="${safeMenuId}" onclick="event.stopPropagation(); shareFoodMenuLink(this.dataset.menuId)" title="Bagikan Menu" class="absolute bottom-2 right-2 z-[3] w-7 h-7 rounded-full bg-white/95 hover:bg-white text-orange-600 flex items-center justify-center text-[11px] shadow-md border border-orange-100 active:scale-90 transition"><i class="fas fa-share-nodes"></i></button>
                     </div>
                     <div class="p-2.5 flex-1 flex flex-col justify-between gap-2 min-w-0">
                         <div class="min-w-0">
@@ -15547,20 +15689,17 @@
 
         function renderFoodGridCardHtml(item) {
             const m = publicMerchantsMap.get(String(item.merchantId || '')) || {};
-            const photo = Array.isArray(item.photos) && item.photos.find((p) => isSafeImageSrc(p));
             const cat = String(item.category || 'Makanan').trim();
             const storeName = m.merchantName || item.merchantName || 'Merchant';
             const safeMenuId = escapeHtml(item.id);
-            const mediaHtml = photo
-                ? `<img src="${photo}" alt="${escapeHtml(item.name || 'Menu')}" class="w-full h-full object-cover">`
-                : `<div class="w-full h-full bg-gradient-to-br from-orange-50 to-amber-100 text-orange-500 flex items-center justify-center text-2xl"><i class="fas fa-utensils"></i></div>`;
+            const mediaHtml = buildFoodPhotoSlotHtml(item, 'grid');
 
             return `
                 <div role="button" tabindex="0" data-menu-id="${safeMenuId}" onclick="openFoodItemDetail(this.dataset.menuId)" class="w-full flex flex-col rounded-2xl bg-white border border-slate-200/80 hover:border-orange-400 active:scale-[0.98] transition-all overflow-hidden text-left shadow-sm cursor-pointer">
                     <div class="relative w-full aspect-[4/3] bg-slate-100 overflow-hidden shrink-0">
                         ${mediaHtml}
-                        <span class="absolute top-2 left-2 text-[9px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-white/90 text-slate-800 shadow-2xs max-w-[90px] truncate">${escapeHtml(cat)}</span>
-                        <button type="button" data-menu-id="${safeMenuId}" onclick="event.stopPropagation(); shareFoodMenuLink(this.dataset.menuId)" title="Bagikan Menu" class="absolute top-2 right-2 w-7 h-7 rounded-full bg-white/95 hover:bg-white text-orange-600 flex items-center justify-center text-[11px] shadow-md border border-orange-100 active:scale-90 transition"><i class="fas fa-share-nodes"></i></button>
+                        <span class="absolute top-2 left-2 z-[3] text-[9px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-white/90 text-slate-800 shadow-2xs max-w-[90px] truncate">${escapeHtml(cat)}</span>
+                        <button type="button" data-menu-id="${safeMenuId}" onclick="event.stopPropagation(); shareFoodMenuLink(this.dataset.menuId)" title="Bagikan Menu" class="absolute top-2 right-2 z-[3] w-7 h-7 rounded-full bg-white/95 hover:bg-white text-orange-600 flex items-center justify-center text-[11px] shadow-md border border-orange-100 active:scale-90 transition"><i class="fas fa-share-nodes"></i></button>
                         <span class="absolute bottom-2 right-2 text-[9px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-600/95 text-white shadow-2xs">Stok ${Number(item.stock || 0)}</span>
                     </div>
                     <div class="p-2.5 flex-1 flex flex-col justify-between gap-2 min-w-0">
@@ -15642,11 +15781,16 @@
                 searchResSec.classList.add('hidden');
             }
 
-            if (!foodCatalogInitialized && items.length === 0) {
+            if ((!foodCatalogInitialized || isFoodCatalogLoading) && items.length === 0) {
                 if (catBarEl) catBarEl.classList.add('hidden');
                 if (merchSecEl) merchSecEl.classList.add('hidden');
-                if (gridSecEl) gridSecEl.classList.add('hidden');
-                recListEl.innerHTML = '<div class="w-full py-8 text-center text-xs text-slate-400">Memuat daftar menu...</div>';
+                if (gridSecEl && gridListEl) {
+                    gridSecEl.classList.remove('hidden');
+                    if (gridTitleEl) gridTitleEl.innerText = 'Menyiapkan Menu Kuliner...';
+                    if (gridCountEl) gridCountEl.innerText = 'Memuat';
+                    gridListEl.innerHTML = renderFoodSkeletonLoadingHtml('grid');
+                }
+                recListEl.innerHTML = renderFoodSkeletonLoadingHtml('rec');
                 return;
             }
             if (items.length === 0) {
@@ -15754,13 +15898,18 @@
             }
             activeFoodCategoryFilter = 'all';
             activeFoodMerchantFilter = '';
+            const needsInitialLoad = !foodCatalogInitialized || (publicMerchantsMap.size === 0 && publicFoodMenusList.length === 0);
+            if (needsInitialLoad) isFoodCatalogLoading = true;
             startPublicFoodListeners();
             openModal('modal-food-home');
+            setFoodLoadingBannerState(needsInitialLoad, 'Mengambil daftar gerai & menu terbaru...');
             renderFoodConfigUiState();
             renderFoodCatalogLists();
             updateFoodFloatingCartBar();
-            if (!foodCatalogInitialized || (publicMerchantsMap.size === 0 && publicFoodMenusList.length === 0)) {
+            if (needsInitialLoad || (Date.now() - lastFoodCatalogRefreshMs) > 45000) {
                 window.refreshFoodCatalog();
+            } else {
+                hydrateFoodMenuPhotosProgressively(getActiveSellableFoodItems());
             }
         };
 
@@ -16039,35 +16188,42 @@
             'suspendReason', 'suspendedReason', 'status', 'deletedByAdmin',
             'lat', 'lng', 'landmark', 'kecamatan', 'currentLocation', 'server'
         ];
+        const FOOD_MENU_LIGHT_FIELDS = [
+            'id', 'merchantId', 'merchantName', 'name', 'category', 'price', 'stock',
+            'description', 'variants', 'approvalStatus', 'isAvailable', 'deletedByAdmin',
+            'createdAt', 'updatedAt'
+        ];
 
         window.refreshFoodCatalog = async () => {
             startPublicFoodListeners();
             const now = Date.now();
             const hasAnyCatalogData = publicMerchantsMap.size > 0 || publicFoodMenusList.length > 0;
-            if (unsubPublicMerchants && unsubPublicFoodMenus && foodCatalogInitialized && hasAnyCatalogData && (now - lastFoodCatalogRefreshMs) < 45000) {
+            if (unsubPublicMerchants && unsubPublicFoodMenus && foodCatalogInitialized && hasAnyCatalogData && (now - lastFoodCatalogRefreshMs) < 35000) {
                 renderFoodConfigUiState();
                 renderFoodCatalogLists();
+                hydrateFoodMenuPhotosProgressively(getActiveSellableFoodItems());
                 return;
             }
             lastFoodCatalogRefreshMs = now;
+            isFoodCatalogLoading = true;
+            setFoodLoadingBannerState(true, hasAnyCatalogData ? 'Menyegarkan daftar menu...' : 'Mengambil daftar gerai & menu terbaru...');
+            if (!hasAnyCatalogData) renderFoodCatalogLists();
+
             try {
-                const [rtdbCfg, fsCfg, mRows, menuRows] = await Promise.all([
-                    rtdbFetchNode('rtdb_app_config/food_config', 3200).catch(() => null),
-                    fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3200).catch(() => null),
+                // FASE 1: Ambil teks menu & gerai dulu dari Firestore REST (super ringan tanpa foto base64)
+                const [fsCfg, mRows, menuRows] = await Promise.all([
+                    fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3000).catch(() => null),
                     raceServerFirestoreQuery(
-                        () => runFirestoreQueryViaRest('merchants', 'isOnline', 'EQUAL', encodeFirestoreRestValue(true), 100, 4200, FOOD_MERCHANT_CATALOG_FIELDS),
+                        () => runFirestoreQueryViaRest('merchants', 'isOnline', 'EQUAL', encodeFirestoreRestValue(true), 100, 3800, FOOD_MERCHANT_CATALOG_FIELDS),
                         () => db ? getPublicCol('merchants').where('isOnline', '==', true).limit(100).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
-                        4500
+                        4000
                     ).catch(() => null),
                     raceServerFirestoreQuery(
-                        () => runFirestoreQueryViaRest('food_menus', 'approvalStatus', 'EQUAL', encodeFirestoreRestValue('approved'), 200, 4500),
+                        () => runFirestoreQueryViaRest('food_menus', 'approvalStatus', 'EQUAL', encodeFirestoreRestValue('approved'), 200, 4000, FOOD_MENU_LIGHT_FIELDS),
                         () => db ? getPublicCol('food_menus').where('approvalStatus', '==', 'approved').limit(200).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
-                        4800
+                        4300
                     ).catch(() => null)
                 ]);
-                if (rtdbCfg && typeof rtdbCfg === 'object') {
-                    applyFoodConfigFromRemoteDoc(rtdbCfg, false);
-                }
                 if (fsCfg && typeof fsCfg === 'object') {
                     applyFoodConfigFromRemoteDoc(fsCfg, false);
                 }
@@ -16084,17 +16240,38 @@
                 if (Array.isArray(menuRows)) {
                     const list = [];
                     menuRows.forEach((item) => {
-                        if (item && item.approvalStatus === 'approved' && item.isAvailable !== false && Number(item.stock || 0) > 0 && !item.deletedByAdmin) {
-                            list.push({ ...item, id: String(item.id || item.docId || '').trim() });
+                        if (!item) return;
+                        const id = String(item.id || item.docId || '').trim();
+                        if (!id) return;
+                        if (Array.isArray(item.photos)) {
+                            const fp = item.photos.find((p) => isSafeImageSrc(p));
+                            if (fp) foodMenuPhotoCache.set(id, fp);
+                        } else if (foodMenuPhotoCache.has(id)) {
+                            item.photos = [foodMenuPhotoCache.get(id)];
+                        }
+                        if (item.approvalStatus === 'approved' && item.isAvailable !== false && Number(item.stock || 0) > 0 && !item.deletedByAdmin) {
+                            list.push({ ...item, id });
                         }
                     });
                     list.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
                     publicFoodMenusList = list;
                     foodCatalogInitialized = true;
                 }
+                isFoodCatalogLoading = false;
+                setFoodLoadingBannerState(false);
                 renderFoodConfigUiState();
                 renderFoodCatalogLists();
-            } catch (_) {}
+
+                // FASE 2: Muat foto satu per satu di latar belakang (placeholder tampil dulu, langsung muncul begitu siap)
+                const activeItems = getActiveSellableFoodItems();
+                if (activeItems.some((it) => !getFoodItemPhotoSrc(it))) {
+                    hydrateFoodMenuPhotosProgressively(activeItems).catch(() => {});
+                }
+            } catch (_) {
+                isFoodCatalogLoading = false;
+                setFoodLoadingBannerState(false);
+                renderFoodCatalogLists();
+            }
         };
 
         function getFoodDetailSelectedVariantsTotal() {
@@ -17128,23 +17305,17 @@
             const cleanVal = String(value).trim();
             try {
                 if (fieldPath === 'id') {
-                    const prof = await rtdbFetchUserProfile('merchants', cleanVal);
+                    const prof = await fetchFirestoreDocViaRestSafe('merchants', cleanVal, 4500).catch(() => null);
                     if (prof && isMatchableMerchantDoc(prof)) return prof;
-                } else if (fieldPath === 'googleUid') {
-                    const prof = await rtdbFindAccountByGoogle('merchants', cleanVal, '');
-                    if (prof && isMatchableMerchantDoc(prof)) return { ...prof, __fromRtdbServer: true };
-                } else if (fieldPath === 'email') {
-                    const prof = await rtdbFindAccountByGoogle('merchants', '', cleanVal);
-                    if (prof && isMatchableMerchantDoc(prof)) return { ...prof, __fromRtdbServer: true };
-                }
-                const allMerchMap = await rtdbFetchNode('rtdb_users/merchants', 4200);
-                if (allMerchMap && typeof allMerchMap === 'object') {
-                    const matched = rtdbMapToArray(allMerchMap, 'id').find((d) => {
-                        if (!isMatchableMerchantDoc(d)) return false;
-                        if (fieldPath === 'email') return String(d.email || '').trim().toLowerCase() === cleanVal.toLowerCase();
-                        return String(d[fieldPath] || '').trim() === cleanVal;
-                    });
-                    if (matched) return { ...matched, __fromRtdbServer: true };
+                } else {
+                    const normVal = fieldPath === 'email' ? cleanVal.toLowerCase() : cleanVal;
+                    const rows = await raceServerFirestoreQuery(
+                        () => runFirestoreQueryViaRest('merchants', fieldPath, 'EQUAL', encodeFirestoreRestValue(normVal), 5, 4800),
+                        () => db ? getPublicCol('merchants').where(fieldPath, '==', normVal).limit(5).get().then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
+                        5000
+                    ).catch(() => []);
+                    const matched = Array.isArray(rows) ? rows.find((d) => isMatchableMerchantDoc(d)) : null;
+                    if (matched) return matched;
                 }
             } catch (_) {}
             const cached = findLocalCachedMerchantProfile(fieldPath, cleanVal);
@@ -17158,8 +17329,14 @@
             const cleanEmail = String(email || '').trim().toLowerCase();
 
             try {
-                const rtdbMerch = await rtdbFindAccountByGoogle('merchants', cleanUid, cleanEmail);
-                if (rtdbMerch) return { ...rtdbMerch, __fromRtdbServer: true };
+                const [byUid, byEmail] = await Promise.all([
+                    cleanUid ? queryMerchantByFieldSafe('googleUid', cleanUid) : Promise.resolve(null),
+                    cleanEmail ? queryMerchantByFieldSafe('email', cleanEmail) : Promise.resolve(null)
+                ]);
+                if (byUid && !byUid.__fromOfflineCache) return byUid;
+                if (byEmail && !byEmail.__fromOfflineCache) return byEmail;
+                if (byUid) return byUid;
+                if (byEmail) return byEmail;
             } catch (_) {}
 
             const cachedByEmail = cleanEmail ? await queryMerchantLocalCacheOnly('email', cleanEmail) : null;

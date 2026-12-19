@@ -1,11 +1,11 @@
 {
-  "version": "2.1.8",
+  "version": "2.1.9",
   "minNativeVersionCode": 1,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.1.8 • Food & Sync Cloud",
-  "message": "Perbaikan fitur Gageh Food agar tampil stabil, anti-cache kosong, dan kunci repository OTA resmi."
+  "title": "Gageh Surian v2.1.9 • Full Firestore & Food Cepat",
+  "message": "Sinkronisasi database penuh via Firestore (RTDB diputus) agar hapus/suspend akun sinkron seketika, plus animasi loading & foto bertahap di Gageh Food."
 }
