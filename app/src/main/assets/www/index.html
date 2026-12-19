@@ -9496,19 +9496,10 @@
         }
 
         async function writeDriverDocSafe(driverId, payloadObj, isMerge = false) {
-            const timeoutMs = 6500;
+            const timeoutMs = 8000;
             const rtdbPayload = { ...payloadObj };
             delete rtdbPayload.balance;
             delete rtdbPayload.__allowRtdbBalanceWrite;
-            try {
-                if (db) {
-                    const ref = getPublicDoc('drivers', driverId);
-                    const op = isMerge ? ref.set(payloadObj, { merge: true }) : ref.set(payloadObj);
-                    await withTimeoutPromise(op, timeoutMs, 'Firestore write timeout');
-                    rtdbMirrorGenericDoc('drivers', driverId, rtdbPayload).catch(() => {});
-                    return;
-                }
-            } catch (_) {}
 
             const fields = {};
             Object.keys(payloadObj).forEach((k) => {
@@ -9521,7 +9512,7 @@
             const idToken = await getOptionalFirebaseIdToken();
             const doPatch = async (useToken) => {
                 const controller = new AbortController();
-                const timer = setTimeout(() => controller.abort(), 8000);
+                const timer = setTimeout(() => controller.abort(), timeoutMs);
                 try {
                     const headers = { 'Content-Type': 'application/json' };
                     if (useToken && idToken) headers['Authorization'] = `Bearer ${idToken}`;
@@ -9531,11 +9522,22 @@
                         body: JSON.stringify({ fields }),
                         signal: controller.signal
                     });
+                    if (resp.status === 429) {
+                        markFirestoreQuotaExceeded();
+                        throw createFirestoreQuotaError();
+                    }
                     if (!resp.ok) {
                         const err = new Error(`Gagal menyimpan ke server (HTTP ${resp.status})`);
                         err.httpStatus = resp.status;
                         throw err;
                     }
+                } catch (err) {
+                    if (err?.name === 'AbortError') {
+                        const toErr = new Error('Koneksi Firestore timeout dan dibatalkan. Silakan coba lagi.');
+                        toErr.isAbort = true;
+                        throw toErr;
+                    }
+                    throw err;
                 } finally {
                     clearTimeout(timer);
                 }
@@ -9710,29 +9712,25 @@
             };
 
             const restWithRetry = async () => {
-                const halfMs = Math.max(2200, Math.floor(timeoutMs * 0.55));
+                const firstMs = Math.max(3200, Math.floor(timeoutMs * 0.65));
                 try {
-                    return await sendRestOnce(halfMs);
+                    return await sendRestOnce(firstMs);
                 } catch (firstErr) {
-                    if (firstErr && firstErr.httpStatus && firstErr.httpStatus >= 400 && firstErr.httpStatus < 500 && firstErr.httpStatus !== 408 && firstErr.httpStatus !== 429) {
+                    if (firstErr && firstErr.httpStatus && firstErr.httpStatus >= 400 && firstErr.httpStatus < 500 && firstErr.httpStatus !== 408) {
                         throw firstErr;
                     }
-                    return await sendRestOnce(Math.max(2500, timeoutMs - halfMs + 800));
+                    return await sendRestOnce(Math.max(3200, timeoutMs));
                 }
             };
 
-            const sdkPromise = db
-                ? (isMerge
-                    ? getPublicDoc('orders', trxId).set(orderPayload, { merge: true })
-                    : getPublicDoc('orders', trxId).set(orderPayload))
-                : Promise.reject(new Error('No Firestore SDK'));
-            sdkPromise.catch(() => {});
-
-            return await withTimeoutPromise(
-                firstFulfilledPromise([restWithRetry(), sdkPromise]),
-                timeoutMs + 1200,
-                'Koneksi ke server terlalu lambat. Silakan coba klik lagi.'
-            );
+            try {
+                return await restWithRetry();
+            } catch (err) {
+                if (err?.name === 'AbortError') {
+                    throw new Error('Koneksi ke server terlalu lambat dan dibatalkan. Silakan coba klik lagi.');
+                }
+                throw err;
+            }
         }
 
         let activeGoogleSignInPollTimer = null;
@@ -15011,17 +15009,8 @@
         };
 
         async function writeGenericDocSafe(colName, docId, payloadObj, isMerge = false) {
-            const timeoutMs = 6500;
+            const timeoutMs = 8000;
             const shouldMirrorRtdb = ['drivers', 'merchants', 'passengers', 'app_config', 'server_configs', 'broadcasts', 'status_notifications'].includes(String(colName || '').trim());
-            try {
-                if (db) {
-                    const ref = getPublicDoc(colName, docId);
-                    const op = isMerge ? ref.set(payloadObj, { merge: true }) : ref.set(payloadObj);
-                    await withTimeoutPromise(op, timeoutMs, 'Firestore write timeout');
-                    if (shouldMirrorRtdb) rtdbMirrorGenericDoc(colName, docId, payloadObj).catch(() => {});
-                    return true;
-                }
-            } catch (_) {}
 
             const fields = {};
             Object.keys(payloadObj).forEach((k) => {
@@ -15034,7 +15023,7 @@
             const idToken = await getOptionalFirebaseIdToken();
             const doPatch = async (useToken) => {
                 const controller = new AbortController();
-                const timer = setTimeout(() => controller.abort(), 8000);
+                const timer = setTimeout(() => controller.abort(), timeoutMs);
                 try {
                     const headers = { 'Content-Type': 'application/json' };
                     if (useToken && idToken) headers['Authorization'] = `Bearer ${idToken}`;
@@ -15054,6 +15043,13 @@
                         throw err;
                     }
                     return true;
+                } catch (err) {
+                    if (err?.name === 'AbortError') {
+                        const toErr = new Error('Koneksi Firestore timeout dan dibatalkan. Silakan coba lagi.');
+                        toErr.isAbort = true;
+                        throw toErr;
+                    }
+                    throw err;
                 } finally {
                     clearTimeout(timer);
                 }
@@ -17923,6 +17919,11 @@
                         updatedAt: Date.now()
                     };
                     await writeGenericDocSafe('food_menus', menuId, payload, Boolean(editingMerchantMenuId));
+                    const idx = merchantMenusCache.findIndex((m) => m.id === menuId);
+                    if (idx >= 0) merchantMenusCache[idx] = { ...merchantMenusCache[idx], ...payload };
+                    else merchantMenusCache.unshift(payload);
+                    merchantMenusCache.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
+                    renderMerchantMenuList();
                     closeModal('modal-merchant-menu-form');
                     showDialog('Menu Diajukan', 'Menu berhasil disimpan dan dikirim ke Admin Kontrol untuk persetujuan tayang.', 'info');
                 } catch (err) {
@@ -17932,17 +17933,36 @@
         };
 
         window.toggleMerchantMenuAvail = async (menuId, nextAvail) => {
+            const avail = Boolean(nextAvail);
+            const nowTs = Date.now();
+            const target = merchantMenusCache.find((m) => m.id === menuId);
+            const prevAvail = target ? target.isAvailable : undefined;
+            if (target) {
+                target.isAvailable = avail;
+                target.updatedAt = nowTs;
+                renderMerchantMenuList();
+            }
             try {
-                await writeGenericDocSafe('food_menus', menuId, { isAvailable: Boolean(nextAvail), updatedAt: Date.now() }, true);
-            } catch (_) {}
+                await writeGenericDocSafe('food_menus', menuId, { isAvailable: avail, updatedAt: nowTs }, true);
+            } catch (_) {
+                if (target && prevAvail !== undefined) {
+                    target.isAvailable = prevAvail;
+                    renderMerchantMenuList();
+                }
+            }
         };
 
         window.deleteMerchantMenu = (menuId) => {
             showDialog('Hapus Menu?', 'Menu ini akan dihapus permanen dari daftar gerai Anda.', 'confirm', async () => {
                 try {
                     if (db) await getPublicDoc('food_menus', menuId).delete();
+                    merchantMenusCache = merchantMenusCache.filter((m) => m.id !== menuId);
+                    renderMerchantMenuList();
                 } catch (_) {
-                    await writeGenericDocSafe('food_menus', menuId, { deletedByAdmin: true, isAvailable: false }, true).catch(() => {});
+                    await writeGenericDocSafe('food_menus', menuId, { deletedByAdmin: true, isAvailable: false }, true).then(() => {
+                        merchantMenusCache = merchantMenusCache.filter((m) => m.id !== menuId);
+                        renderMerchantMenuList();
+                    }).catch(() => {});
                 }
             }, 'Hapus Menu');
         };
