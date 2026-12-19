@@ -4050,6 +4050,11 @@
         });
 
         const OFFICIAL_ADMIN_UPDATE_URL = 'https://www.gagehsurian.my.id';
+        const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
+        const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
+        const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
+        const OFFICIAL_OTA_MIN_VERSION = '2.1.8';
+        const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
         let currentBroadcastIndex = 0;
@@ -4481,6 +4486,7 @@
                     url: OFFICIAL_ADMIN_UPDATE_URL
                 });
             }
+            let hasSyncedOfficialOtaThisPass = false;
             Object.entries(globalConfigUpdateDocs).forEach(([docKey, docVal]) => {
                 if (docKey === 'app_config:web_ota' && docVal && typeof docVal === 'object' && hasNativeAndroidBridge() &&
                     typeof window.AndroidBridge.syncRemoteOtaConfig === 'function' &&
@@ -4488,14 +4494,16 @@
                     const rawHtmlUrl = String(docVal.otaHtmlUrl || docVal.otaUrl || '').trim();
                     const rawManifestUrl = String(docVal.otaManifestUrl || '').trim();
                     const rawOtaVer = String(docVal.otaVersion || '').trim();
-                    const pointsToOldRepo = /Gageh-Surian-Beta/i.test(rawHtmlUrl) || /Gageh-Surian-Beta/i.test(rawManifestUrl);
-                    const isOlderOtaVer = rawOtaVer && compareVersionStrings(rawOtaVer, '2.1.7') < 0;
+                    const pointsToOldRepo = OLD_OTA_REPO_REGEX.test(rawHtmlUrl) || OLD_OTA_REPO_REGEX.test(rawManifestUrl);
+                    const isOlderOtaVer = rawOtaVer && compareVersionStrings(rawOtaVer, OFFICIAL_OTA_MIN_VERSION) < 0;
                     if (!pointsToOldRepo && !isOlderOtaVer) {
+                        hasSyncedOfficialOtaThisPass = true;
                         try {
+                            localStorage.setItem('gageh_ota_repo_pin_v2', `${OFFICIAL_OTA_REPO_SLUG}@${OFFICIAL_OTA_MIN_VERSION}`);
                             window.AndroidBridge.syncRemoteOtaConfig(
-                                rawHtmlUrl,
-                                rawManifestUrl,
-                                rawOtaVer,
+                                rawHtmlUrl || OFFICIAL_OTA_HTML_URL,
+                                rawManifestUrl || OFFICIAL_OTA_MANIFEST_URL,
+                                rawOtaVer || OFFICIAL_OTA_MIN_VERSION,
                                 Number(docVal.otaUpdatedAt || docVal.updatedAt || 0) || 0,
                                 String(docVal.otaTitle || ''),
                                 String(docVal.otaMessage || '')
@@ -4506,6 +4514,26 @@
                 const res = evaluateUpdateRecord(docVal, docKey);
                 if (res) candidates.push(res);
             });
+            if (!hasSyncedOfficialOtaThisPass && hasNativeAndroidBridge() && typeof window.AndroidBridge.syncRemoteOtaConfig === 'function') {
+                const pinVal = `${OFFICIAL_OTA_REPO_SLUG}@${OFFICIAL_OTA_MIN_VERSION}`;
+                let alreadyPinned = false;
+                try {
+                    alreadyPinned = localStorage.getItem('gageh_ota_repo_pin_v2') === pinVal;
+                } catch (_) {}
+                if (!alreadyPinned) {
+                    try {
+                        localStorage.setItem('gageh_ota_repo_pin_v2', pinVal);
+                        window.AndroidBridge.syncRemoteOtaConfig(
+                            OFFICIAL_OTA_HTML_URL,
+                            OFFICIAL_OTA_MANIFEST_URL,
+                            OFFICIAL_OTA_MIN_VERSION,
+                            0,
+                            'Gageh Surian v2.1.8 • Food & Sync Cloud',
+                            'Perbaikan fitur Gageh Food agar tampil stabil dan anti-downgrade.'
+                        );
+                    } catch (_) {}
+                }
+            }
             if (appState.role === 'driver' && appState.userData) {
                 const drvRes = evaluateUpdateRecord(appState.userData, 'driver_self');
                 if (drvRes) candidates.push(drvRes);
@@ -5020,15 +5048,10 @@
                                     }
                                 } catch (_) {}
                             }
-                            if (docId === 'food_config') {
-                                foodServiceConfig = {
-                                    isOnline: data.isOnline !== false,
-                                    scheduleEnabled: Boolean(data.scheduleEnabled),
-                                    openTime: String(data.openTime || '06:00'),
-                                    closeTime: String(data.closeTime || '22:00'),
-                                    qrisImageUrl: String(data.qrisImageUrl || '')
-                                };
-                                foodCfgUpdated = true;
+                            if (docId === 'food_config' && typeof applyFoodConfigFromRemoteDoc === 'function') {
+                                if (applyFoodConfigFromRemoteDoc(data, false)) {
+                                    foodCfgUpdated = true;
+                                }
                             }
                         });
                     }
@@ -8111,12 +8134,13 @@
             if (typeof startPublicFoodConfigListener === 'function') startPublicFoodConfigListener();
             evaluateAdminUpdateState();
 
-            // Hydrate cepat config + RTDB URL dari RTDB di startup (dengan fallback Firestore food_config)
+            // Hydrate cepat config + RTDB URL dari RTDB di startup (dengan fallback Firestore food_config & web_ota)
             Promise.all([
                 rtdbFetchNode('rtdb_app_config', 2800).catch(() => null),
                 rtdbFetchNode('rtdb_server_configs', 2800).catch(() => null),
-                fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3000).catch(() => null)
-            ]).then(([cfgMap, srvMap, fsFoodCfg]) => {
+                fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3000).catch(() => null),
+                fetchFirestoreDocViaRestSafe('app_config', 'web_ota', 3000).catch(() => null)
+            ]).then(([cfgMap, srvMap, fsFoodCfg, fsWebOta]) => {
                 let touched = false;
                 if (cfgMap && typeof cfgMap === 'object') {
                     Object.entries(cfgMap).forEach(([k, v]) => {
@@ -8136,6 +8160,17 @@
                         globalConfigUpdateDocs['app_config:food_config'] = fsFoodCfg;
                     }
                     applyFoodConfigFromRemoteDoc(fsFoodCfg);
+                }
+                if (fsWebOta && typeof fsWebOta === 'object') {
+                    const rtdbOtaTs = Number(cfgMap?.web_ota?.otaUpdatedAt || cfgMap?.web_ota?.updatedAt || 0);
+                    const fsOtaTs = Number(fsWebOta.otaUpdatedAt || fsWebOta.updatedAt || 0);
+                    const fsHtmlUrl = String(fsWebOta.otaHtmlUrl || fsWebOta.otaUrl || '');
+                    const fsManUrl = String(fsWebOta.otaManifestUrl || '');
+                    const fsIsOldRepo = OLD_OTA_REPO_REGEX.test(fsHtmlUrl) || OLD_OTA_REPO_REGEX.test(fsManUrl);
+                    if (!fsIsOldRepo && (!cfgMap?.web_ota || fsOtaTs >= rtdbOtaTs)) {
+                        globalConfigUpdateDocs['app_config:web_ota'] = fsWebOta;
+                        touched = true;
+                    }
                 }
                 if (srvMap && typeof srvMap === 'object') {
                     Object.entries(srvMap).forEach(([k, v]) => {
@@ -15381,6 +15416,10 @@
                     .where('isOnline', '==', true)
                     .limit(100)
                     .onSnapshot((snap) => {
+                        const isFromCache = Boolean(snap?.metadata?.fromCache);
+                        if (isFromCache && snap.empty && (publicMerchantsMap.size > 0 || foodCatalogInitialized)) {
+                            return;
+                        }
                         const nextMap = new Map();
                         snap.forEach((docSnap) => {
                             const m = docSnap.data() || {};
@@ -15394,6 +15433,9 @@
                                 Number(m.balance || 0) >= 1500;
                             if (active) nextMap.set(id, { ...m, id });
                         });
+                        if (isFromCache && nextMap.size < publicMerchantsMap.size && foodCatalogInitialized) {
+                            return;
+                        }
                         publicMerchantsMap = nextMap;
                         renderFoodCatalogLists();
                     }, (err) => console.warn('Public merchants listener warning:', err?.message || err));
@@ -15404,6 +15446,10 @@
                     .where('approvalStatus', '==', 'approved')
                     .limit(200)
                     .onSnapshot((snap) => {
+                        const isFromCache = Boolean(snap?.metadata?.fromCache);
+                        if (isFromCache && snap.empty && (publicFoodMenusList.length > 0 || foodCatalogInitialized)) {
+                            return;
+                        }
                         const list = [];
                         snap.forEach((docSnap) => {
                             const item = docSnap.data() || {};
@@ -15413,6 +15459,9 @@
                                 list.push({ ...item, id });
                             }
                         });
+                        if (isFromCache && list.length < publicFoodMenusList.length && foodCatalogInitialized) {
+                            return;
+                        }
                         list.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
                         publicFoodMenusList = list;
                         foodCatalogInitialized = true;
@@ -15986,8 +16035,9 @@
 
         const FOOD_MERCHANT_CATALOG_FIELDS = [
             'id', 'merchantName', 'storeName', 'name', 'ownerName', 'wa', 'balance', 'isOnline',
-            'activationStatus', 'isActivated', 'isSuspended', 'status', 'deletedByAdmin',
-            'lat', 'lng', 'kecamatan', 'currentLocation', 'server'
+            'activationStatus', 'isActivated', 'isSuspended', 'suspended', 'suspendedByAdmin',
+            'suspendReason', 'suspendedReason', 'status', 'deletedByAdmin',
+            'lat', 'lng', 'landmark', 'kecamatan', 'currentLocation', 'server'
         ];
 
         window.refreshFoodCatalog = async () => {
@@ -16006,12 +16056,12 @@
                     fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3200).catch(() => null),
                     raceServerFirestoreQuery(
                         () => runFirestoreQueryViaRest('merchants', 'isOnline', 'EQUAL', encodeFirestoreRestValue(true), 100, 4200, FOOD_MERCHANT_CATALOG_FIELDS),
-                        () => db ? getPublicCol('merchants').where('isOnline', '==', true).limit(100).get().then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
+                        () => db ? getPublicCol('merchants').where('isOnline', '==', true).limit(100).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
                         4500
                     ).catch(() => null),
                     raceServerFirestoreQuery(
                         () => runFirestoreQueryViaRest('food_menus', 'approvalStatus', 'EQUAL', encodeFirestoreRestValue('approved'), 200, 4500),
-                        () => db ? getPublicCol('food_menus').where('approvalStatus', '==', 'approved').limit(200).get().then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
+                        () => db ? getPublicCol('food_menus').where('approvalStatus', '==', 'approved').limit(200).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
                         4800
                     ).catch(() => null)
                 ]);
