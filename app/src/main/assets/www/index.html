@@ -1989,7 +1989,7 @@
                 <p id="food-detail-desc" class="text-xs text-slate-600 leading-relaxed bg-slate-50 rounded-2xl p-3 border border-slate-100 hidden"></p>
 
                 <div id="food-detail-variants-box" class="hidden space-y-2">
-                    <p class="text-xs font-extrabold text-slate-700">Pilih Varian (Opsional — Ceklis sesuai selera)</p>
+                    <p class="text-xs font-extrabold text-slate-700">Pilih Varian (Opsional — Harga total sesuai varian, bisa lebih dari 1)</p>
                     <div id="food-detail-variants-list" class="space-y-1.5"></div>
                 </div>
 
@@ -2524,8 +2524,11 @@
                 <!-- BUILDER VARIAN -->
                 <div class="p-3 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
                     <div class="flex items-center justify-between">
-                        <span class="text-xs font-extrabold text-slate-700">Varian Menu (Opsional)</span>
-                        <button type="button" onclick="addMerchantMenuVariantRow()" class="text-[11px] font-extrabold px-2.5 py-1 rounded-lg bg-orange-100 text-orange-700">+ Tambah Varian</button>
+                        <div>
+                            <span class="text-xs font-extrabold text-slate-700 block">Varian Menu (Opsional)</span>
+                            <span class="text-[10px] font-semibold text-slate-500">Harga varian adalah harga jadi/total, bukan tambahan.</span>
+                        </div>
+                        <button type="button" onclick="addMerchantMenuVariantRow()" class="text-[11px] font-extrabold px-2.5 py-1 rounded-lg bg-orange-100 text-orange-700 shrink-0">+ Tambah Varian</button>
                     </div>
                     <div id="menu-variants-rows" class="space-y-2"></div>
                 </div>
@@ -4084,7 +4087,7 @@
         const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
         const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
         const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
-        const OFFICIAL_OTA_MIN_VERSION = '2.1.9';
+        const OFFICIAL_OTA_MIN_VERSION = '2.1.10';
         const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
@@ -4559,8 +4562,8 @@
                             OFFICIAL_OTA_MANIFEST_URL,
                             OFFICIAL_OTA_MIN_VERSION,
                             0,
-                            'Gageh Surian v2.1.9 • Full Firestore & Food Cepat',
-                            'Sinkronisasi penuh Firestore (tanpa RTDB) & loading foto bertahap Gageh Food.'
+                            'Gageh Surian v2.1.10 • Harga Total Varian Food',
+                            'Harga varian kini dihitung sebagai harga total (bukan tambahan) dan pembeli bisa pilih/masukkan lebih dari satu varian ke keranjang.'
                         );
                     } catch (_) {}
                 }
@@ -16275,20 +16278,23 @@
         };
 
         function getFoodDetailSelectedVariantsTotal() {
-            let extra = 0;
+            let total = 0;
             const boxes = document.querySelectorAll('#food-detail-variants-list input[type="checkbox"]:checked');
             boxes.forEach((cb) => {
-                extra += Number(cb.dataset.extra || 0);
+                total += Number(cb.dataset.price ?? cb.dataset.extra ?? 0);
             });
-            return extra;
+            return { count: boxes.length, total };
         }
 
         function updateFoodDetailPriceButton() {
             if (!activeFoodDetailItem) return;
             const qty = Math.max(1, parseInt(document.getElementById('food-detail-qty-input')?.value || '1', 10) || 1);
             const base = Number(activeFoodDetailItem.price || 0);
-            const extra = getFoodDetailSelectedVariantsTotal();
-            const total = (base + extra) * qty;
+            const selected = getFoodDetailSelectedVariantsTotal();
+            const unitPrice = selected.count > 0 ? selected.total : base;
+            const total = unitPrice * qty;
+            const priceEl = document.getElementById('food-detail-price');
+            if (priceEl) priceEl.innerText = `Rp ${formatRupiah(unitPrice)}`;
             const btnPrice = document.getElementById('food-detail-total-btn');
             if (btnPrice) btnPrice.innerText = `Rp ${formatRupiah(total)}`;
         }
@@ -16333,14 +16339,14 @@
             if (vars.length > 0 && varBox && varList) {
                 varBox.classList.remove('hidden');
                 varList.innerHTML = vars.map((v, idx) => {
-                    const ext = Number(v.extraPrice || 0);
+                    const varPrice = Number(v.price ?? v.extraPrice ?? 0);
                     return `
                         <label class="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer">
                             <span class="flex items-center gap-2 text-xs font-bold text-slate-800">
-                                <input type="checkbox" class="w-4 h-4 accent-orange-600 rounded" data-idx="${idx}" data-name="${escapeHtml(v.name)}" data-extra="${ext}" onchange="updateFoodDetailVariantChange()">
+                                <input type="checkbox" class="w-4 h-4 accent-orange-600 rounded" data-idx="${idx}" data-name="${escapeHtml(v.name)}" data-price="${varPrice}" data-extra="${varPrice}" onchange="updateFoodDetailVariantChange()">
                                 <span>${escapeHtml(v.name)}</span>
                             </span>
-                            <span class="text-[11px] font-extrabold text-orange-600">${ext > 0 ? '+Rp ' + formatRupiah(ext) : 'Gratis'}</span>
+                            <span class="text-[11px] font-extrabold text-orange-600">Rp ${formatRupiah(varPrice)}</span>
                         </label>
                     `;
                 }).join('');
@@ -16415,20 +16421,22 @@
                 return showDialog('Stok Tidak Cukup', `Stok tersisa hanya ${Number(item.stock || 0)}.`, 'error');
             }
             const selectedVariants = [];
-            let variantExtra = 0;
+            let variantTotal = 0;
             document.querySelectorAll('#food-detail-variants-list input[type="checkbox"]:checked').forEach((cb) => {
-                const ext = Number(cb.dataset.extra || 0);
-                selectedVariants.push({ name: String(cb.dataset.name || ''), extraPrice: ext });
-                variantExtra += ext;
+                const vp = Number(cb.dataset.price ?? cb.dataset.extra ?? 0);
+                selectedVariants.push({ name: String(cb.dataset.name || ''), price: vp, extraPrice: vp });
+                variantTotal += vp;
             });
-            const unitPrice = Number(item.price || 0) + variantExtra;
+            const basePrice = Number(item.price || 0);
+            const unitPrice = selectedVariants.length > 0 ? variantTotal : basePrice;
+            const variantExtra = 0;
             const photoUrl = (Array.isArray(item.photos) ? item.photos.find((p) => isSafeImageSrc(p)) : '') || '';
             const cartEntry = {
                 menuId: item.id,
                 merchantId: item.merchantId,
                 merchantName: m.merchantName || item.merchantName || 'Merchant',
                 name: item.name,
-                price: Number(item.price || 0),
+                price: basePrice,
                 selectedVariants,
                 variantExtra,
                 unitPrice,
@@ -16540,7 +16548,7 @@
             if (!listEl) return;
             listEl.innerHTML = foodCart.items.map((it, idx) => {
                 const vars = Array.isArray(it.selectedVariants) && it.selectedVariants.length
-                    ? `<p class="text-[10px] text-slate-500">Varian: ${escapeHtml(it.selectedVariants.map((v) => v.name).join(', '))}</p>`
+                    ? `<p class="text-[10px] text-slate-500">Varian: ${escapeHtml(it.selectedVariants.map((v) => `${v.name} (Rp ${formatRupiah(v.price ?? v.extraPrice ?? 0)})`).join(', '))}</p>`
                     : '';
                 return `
                     <div class="pt-2 first:pt-0 flex items-center justify-between gap-2">
@@ -18362,14 +18370,14 @@
             document.getElementById('menu-cat-custom-wrap')?.classList.toggle('hidden', val !== 'Custom');
         };
 
-        window.addMerchantMenuVariantRow = (name = '', extraPrice = '') => {
+        window.addMerchantMenuVariantRow = (name = '', varPrice = '') => {
             const container = document.getElementById('menu-variants-rows');
             if (!container) return;
             const row = document.createElement('div');
             row.className = 'flex items-center gap-2 menu-var-row';
             row.innerHTML = `
                 <input type="text" placeholder="Nama varian (misal: Pedas / Jumbo)" value="${escapeHtml(name)}" class="var-name flex-1 min-w-0 px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold">
-                <input type="number" min="0" placeholder="+Harga (Rp)" value="${escapeHtml(String(extraPrice || ''))}" class="var-price w-24 px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold">
+                <input type="number" min="0" placeholder="Harga (Rp)" value="${escapeHtml(String(varPrice === 0 ? '0' : (varPrice || '')))}" class="var-price w-28 px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold">
                 <button type="button" onclick="this.parentElement.remove()" class="w-8 h-8 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center shrink-0"><i class="fas fa-trash text-xs"></i></button>
             `;
             container.appendChild(row);
@@ -18400,7 +18408,7 @@
             const varRows = document.getElementById('menu-variants-rows');
             if (varRows) varRows.innerHTML = '';
             if (Array.isArray(existing?.variants)) {
-                existing.variants.forEach((v) => addMerchantMenuVariantRow(v.name || '', v.extraPrice || 0));
+                existing.variants.forEach((v) => addMerchantMenuVariantRow(v.name || '', v.price ?? v.extraPrice ?? 0));
             }
             editingMerchantMenuPhotos = Array.isArray(existing?.photos) ? existing.photos.filter((p) => isSafeImageSrc(p)).slice(0, 3) : [];
             renderMerchantMenuPhotosGrid();
@@ -18427,7 +18435,7 @@
             document.querySelectorAll('#menu-variants-rows .menu-var-row').forEach((row) => {
                 const vName = String(row.querySelector('.var-name')?.value || '').trim();
                 const vPrice = Math.max(0, parseInt(row.querySelector('.var-price')?.value || '0', 10) || 0);
-                if (vName) variants.push({ name: vName, extraPrice: vPrice });
+                if (vName) variants.push({ name: vName, price: vPrice, extraPrice: vPrice });
             });
 
             await window.withFirebaseButtonLoading(btnEl, async () => {
