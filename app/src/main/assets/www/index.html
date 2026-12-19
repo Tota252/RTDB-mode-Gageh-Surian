@@ -4482,19 +4482,26 @@
                 });
             }
             Object.entries(globalConfigUpdateDocs).forEach(([docKey, docVal]) => {
-                if (docVal && typeof docVal === 'object' && hasNativeAndroidBridge() &&
+                if (docKey === 'app_config:web_ota' && docVal && typeof docVal === 'object' && hasNativeAndroidBridge() &&
                     typeof window.AndroidBridge.syncRemoteOtaConfig === 'function' &&
                     (docVal.otaHtmlUrl || docVal.otaUrl || docVal.otaManifestUrl || docVal.otaVersion)) {
-                    try {
-                        window.AndroidBridge.syncRemoteOtaConfig(
-                            String(docVal.otaHtmlUrl || docVal.otaUrl || ''),
-                            String(docVal.otaManifestUrl || ''),
-                            String(docVal.otaVersion || ''),
-                            Number(docVal.otaUpdatedAt || docVal.updatedAt || 0) || 0,
-                            String(docVal.otaTitle || ''),
-                            String(docVal.otaMessage || '')
-                        );
-                    } catch (_) {}
+                    const rawHtmlUrl = String(docVal.otaHtmlUrl || docVal.otaUrl || '').trim();
+                    const rawManifestUrl = String(docVal.otaManifestUrl || '').trim();
+                    const rawOtaVer = String(docVal.otaVersion || '').trim();
+                    const pointsToOldRepo = /Gageh-Surian-Beta/i.test(rawHtmlUrl) || /Gageh-Surian-Beta/i.test(rawManifestUrl);
+                    const isOlderOtaVer = rawOtaVer && compareVersionStrings(rawOtaVer, '2.1.7') < 0;
+                    if (!pointsToOldRepo && !isOlderOtaVer) {
+                        try {
+                            window.AndroidBridge.syncRemoteOtaConfig(
+                                rawHtmlUrl,
+                                rawManifestUrl,
+                                rawOtaVer,
+                                Number(docVal.otaUpdatedAt || docVal.updatedAt || 0) || 0,
+                                String(docVal.otaTitle || ''),
+                                String(docVal.otaMessage || '')
+                            );
+                        } catch (_) {}
+                    }
                 }
                 const res = evaluateUpdateRecord(docVal, docKey);
                 if (res) candidates.push(res);
@@ -4860,6 +4867,9 @@
                     Object.entries(rtdbAppCfgMap).forEach(([id, data]) => {
                         if (data && typeof data === 'object') globalConfigUpdateDocs[`app_config:${id}`] = data;
                     });
+                    if (rtdbAppCfgMap.food_config && typeof applyFoodConfigFromRemoteDoc === 'function') {
+                        applyFoodConfigFromRemoteDoc(rtdbAppCfgMap.food_config);
+                    }
                 }
                 if (evaluateAdminUpdateState() || isAppMaintenanceActive) return;
 
@@ -5865,6 +5875,9 @@
                         Object.entries(rtdbAppCfgMap).forEach(([k, v]) => {
                             if (v && typeof v === 'object') globalConfigUpdateDocs[`app_config:${k}`] = v;
                         });
+                        if (rtdbAppCfgMap.food_config && typeof applyFoodConfigFromRemoteDoc === 'function') {
+                            applyFoodConfigFromRemoteDoc(rtdbAppCfgMap.food_config);
+                        }
                     }
                     if (rtdbSrvCfgMap && typeof rtdbSrvCfgMap === 'object') {
                         Object.entries(rtdbSrvCfgMap).forEach(([k, v]) => {
@@ -6171,6 +6184,9 @@
                                     touched = true;
                                 }
                             });
+                            if (cfgMap.food_config && typeof applyFoodConfigFromRemoteDoc === 'function') {
+                                applyFoodConfigFromRemoteDoc(cfgMap.food_config);
+                            }
                         }
                         if (srvMap && typeof srvMap === 'object') {
                             Object.entries(srvMap).forEach(([k, v]) => {
@@ -8095,11 +8111,12 @@
             if (typeof startPublicFoodConfigListener === 'function') startPublicFoodConfigListener();
             evaluateAdminUpdateState();
 
-            // Hydrate cepat config + RTDB URL dari RTDB di startup (mengatasi kuota Firestore / koneksi lemah)
+            // Hydrate cepat config + RTDB URL dari RTDB di startup (dengan fallback Firestore food_config)
             Promise.all([
                 rtdbFetchNode('rtdb_app_config', 2800).catch(() => null),
-                rtdbFetchNode('rtdb_server_configs', 2800).catch(() => null)
-            ]).then(([cfgMap, srvMap]) => {
+                rtdbFetchNode('rtdb_server_configs', 2800).catch(() => null),
+                fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3000).catch(() => null)
+            ]).then(([cfgMap, srvMap, fsFoodCfg]) => {
                 let touched = false;
                 if (cfgMap && typeof cfgMap === 'object') {
                     Object.entries(cfgMap).forEach(([k, v]) => {
@@ -8108,6 +8125,17 @@
                             touched = true;
                         }
                     });
+                    if (cfgMap.food_config && typeof applyFoodConfigFromRemoteDoc === 'function') {
+                        applyFoodConfigFromRemoteDoc(cfgMap.food_config);
+                    }
+                }
+                if (fsFoodCfg && typeof fsFoodCfg === 'object' && typeof applyFoodConfigFromRemoteDoc === 'function') {
+                    const rtdbTs = Number(cfgMap?.food_config?.updatedAt || 0);
+                    const fsTs = Number(fsFoodCfg.updatedAt || 0);
+                    if (!cfgMap?.food_config || fsTs >= rtdbTs) {
+                        globalConfigUpdateDocs['app_config:food_config'] = fsFoodCfg;
+                    }
+                    applyFoodConfigFromRemoteDoc(fsFoodCfg);
                 }
                 if (srvMap && typeof srvMap === 'object') {
                     Object.entries(srvMap).forEach(([k, v]) => {
@@ -14776,12 +14804,42 @@
             scheduleEnabled: false,
             openTime: '06:00',
             closeTime: '22:00',
-            qrisImageUrl: ''
+            qrisImageUrl: '',
+            updatedAt: 0
         };
+        let unsubFoodConfigFirestore = null;
         let publicMerchantsMap = new Map();
         let publicFoodMenusList = [];
         let foodCatalogInitialized = false;
         let foodScheduleTimer = null;
+
+        function applyFoodConfigFromRemoteDoc(d, forceRender = false) {
+            if (!d || typeof d !== 'object') return false;
+            const incomingTs = Number(d.updatedAt || 0);
+            const currentTs = Number(foodServiceConfig?.updatedAt || 0);
+            if (currentTs > 0 && incomingTs > 0 && incomingTs < currentTs) {
+                return false;
+            }
+            const nextCfg = {
+                isOnline: d.isOnline !== false,
+                scheduleEnabled: Boolean(d.scheduleEnabled),
+                openTime: String(d.openTime || '06:00'),
+                closeTime: String(d.closeTime || '22:00'),
+                qrisImageUrl: String(d.qrisImageUrl || ''),
+                updatedAt: incomingTs || currentTs || Date.now()
+            };
+            const changed = forceRender ||
+                foodServiceConfig.isOnline !== nextCfg.isOnline ||
+                foodServiceConfig.scheduleEnabled !== nextCfg.scheduleEnabled ||
+                foodServiceConfig.openTime !== nextCfg.openTime ||
+                foodServiceConfig.closeTime !== nextCfg.closeTime ||
+                foodServiceConfig.qrisImageUrl !== nextCfg.qrisImageUrl;
+            foodServiceConfig = nextCfg;
+            if (changed && typeof renderFoodConfigUiState === 'function') {
+                renderFoodConfigUiState();
+            }
+            return changed;
+        }
 
         let foodCart = {
             merchantId: '',
@@ -15277,29 +15335,31 @@
         let lastFoodListenersStartedMs = 0;
 
         function startPublicFoodConfigListener() {
-            if (!unsubFoodConfig && !unsubAppConfigUpdate) {
+            if (globalConfigUpdateDocs?.['app_config:food_config']) {
+                applyFoodConfigFromRemoteDoc(globalConfigUpdateDocs['app_config:food_config'], true);
+            }
+            if (!unsubFoodConfig) {
                 unsubFoodConfig = rtdbSubscribeNode('rtdb_app_config/food_config', (d) => {
                     if (d && typeof d === 'object') {
-                        foodServiceConfig = {
-                            isOnline: d.isOnline !== false,
-                            scheduleEnabled: Boolean(d.scheduleEnabled),
-                            openTime: String(d.openTime || '06:00'),
-                            closeTime: String(d.closeTime || '22:00'),
-                            qrisImageUrl: String(d.qrisImageUrl || '')
-                        };
+                        globalConfigUpdateDocs['app_config:food_config'] = d;
+                        applyFoodConfigFromRemoteDoc(d, true);
+                    } else {
+                        renderFoodConfigUiState();
                     }
-                    renderFoodConfigUiState();
                 }, { pollMs: 12000 });
-            } else if (globalConfigUpdateDocs?.['app_config:food_config']) {
-                const d = globalConfigUpdateDocs['app_config:food_config'];
-                foodServiceConfig = {
-                    isOnline: d.isOnline !== false,
-                    scheduleEnabled: Boolean(d.scheduleEnabled),
-                    openTime: String(d.openTime || '06:00'),
-                    closeTime: String(d.closeTime || '22:00'),
-                    qrisImageUrl: String(d.qrisImageUrl || '')
-                };
-                renderFoodConfigUiState();
+            }
+            if (db && !unsubFoodConfigFirestore) {
+                unsubFoodConfigFirestore = getPublicDoc('app_config', 'food_config').onSnapshot((snap) => {
+                    if (snap.exists) {
+                        const d = snap.data() || {};
+                        applyFoodConfigFromRemoteDoc(d, true);
+                    }
+                }, () => {});
+            }
+            if (!Number(foodServiceConfig?.updatedAt || 0)) {
+                fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3200).then((fsDoc) => {
+                    if (fsDoc && typeof fsDoc === 'object') applyFoodConfigFromRemoteDoc(fsDoc, true);
+                }).catch(() => {});
             }
             if (!foodScheduleTimer) {
                 foodScheduleTimer = setInterval(() => {
@@ -15650,6 +15710,9 @@
             renderFoodConfigUiState();
             renderFoodCatalogLists();
             updateFoodFloatingCartBar();
+            if (!foodCatalogInitialized || (publicMerchantsMap.size === 0 && publicFoodMenusList.length === 0)) {
+                window.refreshFoodCatalog();
+            }
         };
 
         window.closeFoodCatalog = () => {
@@ -15930,15 +15993,17 @@
         window.refreshFoodCatalog = async () => {
             startPublicFoodListeners();
             const now = Date.now();
-            if (unsubPublicMerchants && unsubPublicFoodMenus && (foodCatalogInitialized || (now - lastFoodListenersStartedMs) < 10000) && (now - lastFoodCatalogRefreshMs) < 90000) {
+            const hasAnyCatalogData = publicMerchantsMap.size > 0 || publicFoodMenusList.length > 0;
+            if (unsubPublicMerchants && unsubPublicFoodMenus && foodCatalogInitialized && hasAnyCatalogData && (now - lastFoodCatalogRefreshMs) < 45000) {
                 renderFoodConfigUiState();
                 renderFoodCatalogLists();
                 return;
             }
             lastFoodCatalogRefreshMs = now;
             try {
-                const [rtdbCfg, mRows, menuRows] = await Promise.all([
+                const [rtdbCfg, fsCfg, mRows, menuRows] = await Promise.all([
                     rtdbFetchNode('rtdb_app_config/food_config', 3200).catch(() => null),
+                    fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3200).catch(() => null),
                     raceServerFirestoreQuery(
                         () => runFirestoreQueryViaRest('merchants', 'isOnline', 'EQUAL', encodeFirestoreRestValue(true), 100, 4200, FOOD_MERCHANT_CATALOG_FIELDS),
                         () => db ? getPublicCol('merchants').where('isOnline', '==', true).limit(100).get().then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
@@ -15950,15 +16015,11 @@
                         4800
                     ).catch(() => null)
                 ]);
-                const cfgDoc = (rtdbCfg && typeof rtdbCfg === 'object') ? rtdbCfg : null;
-                if (cfgDoc) {
-                    foodServiceConfig = {
-                        isOnline: cfgDoc.isOnline !== false,
-                        scheduleEnabled: Boolean(cfgDoc.scheduleEnabled),
-                        openTime: String(cfgDoc.openTime || '06:00'),
-                        closeTime: String(cfgDoc.closeTime || '22:00'),
-                        qrisImageUrl: String(cfgDoc.qrisImageUrl || '')
-                    };
+                if (rtdbCfg && typeof rtdbCfg === 'object') {
+                    applyFoodConfigFromRemoteDoc(rtdbCfg, false);
+                }
+                if (fsCfg && typeof fsCfg === 'object') {
+                    applyFoodConfigFromRemoteDoc(fsCfg, false);
                 }
                 if (Array.isArray(mRows)) {
                     const nextMap = new Map();
