@@ -1,11 +1,11 @@
 {
-  "version": "2.1.5",
+  "version": "2.1.6",
   "minNativeVersionCode": 1,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/Update-aplikasi-gageh/main/app/src/main/assets/www/index.html",
   "assets": {
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/Update-aplikasi-gageh/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/Update-aplikasi-gageh/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.1.5 • Tampilan Perubahan Data Instan",
-  "message": "Perubahan menu merchant dan pembaruan saldo/data langsung tampil seketika di layar tanpa menunggu sinkronisasi latar belakang."
+  "title": "Gageh Surian v2.1.6 • Notifikasi & Suara Merchant Lengkap",
+  "message": "Seluruh notifikasi dan suara Merchant kini aktif lengkap untuk orderan masuk, verifikasi admin, kurir tiba di gerai, chat aktif, status menu baru/disetujui/ditolak/habis, hingga aktivasi dan saldo."
 }

@@ -4235,7 +4235,7 @@
             if (appState.userData) {
                 appState.userData.suspended = true;
                 appState.userData.isSuspended = true;
-                if (appState.role === 'driver') {
+                if (appState.role === 'driver' || appState.role === 'merchant') {
                     appState.userData.isOnline = false;
                 }
             }
@@ -4246,17 +4246,27 @@
             if (reasonEl) reasonEl.innerText = reason;
             const metaEl = document.getElementById('suspend-account-meta');
             if (metaEl && appState.userData) {
-                const roleLabel = appState.role === 'driver' ? 'MITRA DRIVER' : 'PENUMPANG';
+                const roleLabel = appState.role === 'driver' ? 'MITRA DRIVER' : (appState.role === 'merchant' ? 'MITRA MERCHANT' : 'PENUMPANG');
                 metaEl.innerText = `${roleLabel} • ${appState.userData.name || '-'} (${appState.userData.id || '-'})`;
             }
             document.getElementById('cs-suspend-badge')?.classList.remove('hidden');
             document.getElementById('modal-incoming-order')?.classList.add('hidden');
+            document.getElementById('modal-merchant-order-popup')?.classList.add('hidden');
+            document.getElementById('modal-merchant-order-drawer')?.classList.add('hidden');
             if (typeof stopIncomingOfferCountdown === 'function') stopIncomingOfferCountdown();
             if (typeof stopContinuousRing === 'function') stopContinuousRing();
             document.getElementById('modal-broadcast')?.classList.add('hidden');
             document.getElementById('modal-account-suspended')?.classList.remove('hidden');
-            if (!wasSuspended && appState.role === 'driver' && appState.userData?.id && db && data?.isOnline !== false) {
-                getPublicDoc('drivers', appState.userData.id).update({ isOnline: false }).catch(() => {});
+            if (!wasSuspended && appState.role === 'merchant') {
+                const suspendKey = `acct-suspend-${appState.userData?.id || ''}-${data?.suspendedAt || 0}`;
+                if (!hasPersistentSeenEvent(suspendKey)) {
+                    markPersistentSeenEvent(suspendKey);
+                    triggerFeedback('notify');
+                    sendAndroidSystemNotification('Akun Merchant Disuspend', `${reason} Hubungi Customer Service di pojok kanan bawah.`, suspendKey, true);
+                }
+            }
+            if (!wasSuspended && (appState.role === 'driver' || appState.role === 'merchant') && appState.userData?.id && db && data?.isOnline !== false) {
+                getPublicDoc(appState.role === 'merchant' ? 'merchants' : 'drivers', appState.userData.id).update({ isOnline: false }).catch(() => {});
             }
         }
 
@@ -4267,6 +4277,14 @@
             document.getElementById('cs-suspend-badge')?.classList.add('hidden');
             if (wasSuspended && showRestoredNotice) {
                 triggerFeedback('notify');
+                if (appState.role === 'merchant') {
+                    sendAndroidSystemNotification(
+                        'Suspend Merchant Dicabut',
+                        'Admin Kontrol telah mengaktifkan kembali akun Merchant Anda. Gerai siap dibuka kembali.',
+                        `acct-unsuspend-${appState.userData?.id || ''}-${Date.now()}`,
+                        true
+                    );
+                }
                 showDialog('Suspend Akun Dicabut', 'Admin Kontrol telah mengaktifkan kembali akun Anda. Anda dapat menggunakan aplikasi seperti biasa.', 'info');
             }
         }
@@ -5939,11 +5957,53 @@
                                 }
                             } else if (role === 'merchant') {
                                 const merchId = d.id || userId;
+                                const prevApproved = Boolean(localAct?.approved) || isMerchantActivatedByAdmin(appState.userData);
+                                const nextApproved = d.activationStatus === 'approved' || d.isActivated === true;
+                                const prevBal = Number(lastKnownMerchantBalance ?? appState.userData?.balance ?? 0);
+                                const nextBal = Number(d.balance ?? prevBal);
                                 if (isLiveServerProfile) {
-                                    setLocalMerchantApprovalState(
-                                        merchId,
-                                        d.activationStatus === 'approved' || d.isActivated === true
-                                    );
+                                    setLocalMerchantApprovalState(merchId, nextApproved);
+                                    if (!prevApproved && nextApproved) {
+                                        const actKey = `merch-act-${merchId}`;
+                                        if (!hasPersistentSeenEvent(actKey)) {
+                                            markPersistentSeenEvent(actKey);
+                                            triggerFeedback('notify');
+                                            sendAndroidSystemNotification(
+                                                'Akun Merchant Disetujui!',
+                                                'Gerai Mitra Merchant Anda telah disetujui Admin Kontrol. Sekarang Anda bisa menambah menu & menerima pesanan Food.',
+                                                actKey,
+                                                true
+                                            );
+                                            showDialog('Akun Merchant Disetujui!', 'Selamat! Gerai Mitra Merchant Anda telah aktif dan siap digunakan.', 'info');
+                                        }
+                                    } else if (d.activationStatus === 'rejected') {
+                                        const rejKey = `merch-rej-${merchId}-${d.rejectedAt || 0}`;
+                                        if (!hasPersistentSeenEvent(rejKey)) {
+                                            markPersistentSeenEvent(rejKey);
+                                            triggerFeedback('notify');
+                                            sendAndroidSystemNotification(
+                                                'Pendaftaran Merchant Ditolak',
+                                                String(d.rejectReason || 'Pendaftaran gerai Merchant Anda ditolak Admin Kontrol. Hubungi CS untuk info lebih lanjut.'),
+                                                rejKey,
+                                                true
+                                            );
+                                        }
+                                    }
+                                    if (typeof d.balance === 'number' && nextBal > prevBal) {
+                                        const diff = nextBal - prevBal;
+                                        const balKey = `merch-bal-${merchId}-${prevBal}-${nextBal}`;
+                                        if (!hasPersistentSeenEvent(balKey)) {
+                                            markPersistentSeenEvent(balKey);
+                                            triggerFeedback('notify');
+                                            sendAndroidSystemNotification(
+                                                'Saldo Merchant Bertambah',
+                                                `Saldo Merchant bertambah Rp ${formatRupiah(diff)}. Total saldo: Rp ${formatRupiah(nextBal)}.`,
+                                                balKey,
+                                                true
+                                            );
+                                        }
+                                    }
+                                    if (typeof d.balance === 'number') lastKnownMerchantBalance = nextBal;
                                     if (resolvedMerchOnline?.needsRemoteFlush) {
                                         flushUnsyncedMerchantOnlinePref(merchId, resolvedMerchOnline.isOnline, resolvedMerchOnline.updatedAt);
                                     }
@@ -6393,7 +6453,7 @@
                     dismissStartupLoaderImmediately();
                 }
 
-                if (lower.startsWith('merch-order-') || lower.startsWith('fcm-merch-order-') || fcmType === 'merchant_order_incoming') {
+                if (lower.startsWith('merch-order-') || lower.startsWith('fcm-merch-order-') || fcmType === 'merchant_order_incoming' || fcmType === 'food_merchant_order') {
                     stopContinuousRing();
                     const orderId = trxId || (payload && payload.trxId) || safeTag.replace(/^(fcm-)?merch-order-/i, '').split('-')[0];
                     clearNativeOrderNotificationSafe(orderId);
@@ -6406,6 +6466,20 @@
                         openMerchantTransactionDrawer(order.trxId || orderId);
                     } else if (order) {
                         showDialog('Pesanan Food', `Pesanan ${order.trxId} (${String(order.foodStatus || order.status || '').toUpperCase()}).`, 'info');
+                    }
+                    return;
+                }
+
+                if (appState.role === 'merchant' && (lower.startsWith('merch-drv-arr-') || lower.startsWith('merch-handoff-') || lower.startsWith('merch-wait-') || lower.startsWith('merch-cancel-') || lower.startsWith('merch-done-') || lower.startsWith('merch-menu-') || lower.startsWith('merch-bal-') || lower.startsWith('merch-act-'))) {
+                    dismissStartupLoaderImmediately();
+                    const orderId = trxId || (payload && payload.trxId) || '';
+                    if (orderId && (lower.startsWith('merch-drv-arr-') || lower.startsWith('merch-handoff-')) && typeof openMerchantTransactionDrawer === 'function') {
+                        openMerchantTransactionDrawer(orderId);
+                    } else if (lower.startsWith('merch-menu-')) {
+                        document.getElementById('merch-menu-list')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                        if (title || body) showDialog(title || 'Info Menu Merchant', body || 'Status menu gerai Anda telah diperbarui.', lower.includes('-rej-') || lower.includes('-del-') ? 'error' : 'info');
+                    } else if (title || body) {
+                        showDialog(title || 'Notifikasi Merchant', body || 'Ada pembaruan pada akun gerai Merchant Anda.', lower.includes('-cancel-') ? 'error' : 'info');
                     }
                     return;
                 }
@@ -8170,9 +8244,10 @@
 
         function stopRingtoneIfNotInCall() {
             const incOpen = !document.getElementById('modal-incoming-order')?.classList.contains('hidden');
+            const merchOrderOpen = !document.getElementById('modal-merchant-order-popup')?.classList.contains('hidden');
             const callBtnVisible = !document.getElementById('modal-voice-call')?.classList.contains('hidden') &&
                 !document.getElementById('btn-answer-call')?.classList.contains('hidden');
-            if (!incOpen && !callBtnVisible && typeof stopContinuousRing === 'function') {
+            if (!incOpen && !merchOrderOpen && !callBtnVisible && typeof stopContinuousRing === 'function') {
                 stopContinuousRing();
             }
         }
@@ -13106,6 +13181,19 @@
                             );
                         }
                     });
+                    if (isFood) {
+                        resolvePartnerFcmToken(order, 'merchant').then(merchToken => {
+                            if (merchToken) {
+                                sendNativeFcmPush(
+                                    merchToken,
+                                    'Kurir Sudah Tiba di Gerai!',
+                                    `${appState.userData?.name || 'Driver'} (${appState.userData?.plat || '-'}) sudah tiba di gerai untuk mengambil pesanan ${order.trxId}.`,
+                                    'order_arrived',
+                                    order.trxId
+                                );
+                            }
+                        }).catch(() => {});
+                    }
                 } else if (order.status === 'arrived') {
                     await finalizeDriverOrderCompletion(order);
                 }
@@ -14101,6 +14189,7 @@
                 if (typeof stopRtdbLiveSyncLoop === 'function') stopRtdbLiveSyncLoop();
                 if (typeof stopUserIncomingCallWatcher === 'function') stopUserIncomingCallWatcher();
                 appState.role = null; appState.userData = null; appState.activeOrderId = null; appState.activeOrderData = null;
+                if (typeof stopMerchantActiveOrdersChatWatchers === 'function') stopMerchantActiveOrdersChatWatchers();
                 [unsubDriverDoc, unsubPassengerDoc, unsubDriverTopups, unsubOrders, unsubPassengerOrdersWatch, unsubDriverAssignedOrders, unsubChats, unsubGlobalActiveChat, unsubCalls, unsubUserCalls, unsubMerchantDoc, unsubMerchantTopups, unsubMerchantMenus, unsubMerchantOrders].forEach(fn => { if (fn) fn(); });
                 unsubDriverDoc = unsubPassengerDoc = unsubDriverTopups = unsubOrders = unsubPassengerOrdersWatch = unsubDriverAssignedOrders = unsubChats = unsubGlobalActiveChat = unsubCalls = unsubUserCalls = unsubMerchantDoc = unsubMerchantTopups = unsubMerchantMenus = unsubMerchantOrders = null;
                 stopPartnerLiveLocationListener();
@@ -16638,6 +16727,17 @@
                     closeModal('modal-food-qris');
                     openFoodProgressModal(updated);
                     showDialog('Pembayaran Terkirim', 'Bukti pembayaran QRIS telah dikirim ke Panel Admin Kontrol untuk dicek dan diteruskan ke Merchant.', 'info');
+                    resolvePartnerFcmToken(updated, 'merchant').then((mTok) => {
+                        if (mTok) {
+                            sendNativeFcmPush(
+                                mTok,
+                                'Orderan Food Baru Masuk!',
+                                `${updated.paxName || 'Pembeli'} telah membayar QRIS Rp ${formatRupiah(updated.foodSubtotal || 0)}. Menunggu verifikasi Admin sebelum disiapkan.`,
+                                'info',
+                                updated.trxId
+                            );
+                        }
+                    }).catch(() => {});
                 } catch (err) {
                     syncFoodPaymentCountdown(order);
                     showDialog('Gagal Mengirim Bukti', `Terjadi kendala: ${err?.message || 'Periksa koneksi.'}`, 'error');
@@ -17537,12 +17637,57 @@
                         return handleAccountDeletedByAdmin();
                     }
                     const merchId = fresh.id || watchedMerchId;
-                    setLocalMerchantApprovalState(merchId, fresh.activationStatus === 'approved' || fresh.isActivated === true);
+                    const prevApproved = isMerchantActivatedByAdmin(appState.userData) || Boolean(getLocalMerchantApprovalState(merchId)?.approved);
+                    const nextApproved = fresh.activationStatus === 'approved' || fresh.isActivated === true;
+                    setLocalMerchantApprovalState(merchId, nextApproved);
+                    if (!prevApproved && nextApproved && !isAccountSuspendedData(fresh)) {
+                        const actKey = `merch-act-${merchId}`;
+                        if (!hasPersistentSeenEvent(actKey)) {
+                            markPersistentSeenEvent(actKey);
+                            triggerFeedback('notify');
+                            sendAndroidSystemNotification(
+                                'Akun Merchant Disetujui!',
+                                'Gerai Mitra Merchant Anda telah disetujui Admin Kontrol. Anda sekarang dapat menambah menu & menerima pesanan Food.',
+                                actKey,
+                                true
+                            );
+                            showDialog('Akun Merchant Disetujui!', 'Selamat! Gerai Mitra Merchant Anda telah aktif dan siap digunakan.', 'info');
+                        }
+                    } else if (fresh.activationStatus === 'rejected') {
+                        const rejKey = `merch-rej-${merchId}-${fresh.rejectedAt || 0}`;
+                        if (!hasPersistentSeenEvent(rejKey)) {
+                            markPersistentSeenEvent(rejKey);
+                            triggerFeedback('notify');
+                            sendAndroidSystemNotification(
+                                'Pendaftaran Merchant Ditolak',
+                                String(fresh.rejectReason || 'Pendaftaran gerai Merchant Anda ditolak Admin Kontrol.'),
+                                rejKey,
+                                true
+                            );
+                        }
+                    }
                     const nextBal = Number(fresh.balance || 0);
-                    if (!isInitialMerchantDocSnap && lastKnownMerchantBalance !== null && nextBal !== lastKnownMerchantBalance && nextBal > lastKnownMerchantBalance) {
-                        const diff = nextBal - lastKnownMerchantBalance;
-                        triggerFeedback('notify');
-                        sendAndroidSystemNotification('Saldo Merchant Bertambah', `Saldo Merchant bertambah Rp ${formatRupiah(diff)}. Total saldo: Rp ${formatRupiah(nextBal)}.`, `merch-bal-${merchId}-${nextBal}`, true);
+                    if (lastKnownMerchantBalance !== null && nextBal !== lastKnownMerchantBalance) {
+                        if (nextBal > lastKnownMerchantBalance) {
+                            const diff = nextBal - lastKnownMerchantBalance;
+                            const balKey = `merch-bal-${merchId}-${lastKnownMerchantBalance}-${nextBal}`;
+                            if (!hasPersistentSeenEvent(balKey)) {
+                                markPersistentSeenEvent(balKey);
+                                triggerFeedback('notify');
+                                sendAndroidSystemNotification('Saldo Merchant Bertambah', `Saldo Merchant bertambah Rp ${formatRupiah(diff)}. Total saldo: Rp ${formatRupiah(nextBal)}.`, balKey, true);
+                            }
+                        } else if (!isInitialMerchantDocSnap) {
+                            const diff = lastKnownMerchantBalance - nextBal;
+                            const isSelfFee = (Date.now() - Number(window.__lastMerchSelfDeductAt || 0)) < 12000 && diff === 1500;
+                            if (!isSelfFee) {
+                                const balAdjKey = `merch-bal-adj-${merchId}-${lastKnownMerchantBalance}-${nextBal}`;
+                                if (!hasPersistentSeenEvent(balAdjKey)) {
+                                    markPersistentSeenEvent(balAdjKey);
+                                    triggerFeedback('notify');
+                                    sendAndroidSystemNotification('Saldo Merchant Diperbarui', `Saldo Merchant Anda disesuaikan Admin menjadi Rp ${formatRupiah(nextBal)}.`, balAdjKey, true);
+                                }
+                            }
+                        }
                     }
                     isInitialMerchantDocSnap = false;
                     lastKnownMerchantBalance = nextBal;
@@ -17564,7 +17709,7 @@
                         appState.userData.isOnline = false;
                         showAccountSuspendedLock(fresh);
                     } else {
-                        clearAccountSuspendedLock(false);
+                        clearAccountSuspendedLock(true);
                     }
                     evaluateMerchantActivationLock(appState.userData);
                     updateMerchantUI(appState.userData);
@@ -17739,32 +17884,131 @@
             }).join('');
         }
 
+        function getLocalMerchMenuStates(merchId) {
+            try {
+                const raw = localStorage.getItem(`gageh_merch_menu_states_v1_${merchId}`);
+                return raw ? JSON.parse(raw) : null;
+            } catch (_) {
+                return null;
+            }
+        }
+
+        function saveLocalMerchMenuStates(merchId, mapObj) {
+            try {
+                localStorage.setItem(`gageh_merch_menu_states_v1_${merchId}`, JSON.stringify(mapObj));
+            } catch (_) {}
+        }
+
         function listenMerchantMenus() {
             if (unsubMerchantMenus) { unsubMerchantMenus(); unsubMerchantMenus = null; }
             if (!db || !appState.userData?.id) return;
             const merchId = appState.userData.id;
             isInitialMerchantMenuSync = true;
-            const prevStatusMap = new Map();
+            const stored = getLocalMerchMenuStates(merchId);
+            const prevMenuMap = new Map(Object.entries(stored || {}));
+            const hadStoredBaseline = Boolean(stored);
+            window.__localSavedMenuIds = window.__localSavedMenuIds || new Map();
+            window.__localDeletedMenuIds = window.__localDeletedMenuIds || new Set();
+
             unsubMerchantMenus = getPublicCol('food_menus')
                 .where('merchantId', '==', merchId)
                 .limit(120)
                 .onSnapshot((snap) => {
                     const list = [];
+                    const currentIds = new Set();
+                    const nextStoredObj = {};
+                    const nowTs = Date.now();
                     snap.forEach((docSnap) => {
                         const d = docSnap.data() || {};
-                        if (d.deletedByAdmin) return;
-                        const item = { ...d, id: String(d.id || docSnap.id || '') };
-                        if (!item.id) return;
+                        const itemId = String(d.id || docSnap.id || '');
+                        if (!itemId) return;
+                        const prev = prevMenuMap.get(itemId);
+                        if (d.deletedByAdmin) {
+                            if (prev && !window.__localDeletedMenuIds.has(itemId)) {
+                                const delKey = `merch-menu-del-${itemId}-${d.updatedAt || d.deletedAt || ''}`;
+                                if (!hasPersistentSeenEvent(delKey)) {
+                                    markPersistentSeenEvent(delKey);
+                                    triggerFeedback('notify');
+                                    sendAndroidSystemNotification('Menu Dihapus Admin', `Menu "${d.name || prev.name || itemId}" telah dihapus oleh Admin Kontrol.`, delKey, true);
+                                }
+                            }
+                            return;
+                        }
+                        const item = { ...d, id: itemId };
                         list.push(item);
-                        if (!isInitialMerchantMenuSync) {
-                            const prev = prevStatusMap.get(item.id);
-                            if (prev && prev !== item.approvalStatus && item.approvalStatus === 'approved') {
+                        currentIds.add(item.id);
+                        const appr = String(item.approvalStatus || 'pending');
+                        const itemStock = Number(item.stock || 0);
+                        const isLocalSave = Number(window.__localSavedMenuIds.get(item.id) || 0) > (nowTs - 12000);
+
+                        if (prev) {
+                            if (prev.approvalStatus !== appr) {
+                                if (appr === 'approved') {
+                                    const appKey = `merch-menu-app-${item.id}-${item.approvedAt || item.updatedAt || ''}`;
+                                    if (!hasPersistentSeenEvent(appKey)) {
+                                        markPersistentSeenEvent(appKey);
+                                        triggerFeedback('notify');
+                                        sendAndroidSystemNotification('Menu Food Disetujui!', `Menu "${item.name}" telah disetujui Admin & tampil di katalog Gageh Food.`, appKey, true);
+                                        if (!isInitialMerchantMenuSync && document.visibilityState === 'visible') {
+                                            showDialog('Menu Food Disetujui!', `Menu "${item.name}" telah disetujui Admin dan kini tampil di katalog Gageh Food.`, 'info');
+                                        }
+                                    }
+                                } else if (appr === 'rejected') {
+                                    const rejKey = `merch-menu-rej-${item.id}-${item.rejectedAt || item.updatedAt || ''}`;
+                                    if (!hasPersistentSeenEvent(rejKey)) {
+                                        markPersistentSeenEvent(rejKey);
+                                        triggerFeedback('notify');
+                                        sendAndroidSystemNotification('Menu Food Ditolak Admin', `Menu "${item.name}" ditolak Admin Kontrol. Periksa detail atau foto menu Anda.`, rejKey, true);
+                                        if (!isInitialMerchantMenuSync && document.visibilityState === 'visible') {
+                                            showDialog('Menu Food Ditolak', `Menu "${item.name}" ditolak Admin Kontrol. Silakan perbarui detail/foto menu lalu simpan ulang.`, 'error');
+                                        }
+                                    }
+                                }
+                            }
+                            if (prev.stock > 0 && itemStock <= 0) {
+                                const oosKey = `merch-menu-oos-${item.id}-${item.updatedAt || ''}`;
+                                if (!hasPersistentSeenEvent(oosKey)) {
+                                    markPersistentSeenEvent(oosKey);
+                                    triggerFeedback('notify');
+                                    sendAndroidSystemNotification('Stok Menu Habis!', `Stok menu "${item.name}" kini 0. Perbarui stok agar pembeli tetap dapat memesan.`, oosKey, false);
+                                }
+                            }
+                        } else if ((!isInitialMerchantMenuSync || hadStoredBaseline) && !isLocalSave) {
+                            const newKey = `merch-menu-new-${item.id}`;
+                            if (!hasPersistentSeenEvent(newKey)) {
+                                markPersistentSeenEvent(newKey);
                                 triggerFeedback('notify');
-                                sendAndroidSystemNotification('Menu Food Disetujui!', `Menu "${item.name}" telah disetujui Admin & tampil di Gageh Food.`, `merch-menu-${item.id}`, true);
+                                sendAndroidSystemNotification(
+                                    'Menu Baru Ditambahkan!',
+                                    `Menu "${item.name}" (${appr === 'approved' ? 'Langsung Tayang' : 'Menunggu Persetujuan Admin'}) telah masuk ke daftar gerai.`,
+                                    newKey,
+                                    true
+                                );
                             }
                         }
-                        prevStatusMap.set(item.id, item.approvalStatus);
+
+                        const snapEntry = { name: item.name || '', approvalStatus: appr, isAvailable: item.isAvailable !== false, stock: itemStock };
+                        prevMenuMap.set(item.id, snapEntry);
+                        nextStoredObj[item.id] = snapEntry;
                     });
+
+                    if (!isInitialMerchantMenuSync || hadStoredBaseline) {
+                        for (const [oldId, oldVal] of prevMenuMap.entries()) {
+                            if (!currentIds.has(oldId)) {
+                                if (!window.__localDeletedMenuIds.has(oldId)) {
+                                    const remKey = `merch-menu-rem-${oldId}`;
+                                    if (!hasPersistentSeenEvent(remKey)) {
+                                        markPersistentSeenEvent(remKey);
+                                        triggerFeedback('notify');
+                                        sendAndroidSystemNotification('Menu Dihapus Admin', `Menu "${oldVal.name || oldId}" telah dihapus dari katalog gerai oleh Admin.`, remKey, true);
+                                    }
+                                }
+                                prevMenuMap.delete(oldId);
+                            }
+                        }
+                    }
+
+                    saveLocalMerchMenuStates(merchId, nextStoredObj);
                     isInitialMerchantMenuSync = false;
                     list.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
                     merchantMenusCache = list;
@@ -17918,6 +18162,8 @@
                         createdAt: existing?.createdAt || Date.now(),
                         updatedAt: Date.now()
                     };
+                    window.__localSavedMenuIds = window.__localSavedMenuIds || new Map();
+                    window.__localSavedMenuIds.set(menuId, Date.now());
                     await writeGenericDocSafe('food_menus', menuId, payload, Boolean(editingMerchantMenuId));
                     const idx = merchantMenusCache.findIndex((m) => m.id === menuId);
                     if (idx >= 0) merchantMenusCache[idx] = { ...merchantMenusCache[idx], ...payload };
@@ -17925,6 +18171,15 @@
                     merchantMenusCache.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
                     renderMerchantMenuList();
                     closeModal('modal-merchant-menu-form');
+                    triggerFeedback('notify');
+                    if (!editingMerchantMenuId) {
+                        sendAndroidSystemNotification(
+                            'Menu Baru Diajukan',
+                            `Menu "${name}" (Rp ${formatRupiah(price)}) dikirim ke Admin Kontrol untuk persetujuan tayang.`,
+                            `merch-menu-sub-${menuId}`,
+                            false
+                        );
+                    }
                     showDialog('Menu Diajukan', 'Menu berhasil disimpan dan dikirim ke Admin Kontrol untuk persetujuan tayang.', 'info');
                 } catch (err) {
                     showDialog('Gagal Menyimpan Menu', `Terjadi kendala: ${err?.message || 'Periksa koneksi internet.'}`, 'error');
@@ -17954,6 +18209,8 @@
 
         window.deleteMerchantMenu = (menuId) => {
             showDialog('Hapus Menu?', 'Menu ini akan dihapus permanen dari daftar gerai Anda.', 'confirm', async () => {
+                window.__localDeletedMenuIds = window.__localDeletedMenuIds || new Set();
+                window.__localDeletedMenuIds.add(menuId);
                 try {
                     if (db) await getPublicDoc('food_menus', menuId).delete();
                     merchantMenusCache = merchantMenusCache.filter((m) => m.id !== menuId);
@@ -18219,7 +18476,7 @@
             if (o) openMerchantOrderPopup(o, true);
         };
 
-        window.openMerchantOrderPopup = (order, fromNotif = false) => {
+        window.openMerchantOrderPopup = (order, fromNotif = false, skipRing = false) => {
             if (!order) return;
             activeMerchantPopupOrder = order;
             const prepared = Boolean(order.merchantPreparedAt);
@@ -18260,7 +18517,7 @@
             if (fromNotif) {
                 stopContinuousRing();
                 clearNativeOrderNotificationSafe(order.trxId);
-            } else if (!prepared) {
+            } else if (!prepared && !skipRing) {
                 startContinuousRing();
             }
         };
@@ -18378,7 +18635,11 @@
                 await ensureFirebaseAuth();
                 const liveOrder = await fetchOrderSnapshotSafe(order.trxId);
                 if (liveOrder && liveOrder.foodStatus === 'courier_delivering') return;
+                window.__lastMerchSelfDeductAt = Date.now();
+                window.__merchLocalHandoffSet = window.__merchLocalHandoffSet || new Set();
+                window.__merchLocalHandoffSet.add(order.trxId);
                 const finalMerchBal = await adjustFirestoreAccountBalance('merchants', appState.userData.id, -1500);
+                lastKnownMerchantBalance = finalMerchBal;
                 const handoffPatch = {
                     foodStatus: 'courier_delivering',
                     merchantHandedOverAt: nowMs,
@@ -18400,6 +18661,7 @@
                 if (source === 'drawer' && activeMerchantDrawerTrxId === order.trxId) {
                     renderMerchantTransactionDrawer({ ...order, foodStatus: 'courier_delivering', merchantHandedOverAt: nowMs });
                 }
+                triggerFeedback('notify');
                 showDialog('Diserahkan ke Kurir', 'Pesanan diserahkan ke driver untuk diantar ke pembeli. Saldo Merchant dipotong Rp 1.500.', 'info');
 
                 resolvePartnerFcmToken(order, 'pax').then((tok) => {
@@ -18414,9 +18676,63 @@
         }
 
         const seenMerchantVerifiedTrx = new Set();
+        const merchantOrderPrevStateMap = new Map();
+        const merchantChatWatchersMap = new Map();
+
+        function stopMerchantActiveOrdersChatWatchers() {
+            merchantChatWatchersMap.forEach((unsub) => {
+                try { if (typeof unsub === 'function') unsub(); } catch (_) {}
+            });
+            merchantChatWatchersMap.clear();
+        }
+
+        function syncMerchantActiveOrdersChatWatchers(activeOrders) {
+            if (!db || !appState.userData?.id || appState.role !== 'merchant') {
+                stopMerchantActiveOrdersChatWatchers();
+                return;
+            }
+            const activeIds = new Set((Array.isArray(activeOrders) ? activeOrders : []).map((o) => String(o?.trxId || '')).filter(Boolean));
+            for (const [tid, unsub] of merchantChatWatchersMap.entries()) {
+                if (!activeIds.has(tid)) {
+                    try { if (typeof unsub === 'function') unsub(); } catch (_) {}
+                    merchantChatWatchersMap.delete(tid);
+                }
+            }
+            activeIds.forEach((tid) => {
+                if (merchantChatWatchersMap.has(tid)) return;
+                let initLoad = true;
+                const unsub = getPublicDoc('orders', tid)
+                    .collection('messages')
+                    .orderBy('timestamp', 'desc')
+                    .limit(12)
+                    .onSnapshot((snap) => {
+                        if (isLoggingOut || appState.role !== 'merchant') return;
+                        snap.docChanges().forEach((chg) => {
+                            if (chg.type !== 'added') return;
+                            const m = chg.doc.data() || {};
+                            if (initLoad || m.senderId === appState.userData?.id) return;
+                            const chatKey = `chat-${tid}-${chg.doc.id}`;
+                            if (hasPersistentSeenEvent(chatKey)) return;
+                            markPersistentSeenEvent(chatKey);
+                            const preview = m.imageData ? 'Mengirim foto baru' : (m.text || 'Pesan baru masuk');
+                            triggerFeedback('chat');
+                            sendAndroidSystemNotification(
+                                `Pesan Order ${tid}`,
+                                `${m.senderName || 'Partner'}: ${preview}`,
+                                chatKey,
+                                true,
+                                { trxId: tid, senderId: m.senderId || '', senderName: m.senderName || '' }
+                            );
+                        });
+                        initLoad = false;
+                    }, () => {});
+                merchantChatWatchersMap.set(tid, unsub);
+            });
+        }
 
         function handleMerchantOrdersUpdate(rawList, isInitialSnap = false) {
             const list = [];
+            const nowMs = Date.now();
             (Array.isArray(rawList) ? rawList : []).forEach((raw) => {
                 if (!raw) return;
                 // Isolasi penuh: Merchant tidak boleh menerima hitungan ongkir maupun biaya aplikasi di UI Merchant
@@ -18426,28 +18742,135 @@
                 delete sanitized.totalBuyerPay;
                 list.push(sanitized);
 
-                if (sanitized.foodStatus === 'admin_approved_preparing' && !['cancelled', 'completed'].includes(sanitized.status) && !sanitized.merchantPreparedAt) {
-                    const key = `${sanitized.trxId}_${sanitized.adminVerifiedAt || 0}`;
+                const tid = String(sanitized.trxId || '').trim();
+                if (!tid) return;
+                const fs = String(sanitized.foodStatus || '');
+                const st = String(sanitized.status || '');
+                const prev = merchantOrderPrevStateMap.get(tid);
+
+                // 1. Orderan baru masuk menunggu verifikasi pembayaran oleh Admin
+                if (fs === 'waiting_admin_verify' && !['cancelled', 'completed'].includes(st)) {
+                    const waitKey = `merch-wait-${tid}-${sanitized.foodPaymentSubmittedAt || sanitized.createdAt || 0}`;
+                    if (!hasPersistentSeenEvent(waitKey)) {
+                        markPersistentSeenEvent(waitKey);
+                        triggerFeedback('notify');
+                        sendAndroidSystemNotification(
+                            'Orderan Food Baru Masuk!',
+                            `${sanitized.paxName || 'Pembeli'} mengirim pembayaran (Subtotal Rp ${formatRupiah(sanitized.foodSubtotal || 0)}). Menunggu verifikasi Admin sebelum disiapkan.`,
+                            waitKey,
+                            true,
+                            sanitized
+                        );
+                    }
+                }
+
+                // 2. Orderan sudah terverifikasi Admin & siap diproses Merchant
+                if (fs === 'admin_approved_preparing' && !['cancelled', 'completed'].includes(st) && !sanitized.merchantPreparedAt) {
+                    const key = `${tid}_${sanitized.adminVerifiedAt || 0}_${sanitized.reactivatedByAdminAt || 0}_${sanitized.offerRound || 0}`;
                     if (!seenMerchantVerifiedTrx.has(key)) {
                         seenMerchantVerifiedTrx.add(key);
                         const popupHidden = document.getElementById('modal-merchant-order-popup')?.classList.contains('hidden') !== false;
                         if (!isInitialSnap || popupHidden) {
                             startContinuousRing();
                             sendAndroidSystemNotification(
-                                'Pesanan Food Baru Terverifikasi!',
-                                `${sanitized.paxName || 'Pembeli'} • Subtotal Rp ${formatRupiah(sanitized.foodSubtotal || 0)}`,
-                                `merch-order-${sanitized.trxId}`,
+                                sanitized.reactivatedByAdminAt ? 'Pesanan Food Diaktifkan Admin!' : 'Pesanan Food Baru Terverifikasi!',
+                                `${sanitized.paxName || 'Pembeli'} • Subtotal Rp ${formatRupiah(sanitized.foodSubtotal || 0)} • Ketuk untuk segera siapkan!`,
+                                `merch-order-${tid}`,
                                 true,
                                 sanitized
                             );
-                            openMerchantOrderPopup(sanitized, false);
+                            openMerchantOrderPopup(sanitized, false, true);
                         }
                     }
                 }
+
+                // 3. Kurir/Driver tiba di gerai Merchant
+                if ((Boolean(sanitized.driverAtMerchantAt) || st === 'arrived') && !['cancelled', 'completed'].includes(st)) {
+                    const arrKey = `merch-drv-arr-${tid}-${sanitized.driverAtMerchantAt || 1}`;
+                    if (!hasPersistentSeenEvent(arrKey)) {
+                        markPersistentSeenEvent(arrKey);
+                        triggerFeedback('notify');
+                        sendAndroidSystemNotification(
+                            'Kurir Sudah Tiba di Gerai!',
+                            `Driver ${sanitized.driverName || 'Kurir'} (${sanitized.driverPlat || '-'}) sudah tiba di gerai untuk mengambil pesanan ${tid}.`,
+                            arrKey,
+                            true,
+                            sanitized
+                        );
+                    }
+                }
+
+                // 4. Pesanan mulai diantar ke pembeli (jika berubah dari luar perangkat ini)
+                if (fs === 'courier_delivering' && !['cancelled', 'completed'].includes(st) && !isInitialSnap && prev && prev.foodStatus !== 'courier_delivering') {
+                    if (!window.__merchLocalHandoffSet?.has(tid)) {
+                        const hoKey = `merch-handoff-${tid}`;
+                        if (!hasPersistentSeenEvent(hoKey)) {
+                            markPersistentSeenEvent(hoKey);
+                            triggerFeedback('notify');
+                            sendAndroidSystemNotification(
+                                'Pesanan Dibawa Kurir',
+                                `Pesanan ${tid} (${sanitized.paxName || 'Pembeli'}) sedang diantar driver ke pembeli.`,
+                                hoKey,
+                                false,
+                                sanitized
+                            );
+                        }
+                    }
+                }
+
+                // 5. Pesanan Food selesai diterima pembeli
+                if (st === 'completed' || fs === 'arrived') {
+                    const recentlyCompleted = Number(sanitized.completedAt || sanitized.foodArrivedAt || 0) > (nowMs - 3600000);
+                    if ((prev && prev.status !== 'completed' && prev.foodStatus !== 'arrived') || (!isInitialSnap && recentlyCompleted)) {
+                        const doneKey = `merch-done-${tid}`;
+                        if (!hasPersistentSeenEvent(doneKey)) {
+                            markPersistentSeenEvent(doneKey);
+                            clearNativeOrderNotificationSafe(tid);
+                            triggerFeedback('notify');
+                            sendAndroidSystemNotification(
+                                'Pesanan Food Selesai!',
+                                `Pesanan ${tid} (${sanitized.paxName || 'Pembeli'}) telah selesai diterima pembeli.`,
+                                doneKey,
+                                false,
+                                sanitized
+                            );
+                        }
+                    }
+                }
+
+                // 6. Pesanan Food dibatalkan (hentikan dering & bersihkan popup/notifikasi)
+                if (st === 'cancelled' || fs === 'cancelled') {
+                    clearNativeOrderNotificationSafe(tid);
+                    if (activeMerchantPopupOrder?.trxId === tid) {
+                        activeMerchantPopupOrder = null;
+                        closeModal('modal-merchant-order-popup');
+                    }
+                    const recentlyCancelled = Number(sanitized.cancelledAt || 0) > (nowMs - 3600000);
+                    if ((prev && prev.status !== 'cancelled' && prev.foodStatus !== 'cancelled') || (!isInitialSnap && recentlyCancelled)) {
+                        const cancelKey = `merch-cancel-${tid}-${sanitized.cancelledAt || ''}`;
+                        if (!hasPersistentSeenEvent(cancelKey)) {
+                            markPersistentSeenEvent(cancelKey);
+                            triggerFeedback('notify');
+                            sendAndroidSystemNotification(
+                                'Pesanan Food Dibatalkan',
+                                `Pesanan ${tid} (${sanitized.paxName || 'Pembeli'}) dibatalkan${sanitized.cancelReason ? ': ' + sanitized.cancelReason : '.'}`,
+                                cancelKey,
+                                true,
+                                sanitized
+                            );
+                            if (document.visibilityState === 'visible') {
+                                showDialog('Pesanan Food Dibatalkan', `Pesanan ${tid} (${sanitized.paxName || 'Pembeli'}) telah dibatalkan${sanitized.cancelReason ? ': ' + sanitized.cancelReason : '.'}`, 'error');
+                            }
+                        }
+                    }
+                }
+
+                merchantOrderPrevStateMap.set(tid, { status: st, foodStatus: fs, driverAtMerchantAt: sanitized.driverAtMerchantAt || 0 });
             });
             list.sort((a, b) => (Number(b.createdAt || 0) - Number(a.createdAt || 0)));
             merchantActiveOrdersCache = list;
             renderMerchantActiveOrders();
+            syncMerchantActiveOrdersChatWatchers(getMerchantActiveOrdersList());
         }
 
         function listenMerchantOrders() {
