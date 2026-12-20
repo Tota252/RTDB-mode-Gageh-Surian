@@ -1,11 +1,11 @@
 {
-  "version": "2.2.7",
+  "version": "2.2.8",
   "minNativeVersionCode": 1,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.2.7 • Katalog Live 100% Sinkron",
-  "message": "Memperbaiki bug data katalog parsial yang membuat menu merchant online tidak tampil di aplikasi user, mencegah penulisan stub kosong ke rtdb_public_catalog, dan menyamakan data Admin Kontrol & aplikasi user secara otomatis."
+  "title": "Gageh Surian v2.2.8 • Menu Food Anti-Macet & Cepat",
+  "message": "Memperbaiki status loading Food yang bisa nyangkut saat kuota Firestore 429 atau jaringan lambat, mencegah pemblokiran RTDB 60 detik, menambah retry otomatis pada katalog ringan, dan langsung menampilkan tombol muat ulang jika koneksi terputus."
 }

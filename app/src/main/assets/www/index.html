@@ -4082,7 +4082,7 @@
         const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
         const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
         const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
-        const OFFICIAL_OTA_MIN_VERSION = '2.2.7';
+        const OFFICIAL_OTA_MIN_VERSION = '2.2.8';
         const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
@@ -5281,35 +5281,38 @@
 
         const RTDB_DISABLED = false;
 
-        async function resolveActiveRtdbBaseUrl(timeoutMs = 2600) {
+        async function resolveActiveRtdbBaseUrl(timeoutMs = 4500) {
             if (RTDB_DISABLED) return '';
             if (cachedRtdbBaseUrl) return cachedRtdbBaseUrl;
             if (Date.now() < rtdbNotProvisionedUntilMs) return '';
             if (rtdbResolvePromise) return rtdbResolvePromise;
             rtdbResolvePromise = (async () => {
-                const idToken = getFastCachedFirebaseIdToken() || await getOptionalFirebaseIdToken().catch(() => '');
-                for (const base of getRtdbCandidateUrls()) {
-                    const controller = new AbortController();
-                    const timer = setTimeout(() => controller.abort(), timeoutMs);
-                    try {
-                        const qs = idToken ? `?auth=${encodeURIComponent(idToken)}` : '';
-                        const resp = await fetch(`${base}/gs_rtdb_ping.json${qs}`, { method: 'GET', signal: controller.signal });
-                        if (resp.ok || resp.status === 401 || resp.status === 403) {
-                            cachedRtdbBaseUrl = base;
-                            try { localStorage.setItem(RTDB_BASE_URL_STORAGE_KEY, base); } catch (_) {}
-                            try {
-                                if (hasNativeAndroidBridge() && typeof window.AndroidBridge.syncRtdbBaseUrl === 'function') {
-                                    window.AndroidBridge.syncRtdbBaseUrl(base);
-                                }
-                            } catch (_) {}
-                            return base;
+                const effTimeout = Math.max(3500, Number(timeoutMs) || 4500);
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    for (const base of getRtdbCandidateUrls()) {
+                        const controller = new AbortController();
+                        const timer = setTimeout(() => controller.abort(), effTimeout);
+                        try {
+                            const resp = await fetch(`${base}/gs_rtdb_ping.json`, { method: 'GET', cache: 'no-store', signal: controller.signal });
+                            if (resp.ok || resp.status === 401 || resp.status === 403) {
+                                cachedRtdbBaseUrl = base;
+                                rtdbNotProvisionedUntilMs = 0;
+                                try { localStorage.setItem(RTDB_BASE_URL_STORAGE_KEY, base); } catch (_) {}
+                                try {
+                                    if (hasNativeAndroidBridge() && typeof window.AndroidBridge.syncRtdbBaseUrl === 'function') {
+                                        window.AndroidBridge.syncRtdbBaseUrl(base);
+                                    }
+                                } catch (_) {}
+                                return base;
+                            }
+                        } catch (_) {
+                        } finally {
+                            clearTimeout(timer);
                         }
-                    } catch (_) {
-                    } finally {
-                        clearTimeout(timer);
                     }
+                    if (attempt === 0) await new Promise((r) => setTimeout(r, 250));
                 }
-                rtdbNotProvisionedUntilMs = Date.now() + 60000;
+                rtdbNotProvisionedUntilMs = Date.now() + 4000;
                 return '';
             })().finally(() => {
                 rtdbResolvePromise = null;
@@ -5319,7 +5322,7 @@
 
         async function rtdbRequest(path, method = 'GET', bodyObj = null, timeoutMs = 4500) {
             if (RTDB_DISABLED) return { ok: false, disabled: true, notProvisioned: true, data: null };
-            const base = await resolveActiveRtdbBaseUrl(2600);
+            const base = await resolveActiveRtdbBaseUrl(4500);
             if (!base) return { ok: false, notProvisioned: true, data: null };
             const cleanPath = String(path || '').replace(/^\/+|\/+$/g, '');
             const idToken = getFastCachedFirebaseIdToken() || await getOptionalFirebaseIdToken().catch(() => '');
@@ -5334,6 +5337,7 @@
                         signal: controller.signal,
                         headers: bodyObj !== null ? { 'Content-Type': 'application/json' } : {}
                     };
+                    if (method === 'GET') init.cache = 'no-store';
                     if (bodyObj !== null) init.body = JSON.stringify(bodyObj);
                     const resp = await fetch(url, init);
                     if (resp.status === 404) {
@@ -5777,7 +5781,7 @@
                 const t = setTimeout(() => ac.abort(), timeoutMs);
                 try {
                     const qs = (useAuth && idToken) ? `?auth=${encodeURIComponent(idToken)}&shallow=true` : '?shallow=true';
-                    const resp = await fetch(`${base}/${cleanPath}.json${qs}`, { method: 'GET', signal: ac.signal });
+                    const resp = await fetch(`${base}/${cleanPath}.json${qs}`, { method: 'GET', cache: 'no-store', signal: ac.signal });
                     if (!resp.ok) return { ok: false, status: resp.status, data: null };
                     const json = await resp.json();
                     return { ok: true, status: resp.status, data: json };
@@ -15836,6 +15840,9 @@
         const foodMenuPhotoCache = new Map();
         const foodPhotoFetchInFlight = new Set();
         let isFoodCatalogLoading = false;
+        let foodCatalogLoadError = '';
+        let foodCatalogRefreshSeq = 0;
+        let foodCatalogSafetyTimer = null;
         let activeFoodPhotoHydrationToken = 0;
 
         const FOOD_TEXT_CACHE_KEY = 'gageh_food_catalog_text_v1';
@@ -16183,7 +16190,7 @@
                 applyFoodConfigFromRemoteDoc(globalConfigUpdateDocs['app_config:food_config'], true);
             }
             if (!unsubRtdbFoodConfig && !RTDB_DISABLED) {
-                unsubRtdbFoodConfig = rtdbSubscribeNode('app_config/food_config', (val) => {
+                unsubRtdbFoodConfig = rtdbSubscribeNode('rtdb_app_config/food_config', (val) => {
                     if (val && typeof val === 'object') {
                         const prev = globalConfigUpdateDocs['app_config:food_config'];
                         const merged = prev ? gsPickNewerRecord(val, prev, true) : val;
@@ -16210,7 +16217,11 @@
                 });
             }
             if (!Number(foodServiceConfig?.updatedAt || 0)) {
-                rtdbFetchNode('app_config/food_config', 2800).then((rDoc) => {
+                Promise.all([
+                    rtdbFetchNode('rtdb_app_config/food_config', 3500).catch(() => null),
+                    rtdbFetchNode('app_config/food_config', 3000).catch(() => null)
+                ]).then(([rCanon, rLegacy]) => {
+                    const rDoc = gsPickNewerRecord(rCanon, rLegacy, true);
                     if (rDoc && typeof rDoc === 'object') applyFoodConfigFromRemoteDoc(rDoc, true);
                 }).catch(() => {});
                 if (!isFirestoreQuotaCoolingDown()) {
@@ -16252,16 +16263,24 @@
             return Boolean(item && typeof item === 'object' && item.merchantId && item.name && item.price !== undefined && item.price !== null);
         }
 
-        async function fetchLightFoodCatalogFromRtdb() {
+        async function fetchLightFoodCatalogFromRtdb(onPartialSnapshot = null) {
             if (RTDB_DISABLED) return { cfg: null, mRows: null, menuRows: null };
             if (inFlightLightFoodCatalogPromise) return inFlightLightFoodCatalogPromise;
+            const fetchNodeRetry = async (path, tmo = 5500) => {
+                let res = await rtdbFetchNode(path, tmo).catch(() => null);
+                if (res === null) {
+                    await new Promise((r) => setTimeout(r, 180));
+                    res = await rtdbFetchNode(path, tmo + 1500).catch(() => null);
+                }
+                return res;
+            };
             inFlightLightFoodCatalogPromise = (async () => {
                 const [c1, c2, fastMenusRaw, usersMerchMap, canonMenuShallow] = await Promise.all([
-                    rtdbFetchNode('rtdb_app_config/food_config', 2800).catch(() => null),
-                    rtdbFetchNode('app_config/food_config', 2800).catch(() => null),
-                    rtdbFetchNode('rtdb_public_catalog/menus', 3200).catch(() => null),
-                    rtdbFetchNode('rtdb_users/merchants', 3800).catch(() => null),
-                    rtdbFetchShallow('rtdb_food_menus', 3200).catch(() => null)
+                    rtdbFetchNode('rtdb_app_config/food_config', 3800).catch(() => null),
+                    rtdbFetchNode('app_config/food_config', 3200).catch(() => null),
+                    fetchNodeRetry('rtdb_public_catalog/menus', 5500),
+                    fetchNodeRetry('rtdb_users/merchants', 5500),
+                    rtdbFetchShallow('rtdb_food_menus', 4500).catch(() => null)
                 ]);
                 const cfg = gsPickNewerRecord(c1, c2, true);
                 const fastMenuMap = (fastMenusRaw && typeof fastMenusRaw === 'object') ? fastMenusRaw : {};
@@ -16277,7 +16296,7 @@
                         if (id) mMergedMap.set(id, { ...v, id });
                     });
                 } else {
-                    const fastMerchFallback = await rtdbFetchNode('rtdb_public_catalog/merchants', 3000).catch(() => null);
+                    const fastMerchFallback = await fetchNodeRetry('rtdb_public_catalog/merchants', 5000);
                     if (fastMerchFallback && typeof fastMerchFallback === 'object') {
                         Object.entries(fastMerchFallback).forEach(([k, v]) => {
                             if (!isCompleteCatalogMerchant(v)) return;
@@ -16286,14 +16305,14 @@
                         });
                     }
                     if (mMergedMap.size === 0) {
-                        const sm = await rtdbFetchShallow('merchants', 3000).catch(() => null);
+                        const sm = await rtdbFetchShallow('merchants', 3800).catch(() => null);
                         const mIds = sm && typeof sm === 'object' ? Object.keys(sm) : [];
-                        await rtdbRunPool(mIds, 10, async (id) => {
-                            const isOnline = await rtdbFetchNode(`merchants/${id}/isOnline`, 2400);
+                        await rtdbRunPool(mIds, 8, async (id) => {
+                            const isOnline = await rtdbFetchNode(`merchants/${id}/isOnline`, 2600);
                             if (isOnline !== true && isOnline !== 'true') return;
                             const obj = { id, isOnline: true };
                             await Promise.all(RTDB_MERCH_LIGHT_FIELDS.map(async (f) => {
-                                const val = await rtdbFetchNode(`merchants/${id}/${f}`, 2400);
+                                const val = await rtdbFetchNode(`merchants/${id}/${f}`, 2600);
                                 if (val !== null && val !== undefined) obj[f] = val;
                             }));
                             if (isCompleteCatalogMerchant(obj)) mMergedMap.set(id, obj);
@@ -16301,9 +16320,10 @@
                     }
                 }
 
-                const mRows = Array.from(mMergedMap.values());
-                const activeMerchIds = new Set(mRows.filter((m) => isMerchantActiveForFoodCatalog(m)).map((m) => m.id));
-                if (!mRows.length && !hasCanonShallow && !Object.keys(fastMenuMap).length) {
+                const mRows = mMergedMap.size > 0 ? Array.from(mMergedMap.values()) : null;
+                const activeMerchIds = new Set((mRows || []).filter((m) => isMerchantActiveForFoodCatalog(m)).map((m) => m.id));
+                const hasFastMenuObj = Object.keys(fastMenuMap).length > 0;
+                if (!mRows && !hasCanonShallow && !hasFastMenuObj) {
                     return { cfg, mRows: null, menuRows: null };
                 }
 
@@ -16323,6 +16343,13 @@
                     }
                     menuById.set(id, { ...v, id, docId: id, merchantId: mid });
                 });
+
+                const buildSortedMenus = () => Array.from(menuById.values()).sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
+
+                // Jika mirror katalog sudah lengkap & siap tampil, render segera (instan!) sebelum cek fallback jika masih ada item hilang
+                if (menuById.size > 0 && typeof onPartialSnapshot === 'function') {
+                    try { onPartialSnapshot({ cfg, mRows: mRows || [], menuRows: buildSortedMenus() }); } catch (_) {}
+                }
 
                 // Untuk SEMUA menu di node kanonik rtdb_food_menus yang BELUM lengkap / masih stub parsial di katalog: tarik 2-fase tenang + retry (TANPA slice limit!)
                 const fetchCatFieldRetry = async (path, tmo = 3600) => {
@@ -16356,7 +16383,7 @@
                     }
                 } else if (activeMerchIds.size > 0 && !hasCanonShallow && menuById.size === 0) {
                     // Fallback terakhir jika shallow rtdb_food_menus gagal sesaat
-                    const sf2 = await rtdbFetchShallow('food_menus', 3200).catch(() => null);
+                    const sf2 = await rtdbFetchShallow('food_menus', 3600).catch(() => null);
                     const fIds = sf2 && typeof sf2 === 'object' ? Object.keys(sf2) : [];
                     const matchedFallback = [];
                     await rtdbRunPool(fIds, 8, async (id) => {
@@ -16375,7 +16402,7 @@
                     });
                 }
 
-                const menuRows = Array.from(menuById.values()).sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
+                const menuRows = (hasFastMenuObj || hasCanonShallow || menuById.size > 0) ? buildSortedMenus() : null;
                 return { cfg, mRows, menuRows };
             })().finally(() => { inFlightLightFoodCatalogPromise = null; });
             return inFlightLightFoodCatalogPromise;
@@ -16389,10 +16416,11 @@
             }
 
             if (!RTDB_DISABLED && !unsubRtdbCatalogTick) {
-                unsubRtdbCatalogTick = rtdbSubscribeNode('rtdb_public_catalog/updatedAt', (val) => {
+                unsubRtdbCatalogTick = rtdbSubscribeNode('rtdb_public_catalog/updatedAt', (val, meta) => {
                     const ts = Number(val || 0);
                     if (ts > 0 && ts !== lastRtdbCatalogTickVal) {
                         lastRtdbCatalogTickVal = ts;
+                        if (meta?.isInitial) return;
                         if (typeof window.refreshFoodCatalog === 'function') {
                             void window.refreshFoodCatalog(true);
                         }
@@ -16723,10 +16751,12 @@
                 if (catBarEl) catBarEl.classList.add('hidden');
                 if (merchSecEl) merchSecEl.classList.add('hidden');
                 if (gridSecEl) gridSecEl.classList.add('hidden');
-                const emptyReason = (publicFoodMenusList.length > 0 && publicMerchantsMap.size === 0)
-                    ? 'Saat ini belum ada gerai merchant yang sedang Buka (Online). Silakan cek kembali sebentar lagi.'
-                    : 'Belum ada merchant aktif atau menu makanan tersedia saat ini.';
-                recListEl.innerHTML = `<div class="w-full text-xs text-slate-400 text-center py-8 bg-white rounded-2xl border border-slate-200">${emptyReason}</div>`;
+                const emptyReason = foodCatalogLoadError
+                    ? escapeHtml(foodCatalogLoadError)
+                    : ((publicFoodMenusList.length > 0 && publicMerchantsMap.size === 0)
+                        ? 'Saat ini belum ada gerai merchant yang sedang Buka (Online). Silakan cek kembali sebentar lagi.'
+                        : 'Belum ada merchant aktif atau menu makanan tersedia saat ini.');
+                recListEl.innerHTML = `<div class="w-full text-xs text-slate-500 text-center py-7 px-4 bg-white rounded-2xl border border-slate-200 space-y-2.5"><p>${emptyReason}</p><button type="button" onclick="refreshFoodCatalog(true)" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-[11px] font-extrabold shadow-xs"><i class="fas fa-rotate-right text-[10px]"></i><span>Muat Ulang Menu</span></button></div>`;
                 return;
             }
 
@@ -17136,7 +17166,10 @@
                 hydrateFoodMenuPhotosProgressively(getActiveSellableFoodItems());
                 return;
             }
+            const mySeq = ++foodCatalogRefreshSeq;
             lastFoodCatalogRefreshMs = now;
+            foodCatalogLoadError = '';
+            if (foodCatalogSafetyTimer) { clearTimeout(foodCatalogSafetyTimer); foodCatalogSafetyTimer = null; }
             if (!foodCatalogInitialized || !hasSellable) {
                 isFoodCatalogLoading = true;
                 setFoodLoadingBannerState(true, 'Mengambil daftar gerai & menu terbaru...');
@@ -17144,6 +17177,18 @@
             } else {
                 setFoodLoadingBannerState(false);
             }
+            foodCatalogSafetyTimer = setTimeout(() => {
+                if (mySeq !== foodCatalogRefreshSeq) return;
+                if (isFoodCatalogLoading) {
+                    isFoodCatalogLoading = false;
+                    foodCatalogInitialized = true;
+                    if (getActiveSellableFoodItems().length === 0) {
+                        foodCatalogLoadError = 'Koneksi ke server katalog lambat. Ketuk tombol di bawah untuk memuat ulang.';
+                    }
+                    setFoodLoadingBannerState(false);
+                    renderFoodCatalogLists();
+                }
+            }, 12000);
 
             const mergeStrictRtdbFirst = (rtdbRows, fsRows) => {
                 if (Array.isArray(rtdbRows)) {
@@ -17258,7 +17303,13 @@
                 };
 
                 // FASE 1 (TEKS INSTAN): Render data RTDB segera setelah selesai, JANGAN tunggu Firestore lambat/timeout!
-                const rtdbPromise = fetchLightFoodCatalogFromRtdb().catch(() => ({ cfg: null, mRows: null, menuRows: null }));
+                const rtdbPromise = fetchLightFoodCatalogFromRtdb((partial) => {
+                    if (mySeq !== foodCatalogRefreshSeq || !partial) return;
+                    if (Array.isArray(partial.mRows) && Array.isArray(partial.menuRows) && partial.menuRows.length > 0) {
+                        foodCatalogLoadError = '';
+                        applyCatalogSnapshot(partial.cfg, partial.mRows, null, partial.menuRows, null, true);
+                    }
+                }).catch(() => ({ cfg: null, mRows: null, menuRows: null }));
                 const fsPromise = isFirestoreQuotaCoolingDown()
                     ? Promise.resolve([null, null, null])
                     : Promise.all([
@@ -17268,24 +17319,36 @@
                     ]);
 
                 const rtdbRes = await rtdbPromise;
-                if (rtdbRes && (rtdbRes.cfg || Array.isArray(rtdbRes.mRows) || Array.isArray(rtdbRes.menuRows))) {
+                if (mySeq === foodCatalogRefreshSeq && rtdbRes && (rtdbRes.cfg || Array.isArray(rtdbRes.mRows) || Array.isArray(rtdbRes.menuRows))) {
+                    const hasRtdbCatalog = Array.isArray(rtdbRes.mRows) || Array.isArray(rtdbRes.menuRows);
+                    if (hasRtdbCatalog) foodCatalogLoadError = '';
                     applyCatalogSnapshot(rtdbRes.cfg, rtdbRes.mRows, null, rtdbRes.menuRows, null, true);
                 }
 
                 // FASE 2 (LATAR BELAKANG): Gabungkan Firestore per ID berdasarkan timestamp terbaru (RTDB menang saat seri/lebih baru)
                 const [fsCfg, fsMRows, fsMenuRows] = await fsPromise;
+                if (mySeq !== foodCatalogRefreshSeq) return;
+                const hasAnyCatalog = Array.isArray(rtdbRes?.mRows) || Array.isArray(rtdbRes?.menuRows) || Array.isArray(fsMRows) || Array.isArray(fsMenuRows);
                 if (fsCfg || Array.isArray(fsMRows) || Array.isArray(fsMenuRows)) {
                     const effCfg = gsPickNewerRecord(rtdbRes?.cfg, fsCfg, true);
+                    if (hasAnyCatalog) foodCatalogLoadError = '';
                     applyCatalogSnapshot(effCfg, rtdbRes?.mRows, fsMRows, rtdbRes?.menuRows, fsMenuRows, true);
-                } else {
+                }
+                if (!hasAnyCatalog) {
+                    foodCatalogLoadError = 'Gagal terhubung ke server katalog makanan. Periksa jaringan internet Anda lalu coba lagi.';
+                }
+            } catch (_) {
+                if (mySeq === foodCatalogRefreshSeq && getActiveSellableFoodItems().length === 0) {
+                    foodCatalogLoadError = 'Terjadi gangguan saat memuat menu makanan. Ketuk tombol di bawah untuk coba lagi.';
+                }
+            } finally {
+                if (mySeq === foodCatalogRefreshSeq) {
+                    if (foodCatalogSafetyTimer) { clearTimeout(foodCatalogSafetyTimer); foodCatalogSafetyTimer = null; }
+                    foodCatalogInitialized = true;
                     isFoodCatalogLoading = false;
                     setFoodLoadingBannerState(false);
                     renderFoodCatalogLists();
                 }
-            } catch (_) {
-                isFoodCatalogLoading = false;
-                setFoodLoadingBannerState(false);
-                renderFoodCatalogLists();
             }
         };
 
