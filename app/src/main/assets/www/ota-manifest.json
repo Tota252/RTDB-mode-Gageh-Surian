@@ -1,11 +1,11 @@
 {
-  "version": "2.2.8",
+  "version": "2.2.9",
   "minNativeVersionCode": 1,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.2.8 • Menu Food Anti-Macet & Cepat",
-  "message": "Memperbaiki status loading Food yang bisa nyangkut saat kuota Firestore 429 atau jaringan lambat, mencegah pemblokiran RTDB 60 detik, menambah retry otomatis pada katalog ringan, dan langsung menampilkan tombol muat ulang jika koneksi terputus."
+  "title": "Gageh Surian v2.2.9 • Radar Stabil & Sinkron Akun Penuh",
+  "message": "Memperbaiki radar mencari orderan yang kedip/hilang-timbul di penumpang & driver, menambah fallback RTDB saat mencari driver order baru (tetap jalan meski Firestore 429), dan menyinkronkan status online/offline driver & merchant secara penuh di aplikasi dan Admin Kontrol."
 }

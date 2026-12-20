@@ -33,6 +33,9 @@
         }
         .animate-pulse-ring {
             animation: pulse-ring 2s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+            will-change: transform, opacity;
+            transform: translateZ(0);
+            backface-visibility: hidden;
         }
         @keyframes float {
             0%, 100% { transform: translateY(0px); }
@@ -40,6 +43,7 @@
         }
         .animate-float {
             animation: float 3s ease-in-out infinite;
+            will-change: transform;
         }
         @keyframes radar-sweep {
             0% { transform: rotate(0deg); }
@@ -47,6 +51,13 @@
         }
         .animate-radar-sweep {
             animation: radar-sweep 2.4s linear infinite;
+            will-change: transform;
+            transform: translateZ(0);
+            backface-visibility: hidden;
+        }
+        #pax-searching-box,
+        #drv-radar-online {
+            contain: layout style;
         }
         @keyframes slideUp {
             0% { transform: translateY(28px) scale(0.95); opacity: 0; }
@@ -4082,7 +4093,7 @@
         const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
         const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
         const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
-        const OFFICIAL_OTA_MIN_VERSION = '2.2.8';
+        const OFFICIAL_OTA_MIN_VERSION = '2.2.9';
         const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
@@ -5214,16 +5225,62 @@
             ) || 0;
         }
 
+        function gsPreserveNewerOnlineField(baseRec, otherRec, preferBaseOnTie = true) {
+            if (!baseRec || !otherRec || typeof baseRec !== 'object' || typeof otherRec !== 'object') return baseRec;
+            const baseHas = typeof baseRec.isOnline === 'boolean';
+            const otherHas = typeof otherRec.isOnline === 'boolean';
+            if (!baseHas && !otherHas) return baseRec;
+            if (otherHas && !baseHas) {
+                return {
+                    ...baseRec,
+                    isOnline: otherRec.isOnline,
+                    ...(Number(otherRec.isOnlineUpdatedAt || 0) > 0 ? { isOnlineUpdatedAt: Number(otherRec.isOnlineUpdatedAt) } : {})
+                };
+            }
+            if (baseHas && !otherHas) return baseRec;
+            const baseExplicit = Number(baseRec.isOnlineUpdatedAt || 0);
+            const otherExplicit = Number(otherRec.isOnlineUpdatedAt || 0);
+            const baseTs = baseExplicit > 0 ? baseExplicit : Number(baseRec.updatedAt || 0);
+            const otherTs = otherExplicit > 0 ? otherExplicit : Number(otherRec.updatedAt || 0);
+            if (otherExplicit > 0 && baseExplicit === 0) {
+                return { ...baseRec, isOnline: otherRec.isOnline, isOnlineUpdatedAt: otherExplicit };
+            }
+            if (otherTs > baseTs || (!preferBaseOnTie && otherTs === baseTs)) {
+                return {
+                    ...baseRec,
+                    isOnline: otherRec.isOnline,
+                    ...(otherExplicit > 0 ? { isOnlineUpdatedAt: otherExplicit } : {})
+                };
+            }
+            return baseRec;
+        }
+
+        function setPaxSearchingBoxVisible(show, opts = {}) {
+            const box = document.getElementById('pax-searching-box');
+            if (!box) return;
+            const wantVisible = Boolean(show);
+            if (!wantVisible && !opts.force) {
+                if (appState.role === 'passenger' && appState.activeOrderId && appState.activeOrderData?.status === 'searching') {
+                    return;
+                }
+            }
+            const isHidden = box.classList.contains('hidden');
+            if (wantVisible && isHidden) {
+                box.classList.remove('hidden');
+            } else if (!wantVisible && !isHidden) {
+                box.classList.add('hidden');
+            }
+        }
+
         function gsPickNewerRecord(rtdbRec, fsRec, preferRtdbOnTie = true) {
             if (!rtdbRec && !fsRec) return null;
             if (!rtdbRec) return fsRec;
             if (!fsRec) return rtdbRec;
             const rTs = gsGetFreshTs(rtdbRec);
             const fTs = gsGetFreshTs(fsRec);
-            if (rTs > fTs || (preferRtdbOnTie && rTs === fTs)) {
-                return { ...fsRec, ...rtdbRec };
-            }
-            return { ...rtdbRec, ...fsRec };
+            const rtdbWins = rTs > fTs || (preferRtdbOnTie && rTs === fTs);
+            const merged = rtdbWins ? { ...fsRec, ...rtdbRec } : { ...rtdbRec, ...fsRec };
+            return gsPreserveNewerOnlineField(merged, rtdbWins ? fsRec : rtdbRec, true);
         }
 
         function gsMergeRecordListByTs(rtdbList, fsList, idKey = 'id', preferRtdbOnTie = true) {
@@ -5488,10 +5545,50 @@
                 const col = String(colName || '').trim();
                 const id = String(userId || '').trim();
                 if (!col || !id || !fieldsObj || typeof fieldsObj !== 'object') return false;
-                const cleanFields = { ...fieldsObj, updatedAt: Date.now() };
+                const nowTs = Date.now();
+                const hasOnlineField = Object.prototype.hasOwnProperty.call(fieldsObj, 'isOnline');
+                const cleanFields = sanitizeObjForRtdb({
+                    ...fieldsObj,
+                    updatedAt: Number(fieldsObj.updatedAt || nowTs) || nowTs,
+                    ...(hasOnlineField ? { isOnlineUpdatedAt: Number(fieldsObj.isOnlineUpdatedAt || nowTs) || nowTs } : {})
+                });
                 delete cleanFields.balance;
-                const res = await rtdbRequest(`rtdb_users/${col}/${id}`, 'PATCH', cleanFields, 4000);
-                return Boolean(res?.ok);
+                let res = await rtdbRequest(`rtdb_users/${col}/${id}`, 'PATCH', cleanFields, 5000);
+                if (!res?.ok) {
+                    await new Promise((r) => setTimeout(r, 220));
+                    res = await rtdbRequest(`rtdb_users/${col}/${id}`, 'PATCH', cleanFields, 6000);
+                }
+                if (!res?.ok) return false;
+                const sideTasks = [
+                    rtdbRequest(`${col}/${id}`, 'PATCH', cleanFields, 4500),
+                    rtdbBumpSyncVer('accounts')
+                ];
+                if (col === 'merchants') {
+                    const baseMerchMem = (appState.role === 'merchant' && String(appState.userData?.id || '') === id)
+                        ? appState.userData
+                        : (typeof publicMerchantsMap !== 'undefined' ? publicMerchantsMap.get(id) : null);
+                    const fullPubMerch = sanitizeObjForRtdb({
+                        ...(baseMerchMem && typeof baseMerchMem === 'object' ? baseMerchMem : {}),
+                        ...cleanFields,
+                        id
+                    });
+                    delete fullPubMerch.ownerPhoto;
+                    delete fullPubMerch.frontPhoto;
+                    delete fullPubMerch.sidePhoto;
+                    delete fullPubMerch.storeFrontPhoto;
+                    delete fullPubMerch.storeSidePhoto;
+                    const pubMerchComplete = Boolean(
+                        (fullPubMerch.merchantName || fullPubMerch.storeName || fullPubMerch.name) &&
+                        (fullPubMerch.activationStatus || fullPubMerch.isActivated !== undefined)
+                    );
+                    if (pubMerchComplete) {
+                        sideTasks.push(rtdbRequest(`rtdb_public_catalog/merchants/${id}`, 'PATCH', fullPubMerch, 4000));
+                        sideTasks.push(rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: nowTs }, 3000));
+                    }
+                    sideTasks.push(rtdbBumpSyncVer('menus'));
+                }
+                await Promise.allSettled(sideTasks);
+                return true;
             } catch (_) {
                 return false;
             }
@@ -5910,7 +6007,13 @@
                     return true;
                 }
                 if (col === 'merchants') {
-                    const cleanMerch = sanitizeObjForRtdb({ ...payloadObj, id, updatedAt: payloadObj.updatedAt || nowTs });
+                    const hasOnline = Object.prototype.hasOwnProperty.call(payloadObj, 'isOnline');
+                    const cleanMerch = sanitizeObjForRtdb({
+                        ...payloadObj,
+                        id,
+                        updatedAt: Number(payloadObj.updatedAt || nowTs) || nowTs,
+                        ...(hasOnline ? { isOnlineUpdatedAt: Number(payloadObj.isOnlineUpdatedAt || payloadObj.updatedAt || nowTs) || nowTs } : {})
+                    });
                     delete cleanMerch.ownerPhoto;
                     delete cleanMerch.frontPhoto;
                     delete cleanMerch.sidePhoto;
@@ -5936,7 +6039,13 @@
                     return true;
                 }
                 if (col === 'drivers') {
-                    const cleanDrv = sanitizeObjForRtdb({ ...payloadObj, id, updatedAt: payloadObj.updatedAt || nowTs });
+                    const hasOnline = Object.prototype.hasOwnProperty.call(payloadObj, 'isOnline');
+                    const cleanDrv = sanitizeObjForRtdb({
+                        ...payloadObj,
+                        id,
+                        updatedAt: Number(payloadObj.updatedAt || nowTs) || nowTs,
+                        ...(hasOnline ? { isOnlineUpdatedAt: Number(payloadObj.isOnlineUpdatedAt || payloadObj.updatedAt || nowTs) || nowTs } : {})
+                    });
                     if (isSafeImageSrc(payloadObj.formalPhoto)) {
                         rtdbMirrorDriverPhoto(id, payloadObj.formalPhoto).catch(() => {});
                         cleanDrv.hasFormalPhotoCached = true;
@@ -6110,9 +6219,11 @@
                             rtdbFetchNode(`${col}/${userId}`, 3800).catch(() => null)
                         ]);
                         if (mirrorDoc && rootDoc && typeof mirrorDoc === 'object' && typeof rootDoc === 'object') {
-                            const mt = Number(mirrorDoc.updatedAt || mirrorDoc.isOnlineUpdatedAt || 0);
-                            const rt = Number(rootDoc.updatedAt || rootDoc.isOnlineUpdatedAt || 0);
-                            const merged = rt > mt ? { ...mirrorDoc, ...rootDoc } : { ...rootDoc, ...mirrorDoc };
+                            const mt = Math.max(Number(mirrorDoc.updatedAt || 0), Number(mirrorDoc.isOnlineUpdatedAt || 0));
+                            const rt = Math.max(Number(rootDoc.updatedAt || 0), Number(rootDoc.isOnlineUpdatedAt || 0));
+                            const rootWins = rt > mt;
+                            let merged = rootWins ? { ...mirrorDoc, ...rootDoc } : { ...rootDoc, ...mirrorDoc };
+                            merged = gsPreserveNewerOnlineField(merged, rootWins ? mirrorDoc : rootDoc, true);
                             return { ...merged, id: merged.id || userId };
                         }
                         const picked = (mirrorDoc && typeof mirrorDoc === 'object') ? mirrorDoc : ((rootDoc && typeof rootDoc === 'object') ? rootDoc : null);
@@ -6230,17 +6341,21 @@
                             if (role === 'driver') {
                                 if (isLiveServerProfile) {
                                     const localPref = window.__driverOnlineLocalPref;
-                                    const serverOnlineTs = Math.max(Number(d.isOnlineUpdatedAt || 0), Number(d.updatedAt || 0));
+                                    const serverExplicitOnlineTs = Number(d.isOnlineUpdatedAt || 0);
+                                    const serverOnlineTs = serverExplicitOnlineTs > 0 ? serverExplicitOnlineTs : Number(d.updatedAt || 0);
+                                    const prefAgeMs = localPref ? (Date.now() - Number(localPref.ts || 0)) : Infinity;
                                     const keepLocalOnline = Boolean(
                                         localPref &&
                                         localPref.id === (d.id || userId) &&
-                                        (Date.now() - Number(localPref.ts || 0)) < 8000 &&
-                                        serverOnlineTs < Number(localPref.ts || 0)
+                                        prefAgeMs < 25000 &&
+                                        (serverExplicitOnlineTs === 0 || serverOnlineTs < Number(localPref.ts || 0))
                                     );
                                     if (keepLocalOnline) {
                                         mergedProf.isOnline = Boolean(localPref.isOnline);
                                         mergedProf.isOnlineUpdatedAt = Number(localPref.ts);
-                                    } else if (localPref && localPref.id === (d.id || userId)) {
+                                    } else if (localPref && localPref.id === (d.id || userId) && serverExplicitOnlineTs >= Number(localPref.ts || 0)) {
+                                        window.__driverOnlineLocalPref = null;
+                                    } else if (prefAgeMs >= 25000 && localPref && localPref.id === (d.id || userId)) {
                                         window.__driverOnlineLocalPref = null;
                                     }
                                     hasInitialFirebaseDriverSync = true;
@@ -6353,11 +6468,11 @@
                         appState.activeOrderId = liveActiveOrder.trxId;
                         appState.activeOrderData = liveActiveOrder;
                         if (role === 'passenger' && liveActiveOrder.status === 'searching') {
-                            document.getElementById('pax-searching-box')?.classList.remove('hidden');
+                            setPaxSearchingBoxVisible(true);
                             listenPassengerOrders();
                             startPassengerOfferWatchdog(liveActiveOrder);
                         } else {
-                            document.getElementById('pax-searching-box')?.classList.add('hidden');
+                            setPaxSearchingBoxVisible(false, { force: true });
                             updateActiveDrawerUI(liveActiveOrder);
                             startGlobalActiveChatNotificationListener(liveActiveOrder.trxId);
                             listenIncomingCalls(liveActiveOrder.trxId);
@@ -6377,7 +6492,7 @@
                             currentWatchedCallTrxId = null;
                             appState.activeOrderId = null;
                             appState.activeOrderData = null;
-                            document.getElementById('pax-searching-box')?.classList.add('hidden');
+                            setPaxSearchingBoxVisible(false, { force: true });
                             document.getElementById('active-order-drawer')?.classList.add('hidden');
                             closeModal('modal-active-detail');
                             ['modal-food-driver-found', 'modal-food-qris', 'modal-food-progress'].forEach(id => closeModal(id));
@@ -6585,7 +6700,18 @@
 
         async function fetchOrderSnapshotSafe(trxId) {
             if (!trxId) return null;
-            const liveDoc = await fetchFirestoreDocViaRestSafe('orders', trxId, 4200).catch(() => null);
+            const fsCooling = isFirestoreQuotaCoolingDown();
+            const [rtdbDoc, rtdbLegacy, fsDoc] = await Promise.all([
+                rtdbFetchNode(`rtdb_orders/${trxId}`, 3500).catch(() => null),
+                rtdbFetchNode(`orders/${trxId}`, 3200).catch(() => null),
+                fsCooling ? Promise.resolve(null) : fetchFirestoreDocViaRestSafe('orders', trxId, 3800).catch(() => null)
+            ]);
+            const mergedRtdb = gsPickNewerRecord(
+                rtdbDoc && typeof rtdbDoc === 'object' ? { ...rtdbDoc, trxId: rtdbDoc.trxId || trxId } : null,
+                rtdbLegacy && typeof rtdbLegacy === 'object' ? { ...rtdbLegacy, trxId: rtdbLegacy.trxId || trxId } : null,
+                true
+            );
+            const liveDoc = gsPickNewerRecord(mergedRtdb, fsDoc, true);
             if (liveDoc) return liveDoc;
             if (appState.activeOrderData && appState.activeOrderData.trxId === trxId) {
                 return appState.activeOrderData;
@@ -7051,7 +7177,7 @@
                     closeConflictingModalsForNotif(['modal-active-detail', 'modal-dialog']);
 
                     if (immediateOrder && ['accepted', 'arrived'].includes(immediateOrder.status)) {
-                        document.getElementById('pax-searching-box')?.classList.add('hidden');
+                        setPaxSearchingBoxVisible(false, { force: true });
                         appState.activeOrderId = immediateOrder.trxId;
                         appState.activeOrderData = immediateOrder;
                         saveSessionState();
@@ -7067,7 +7193,7 @@
                     const liveOrder = await fetchOrderSnapshotSafe(orderId);
                     const order = liveOrder || immediateOrder;
                     if (order && ['accepted', 'arrived'].includes(order.status)) {
-                        document.getElementById('pax-searching-box')?.classList.add('hidden');
+                        setPaxSearchingBoxVisible(false, { force: true });
                         appState.activeOrderId = order.trxId;
                         appState.activeOrderData = order;
                         saveSessionState();
@@ -7086,7 +7212,7 @@
                     }
                     if (order && appState.activeOrderId === order.trxId && ['cancelled', 'no_driver', 'completed'].includes(order.status)) {
                         stopPartnerLiveLocationListener();
-                        document.getElementById('pax-searching-box')?.classList.add('hidden');
+                        setPaxSearchingBoxVisible(false, { force: true });
                         document.getElementById('active-order-drawer')?.classList.add('hidden');
                         closeModal('modal-active-detail');
                         appState.activeOrderId = null;
@@ -7114,7 +7240,7 @@
                     closeConflictingModalsForNotif();
                     if (appState.activeOrderId === orderId) {
                         stopPartnerLiveLocationListener();
-                        document.getElementById('pax-searching-box')?.classList.add('hidden');
+                        setPaxSearchingBoxVisible(false, { force: true });
                         document.getElementById('active-order-drawer')?.classList.add('hidden');
                         closeModal('modal-active-detail');
                         appState.activeOrderId = null;
@@ -7793,7 +7919,7 @@
             stopPartnerLiveLocationListener();
             ['modal-active-detail', 'modal-incoming-order', 'modal-voice-call', 'modal-topup', 'modal-account-history', 'modal-activity', 'modal-chat-contacts', 'modal-chat-history-popup', 'modal-order-form', 'modal-trx-detail', 'modal-cs', 'modal-driver-register-form', 'modal-driver-auth', 'modal-account-suspended', 'modal-driver-photo-required', 'modal-driver-pending-activation', 'modal-force-update', 'modal-food-home', 'modal-food-item-detail', 'modal-food-share', 'modal-food-cart-switch', 'modal-food-checkout', 'modal-food-driver-found', 'modal-food-qris', 'modal-food-progress', 'modal-merchant-auth', 'modal-merchant-register-form', 'modal-merchant-pending-activation', 'modal-merchant-menu-form', 'modal-merchant-active-orders', 'modal-merchant-order-drawer', 'modal-merchant-order-popup'].forEach(id => closeModal(id));
             document.getElementById('active-order-drawer').classList.add('hidden');
-            document.getElementById('pax-searching-box').classList.add('hidden');
+            setPaxSearchingBoxVisible(false, { force: true });
             document.getElementById('view-passenger').classList.add('hidden');
             document.getElementById('view-driver').classList.add('hidden');
             document.getElementById('view-merchant')?.classList.add('hidden');
@@ -7953,7 +8079,10 @@
                     ...verMeta,
                     lastSeen: nowMs,
                     ...(appState.role === 'driver' ? {
-                        isOnline: !!appState.userData.isOnline,
+                        ...(Number(appState.userData.isOnlineUpdatedAt || 0) > 0 && statusChanged ? {
+                            isOnline: !!appState.userData.isOnline,
+                            isOnlineUpdatedAt: Number(appState.userData.isOnlineUpdatedAt)
+                        } : {}),
                         isBusy: driverHasOngoingTx,
                         activeOrderId: driverHasOngoingTx ? appState.activeOrderId : null
                     } : {}),
@@ -7966,7 +8095,10 @@
                     await writeGenericDocSafe('passengers', appState.userData.id, paxTelemetry, true);
                 } else if (appState.role === 'merchant') {
                     const merchTelemetry = {
-                        isOnline: !!appState.userData.isOnline,
+                        ...(Number(appState.userData.isOnlineUpdatedAt || 0) > 0 && statusChanged ? {
+                            isOnline: !!appState.userData.isOnline,
+                            isOnlineUpdatedAt: Number(appState.userData.isOnlineUpdatedAt)
+                        } : {}),
                         server: serverCode,
                         ...verMeta,
                         lastSeen: nowMs,
@@ -8738,11 +8870,11 @@
                     appState.activeOrderId = null;
                     appState.activeOrderData = null;
                     saveSessionState();
-                    document.getElementById('pax-searching-box')?.classList.add('hidden');
+                    setPaxSearchingBoxVisible(false, { force: true });
                     document.getElementById('active-order-drawer')?.classList.add('hidden');
                     ['modal-food-driver-found', 'modal-food-qris', 'modal-food-progress', 'modal-active-detail'].forEach(id => closeModal(id));
                 } else if (actOrd.status === 'searching') {
-                    document.getElementById('pax-searching-box').classList.remove('hidden');
+                    setPaxSearchingBoxVisible(true);
                     startPassengerOfferWatchdog(actOrd);
                 } else if (['accepted', 'arrived'].includes(actOrd.status)) {
                     updateActiveDrawerUI(actOrd);
@@ -8813,21 +8945,28 @@
         const LIGHT_BUSY_ORDER_FIELDS = ['driverId', 'status', 'trxId'];
 
         async function fetchActiveBusyOrdersSafe(timeoutMs = 5500) {
-            if (isFirestoreQuotaCoolingDown()) return [];
-            const rows = await raceServerFirestoreQuery(
-                () => runFirestoreQueryViaRest('orders', 'status', 'IN', encodeFirestoreRestValue(['accepted', 'arrived']), 80, timeoutMs, LIGHT_BUSY_ORDER_FIELDS),
-                () => db ? getPublicCol('orders').where('status', 'in', ['accepted', 'arrived']).limit(80).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
-                timeoutMs
-            ).catch(() => []);
-            return Array.isArray(rows) ? rows : [];
+            const fsCooling = isFirestoreQuotaCoolingDown();
+            const [rtdbRaw, fsRows] = await Promise.all([
+                rtdbFetchNode('rtdb_orders', Math.min(timeoutMs, 4500)).catch(() => null),
+                fsCooling ? Promise.resolve([]) : raceServerFirestoreQuery(
+                    () => runFirestoreQueryViaRest('orders', 'status', 'IN', encodeFirestoreRestValue(['accepted', 'arrived']), 80, timeoutMs, LIGHT_BUSY_ORDER_FIELDS),
+                    () => db ? getPublicCol('orders').where('status', 'in', ['accepted', 'arrived']).limit(80).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
+                    timeoutMs
+                ).catch(() => [])
+            ]);
+            const rtdbRows = rtdbMapToArray(rtdbRaw, 'trxId').filter((o) => o && ['accepted', 'arrived'].includes(o.status));
+            return gsMergeRecordListByTs(rtdbRows, Array.isArray(fsRows) ? fsRows : [], 'trxId', true)
+                .filter((o) => o && ['accepted', 'arrived'].includes(o.status));
         }
 
         function fetchOrderSearchContext(timeoutMs = 5500) {
             if (orderSearchPrefetchState.inFlight) return orderSearchPrefetchState.inFlight;
             const task = (async () => {
-                // Firestore Single Source of Truth dengan query terfilter & limit
-                const [driversList, activeOrdersList] = await Promise.all([
-                    raceServerFirestoreQuery(
+                const fsCooling = isFirestoreQuotaCoolingDown();
+                const [rtdbUsersDrvRaw, rtdbLegacyDrvRaw, fsDriversList, activeOrdersList] = await Promise.all([
+                    rtdbFetchNode('rtdb_users/drivers', Math.min(timeoutMs, 4500)).catch(() => null),
+                    rtdbFetchNode('drivers', Math.min(timeoutMs, 4200)).catch(() => null),
+                    fsCooling ? Promise.resolve([]) : raceServerFirestoreQuery(
                         () => runFirestoreQueryViaRest('drivers', 'isOnline', 'EQUAL', encodeFirestoreRestValue(true), 100, timeoutMs, LIGHT_SEARCH_DRIVER_FIELDS),
                         () => db ? getPublicCol('drivers').where('isOnline', '==', true).limit(100).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
                         timeoutMs
@@ -8835,9 +8974,14 @@
                     fetchActiveBusyOrdersSafe(timeoutMs)
                 ]);
 
+                const rtdbUsersArr = rtdbMapToArray(rtdbUsersDrvRaw, 'id');
+                const rtdbLegacyArr = rtdbMapToArray(rtdbLegacyDrvRaw, 'id');
+                const mergedRtdbDrv = gsMergeRecordListByTs(rtdbUsersArr, rtdbLegacyArr, 'id', true);
+                const mergedDriversList = gsMergeRecordListByTs(mergedRtdbDrv, Array.isArray(fsDriversList) ? fsDriversList : [], 'id', true);
+
                 const result = {
                     fetchedAt: Date.now(),
-                    drivers: Array.isArray(driversList) ? driversList : [],
+                    drivers: mergedDriversList,
                     activeOrders: Array.isArray(activeOrdersList) ? activeOrdersList : []
                 };
                 orderSearchPrefetchState.fetchedAt = result.fetchedAt;
@@ -8892,7 +9036,7 @@
                 if (appState.activeOrderData && ['accepted', 'arrived'].includes(appState.activeOrderData.status)) {
                     updateActiveDrawerUI(appState.activeOrderData);
                 } else if (appState.activeOrderData?.status === 'searching') {
-                    document.getElementById('pax-searching-box')?.classList.remove('hidden');
+                    setPaxSearchingBoxVisible(true);
                 }
                 return showDialog('Transaksi Berjalan', 'Anda masih memiliki transaksi aktif. Selesaikan atau batalkan terlebih dahulu sebelum melakukan transaksi baru.', 'error');
             }
@@ -8959,11 +9103,21 @@
                         }).catch(() => {});
                     }
 
-                    const existingPaxOrdersPromise = raceServerFirestoreQuery(
-                        () => runFirestoreQueryViaRest('orders', 'paxId', 'EQUAL', encodeFirestoreRestValue(appState.userData.id), 15, 3400),
-                        () => db ? getPublicCol('orders').where('paxId', '==', appState.userData.id).limit(15).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
-                        3600
-                    ).catch(() => null);
+                    const existingPaxOrdersPromise = (async () => {
+                        const paxKey = toRtdbSafeKey(appState.userData.id);
+                        const fsCooling = isFirestoreQuotaCoolingDown();
+                        const [rtdbRaw, fsRows] = await Promise.all([
+                            rtdbFetchNode(`rtdb_orders_by_pax/${paxKey}`, 3200).catch(() => null),
+                            fsCooling ? Promise.resolve(null) : raceServerFirestoreQuery(
+                                () => runFirestoreQueryViaRest('orders', 'paxId', 'EQUAL', encodeFirestoreRestValue(appState.userData.id), 15, 3400),
+                                () => db ? getPublicCol('orders').where('paxId', '==', appState.userData.id).limit(15).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
+                                3600
+                            ).catch(() => null)
+                        ]);
+                        const rtdbArr = rtdbMapToArray(rtdbRaw, 'trxId');
+                        const merged = gsMergeRecordListByTs(rtdbArr, Array.isArray(fsRows) ? fsRows : [], 'trxId', true);
+                        return merged.length > 0 ? merged : null;
+                    })();
 
                     const hasFreshPrefetch = Array.isArray(orderSearchPrefetchState.drivers) &&
                         (Date.now() - orderSearchPrefetchState.fetchedAt) < 25000;
@@ -9003,7 +9157,7 @@
                         syncActiveTransactionLockUI();
                         closeModal('modal-order-form');
                         if (ongoingOrder.status === 'searching') {
-                            document.getElementById('pax-searching-box')?.classList.remove('hidden');
+                            setPaxSearchingBoxVisible(true);
                             startPassengerOfferWatchdog(ongoingOrder);
                         } else {
                             updateActiveDrawerUI(ongoingOrder);
@@ -9111,7 +9265,7 @@
                     saveSessionState();
                     syncActiveTransactionLockUI();
                     closeModal('modal-order-form');
-                    document.getElementById('pax-searching-box').classList.remove('hidden');
+                    setPaxSearchingBoxVisible(true);
                     const firstDist = availableDrivers[0].hasValidCoords && availableDrivers[0].distance < 9999
                         ? ` (~${availableDrivers[0].distance < 1 ? Math.round(availableDrivers[0].distance * 1000) + ' m' : availableDrivers[0].distance.toFixed(2) + ' km'})`
                         : '';
@@ -9160,25 +9314,36 @@
 
         async function isDriverEligibleAndFreeForOffer(driverId, currentOrderTrxId = '') {
             try {
-                const [d, driverOrdersList] = await Promise.all([
-                    fetchFirestoreDocViaRestSafe('drivers', driverId, 3800, LIGHT_SEARCH_DRIVER_FIELDS).catch(() => null),
-                    raceServerFirestoreQuery(
-                        () => runFirestoreQueryViaRest('orders', 'driverId', 'EQUAL', encodeFirestoreRestValue(driverId), 10, 3400, LIGHT_BUSY_ORDER_FIELDS),
+                const fsCooling = isFirestoreQuotaCoolingDown();
+                const drvKey = toRtdbSafeKey(driverId);
+                const [rtdbUserDrv, rtdbLegacyDrv, fsDrv, rtdbDrvOrdersRaw, fsDrvOrders] = await Promise.all([
+                    rtdbFetchNode(`rtdb_users/drivers/${driverId}`, 3200).catch(() => null),
+                    rtdbFetchNode(`drivers/${driverId}`, 3000).catch(() => null),
+                    fsCooling ? Promise.resolve(null) : fetchFirestoreDocViaRestSafe('drivers', driverId, 3500, LIGHT_SEARCH_DRIVER_FIELDS).catch(() => null),
+                    rtdbFetchNode(`rtdb_orders_by_driver/${drvKey}`, 3200).catch(() => null),
+                    fsCooling ? Promise.resolve(null) : raceServerFirestoreQuery(
+                        () => runFirestoreQueryViaRest('orders', 'driverId', 'EQUAL', encodeFirestoreRestValue(driverId), 10, 3200, LIGHT_BUSY_ORDER_FIELDS),
                         () => db ? getPublicCol('orders').where('driverId', '==', driverId).limit(10).get({ source: 'server' }).then((s) => s.docs.map((docSnap) => ({ ...docSnap.data(), trxId: docSnap.data().trxId || docSnap.id }))) : Promise.reject(new Error('No SDK')),
-                        3600
+                        3400
                     ).catch(() => null)
                 ]);
+                const mergedRtdbDrv = gsPickNewerRecord(
+                    rtdbUserDrv && typeof rtdbUserDrv === 'object' ? { ...rtdbUserDrv, id: rtdbUserDrv.id || driverId } : null,
+                    rtdbLegacyDrv && typeof rtdbLegacyDrv === 'object' ? { ...rtdbLegacyDrv, id: rtdbLegacyDrv.id || driverId } : null,
+                    true
+                );
+                const d = gsPickNewerRecord(mergedRtdbDrv, fsDrv, true);
                 if (!d) return false;
                 if (isAccountSuspendedData(d) || d.deletedByAdmin || d.status === 'deleted') return false;
                 if (!hasDriverFormalPhoto(d) || !isDriverActivatedByAdmin(d)) return false;
                 if (!d.isOnline || (Number(d.balance) || 0) < 1500) return false;
                 if (d.isBusy || (d.activeOrderId && d.activeOrderId !== currentOrderTrxId)) return false;
+                const rtdbDrvOrders = rtdbMapToArray(rtdbDrvOrdersRaw, 'trxId');
+                const driverOrdersList = gsMergeRecordListByTs(rtdbDrvOrders, Array.isArray(fsDrvOrders) ? fsDrvOrders : [], 'trxId', true);
                 let hasActiveOrder = false;
-                if (Array.isArray(driverOrdersList)) {
-                    driverOrdersList.forEach(o => {
-                        if (o && o.trxId !== currentOrderTrxId && ['accepted', 'arrived'].includes(o.status)) hasActiveOrder = true;
-                    });
-                }
+                driverOrdersList.forEach(o => {
+                    if (o && o.trxId !== currentOrderTrxId && ['accepted', 'arrived'].includes(o.status)) hasActiveOrder = true;
+                });
                 return !hasActiveOrder;
             } catch (_) {
                 return true;
@@ -9394,7 +9559,7 @@
                     saveSessionState();
                     syncActiveTransactionLockUI();
                     if (liveOrder.status === 'searching') {
-                        document.getElementById('pax-searching-box')?.classList.remove('hidden');
+                        setPaxSearchingBoxVisible(true);
                         startPassengerOfferWatchdog(liveOrder);
                         const reactKey = `pax-reactivated-${liveOrder.trxId}-${liveOrder.offerRound || liveOrder.reactivatedByAdminAt || liveOrder.offerSentAt || 0}`;
                         if (liveOrder.reactivatedByAdminAt && !hasPersistentSeenEvent(reactKey)) {
@@ -9411,7 +9576,7 @@
                         const dlg = document.getElementById('modal-dialog');
                         if (dlg && !dlg.classList.contains('hidden')) closeModal('modal-dialog');
                     } else {
-                        document.getElementById('pax-searching-box')?.classList.add('hidden');
+                        setPaxSearchingBoxVisible(false, { force: true });
                         updateActiveDrawerUI(liveOrder);
                         startGlobalActiveChatNotificationListener(liveOrder.trxId);
                         currentWatchedCallTrxId = null;
@@ -9420,6 +9585,8 @@
                     listenPassengerOrders();
                 }, (err) => console.warn('Reactivated orders listener error:', err?.message || err));
         }
+
+        const _paxNoDriverLoopGuard = new Map();
 
         function listenPassengerOrders() {
             if (unsubOrders) { unsubOrders(); unsubOrders = null; }
@@ -9435,7 +9602,7 @@
                         if (unsubCalls) { unsubCalls(); unsubCalls = null; }
                         stopPartnerLiveLocationListener();
                         currentWatchedCallTrxId = null;
-                        document.getElementById('pax-searching-box').classList.add('hidden');
+                        setPaxSearchingBoxVisible(false, { force: true });
                         document.getElementById('active-order-drawer').classList.add('hidden');
                         closeModal('modal-active-detail');
                         appState.activeOrderId = null; appState.activeOrderData = null;
@@ -9454,11 +9621,11 @@
                 appState.activeOrderData = order;
                 saveSessionState();
                 if (order.status === 'searching') {
-                    document.getElementById('pax-searching-box').classList.remove('hidden');
+                    setPaxSearchingBoxVisible(true);
                     startPassengerOfferWatchdog(order);
                 } else if (order.status === 'accepted' || order.status === 'arrived') {
                     stopPassengerOfferWatchdog();
-                    document.getElementById('pax-searching-box').classList.add('hidden');
+                    setPaxSearchingBoxVisible(false, { force: true });
                     updateActiveDrawerUI(order);
                     startGlobalActiveChatNotificationListener(order.trxId);
                     listenIncomingCalls(order.trxId);
@@ -9500,14 +9667,19 @@
                     if (!document.getElementById('modal-active-detail').classList.contains('hidden')) renderActiveDetailModal(order);
                 } else if (['cancelled', 'no_driver', 'completed'].includes(order.status)) {
                     if (order.status === 'no_driver' && (order.continuousRandomLoop || order.reactivatedByAdminAt) && !order.cancelledBy) {
-                        document.getElementById('pax-searching-box')?.classList.remove('hidden');
-                        advanceOrderToNextDriver({ ...order, status: 'searching' }, { forceRestartLoop: true }).catch(() => {});
+                        setPaxSearchingBoxVisible(true);
+                        const loopGuardKey = `${order.trxId}_r${order.offerRound || 0}`;
+                        const lastTryAt = Number(_paxNoDriverLoopGuard.get(loopGuardKey) || 0);
+                        if ((Date.now() - lastTryAt) > 3500) {
+                            _paxNoDriverLoopGuard.set(loopGuardKey, Date.now());
+                            advanceOrderToNextDriver({ ...order, status: 'searching' }, { forceRestartLoop: true }).catch(() => {});
+                        }
                         return;
                     }
                     if (isFood && order.status === 'completed' && !order.foodBuyerConfirmedAt && !hasPersistentSeenEvent(`food-finished-${order.trxId}`)) {
                         stopPassengerOfferWatchdog();
                         if (typeof stopRingtoneIfNotInCall === 'function') stopRingtoneIfNotInCall();
-                        document.getElementById('pax-searching-box')?.classList.add('hidden');
+                        setPaxSearchingBoxVisible(false, { force: true });
                         updateActiveDrawerUI(order);
                         syncActiveTransactionLockUI();
                         const arrivedKey = `food-arrived-${order.trxId}`;
@@ -9535,7 +9707,7 @@
                     stopPartnerLiveLocationListener();
                     currentWatchedCallTrxId = null;
                     if (unsubOrders) { unsubOrders(); unsubOrders = null; }
-                    document.getElementById('pax-searching-box').classList.add('hidden');
+                    setPaxSearchingBoxVisible(false, { force: true });
                     document.getElementById('active-order-drawer').classList.add('hidden');
                     closeModal('modal-active-detail');
                     if (isFood) {
@@ -9596,7 +9768,7 @@
                 saveSessionState();
                 syncActiveTransactionLockUI();
                 listenPassengerReactivatedOrders();
-                document.getElementById('pax-searching-box').classList.add('hidden');
+                setPaxSearchingBoxVisible(false, { force: true });
             }, { fallbackId: 'btn-cancel-search', loadingText: 'Membatalkan...' });
         };
 
@@ -9766,9 +9938,12 @@
                 document.getElementById('modal-driver-pending-activation')?.classList.add('hidden');
                 document.getElementById('modal-driver-photo-required')?.classList.remove('hidden');
                 if (driver.isOnline && driver.id) {
+                    const offTs = Date.now();
                     appState.userData.isOnline = false;
-                    if (db) getPublicDoc('drivers', driver.id).update({ isOnline: false }).catch(() => {});
-                    rtdbPatchUserFields('drivers', driver.id, { isOnline: false }).catch(() => {});
+                    appState.userData.isOnlineUpdatedAt = offTs;
+                    window.__driverOnlineLocalPref = { id: driver.id, isOnline: false, ts: offTs };
+                    if (db && !isFirestoreQuotaCoolingDown()) getPublicDoc('drivers', driver.id).update({ isOnline: false, isOnlineUpdatedAt: offTs }).catch(() => {});
+                    rtdbPatchUserFields('drivers', driver.id, { isOnline: false, isOnlineUpdatedAt: offTs }).catch(() => {});
                 }
                 window.syncFloatingCsVisibility();
                 return true;
@@ -9790,9 +9965,12 @@
                 if (metaEl) metaEl.innerText = `ID: ${driver.id || '-'} • ${driver.plat || '-'} • ${driver.vehicle || 'Bike'}`;
                 document.getElementById('modal-driver-pending-activation')?.classList.remove('hidden');
                 if (driver.isOnline && driver.id) {
+                    const offTs = Date.now();
                     appState.userData.isOnline = false;
-                    if (db) getPublicDoc('drivers', driver.id).update({ isOnline: false }).catch(() => {});
-                    rtdbPatchUserFields('drivers', driver.id, { isOnline: false }).catch(() => {});
+                    appState.userData.isOnlineUpdatedAt = offTs;
+                    window.__driverOnlineLocalPref = { id: driver.id, isOnline: false, ts: offTs };
+                    if (db && !isFirestoreQuotaCoolingDown()) getPublicDoc('drivers', driver.id).update({ isOnline: false, isOnlineUpdatedAt: offTs }).catch(() => {});
+                    rtdbPatchUserFields('drivers', driver.id, { isOnline: false, isOnlineUpdatedAt: offTs }).catch(() => {});
                 }
                 window.syncFloatingCsVisibility();
                 return true;
@@ -10943,14 +11121,16 @@
                         ? freshData.formalPhoto
                         : (freshData.formalPhoto !== '' && isSafeImageSrc(prevFormalPhoto) ? prevFormalPhoto : '');
                     const localPref = window.__driverOnlineLocalPref;
-                    const serverOnlineTs = Math.max(Number(freshData.isOnlineUpdatedAt || 0), Number(freshData.updatedAt || 0));
+                    const serverExplicitOnlineTs = Number(freshData.isOnlineUpdatedAt || 0);
+                    const serverOnlineTs = serverExplicitOnlineTs > 0 ? serverExplicitOnlineTs : Number(freshData.updatedAt || 0);
+                    const prefAgeMs = localPref ? (Date.now() - Number(localPref.ts || 0)) : Infinity;
                     const keepLocalOnline = Boolean(
                         localPref &&
                         localPref.id === (freshData.id || watchedDrvId) &&
-                        (Date.now() - Number(localPref.ts || 0)) < 8000 &&
-                        (snapFromCache || serverOnlineTs < Number(localPref.ts || 0))
+                        prefAgeMs < 25000 &&
+                        (snapFromCache || serverExplicitOnlineTs === 0 || serverOnlineTs < Number(localPref.ts || 0))
                     );
-                    if (!snapFromCache && !keepLocalOnline && localPref && localPref.id === (freshData.id || watchedDrvId)) {
+                    if (!snapFromCache && !keepLocalOnline && localPref && localPref.id === (freshData.id || watchedDrvId) && (serverExplicitOnlineTs >= Number(localPref.ts || 0) || prefAgeMs >= 25000)) {
                         window.__driverOnlineLocalPref = null;
                     }
                     appState.userData = {
@@ -11029,9 +11209,18 @@
                     if (!isAccountSuspendedData(fresh) && (fresh.deletedByAdmin || fresh.status === 'deleted')) return;
                     hasInitialFirebaseDriverSync = true;
                     const localPref = window.__driverOnlineLocalPref;
-                    const serverOnlineTs = Math.max(Number(fresh.isOnlineUpdatedAt || 0), Number(fresh.updatedAt || 0));
-                    const keepLocal = Boolean(localPref && localPref.id === watchedDrvId && (Date.now() - Number(localPref.ts || 0)) < 8000 && serverOnlineTs < Number(localPref.ts || 0));
-                    if (!keepLocal && localPref && localPref.id === watchedDrvId) window.__driverOnlineLocalPref = null;
+                    const serverExplicitOnlineTs = Number(fresh.isOnlineUpdatedAt || 0);
+                    const serverOnlineTs = serverExplicitOnlineTs > 0 ? serverExplicitOnlineTs : Number(fresh.updatedAt || 0);
+                    const prefAgeMs = localPref ? (Date.now() - Number(localPref.ts || 0)) : Infinity;
+                    const keepLocal = Boolean(
+                        localPref &&
+                        localPref.id === watchedDrvId &&
+                        prefAgeMs < 25000 &&
+                        (serverExplicitOnlineTs === 0 || serverOnlineTs < Number(localPref.ts || 0))
+                    );
+                    if (!keepLocal && localPref && localPref.id === watchedDrvId && (serverExplicitOnlineTs >= Number(localPref.ts || 0) || prefAgeMs >= 25000)) {
+                        window.__driverOnlineLocalPref = null;
+                    }
                     const srv = fresh.server ? String(fresh.server).trim() : (appState.userData?.server || DEFAULT_ACCOUNT_SERVER);
                     if (isSafeImageSrc(fresh.formalPhoto)) driverPhotoCache.set(watchedDrvId, fresh.formalPhoto);
                     appState.userData = {
@@ -11123,20 +11312,34 @@
             }
             const toggle = document.getElementById('drv-online-toggle'), dot = document.getElementById('drv-status-dot'), title = document.getElementById('drv-status-title'), desc = document.getElementById('drv-status-desc'), radarOff = document.getElementById('drv-radar-offline'), radarOn = document.getElementById('drv-radar-online');
             if (driver.balance < 1500 && driver.isOnline) {
+                const offTs = Date.now();
+                driver.isOnline = false;
+                driver.isOnlineUpdatedAt = offTs;
+                if (appState.userData && appState.userData.id === driver.id) {
+                    appState.userData.isOnline = false;
+                    appState.userData.isOnlineUpdatedAt = offTs;
+                }
+                window.__driverOnlineLocalPref = { id: driver.id, isOnline: false, ts: offTs };
                 toggle.checked = false;
-                if (db) getPublicDoc('drivers', driver.id).update({ isOnline: false }).catch(() => {});
-                rtdbPatchUserFields('drivers', driver.id, { isOnline: false }).catch(() => {});
-                return;
+                if (db && !isFirestoreQuotaCoolingDown()) getPublicDoc('drivers', driver.id).update({ isOnline: false, isOnlineUpdatedAt: offTs }).catch(() => {});
+                rtdbPatchUserFields('drivers', driver.id, { isOnline: false, isOnlineUpdatedAt: offTs }).catch(() => {});
             }
-            toggle.checked = !!driver.isOnline;
-            if (driver.isOnline) {
-                dot.className = 'w-3 h-3 rounded-full bg-emerald-500 animate-ping';
-                title.innerText = 'Status Online (Aktif)'; title.className = 'font-bold text-base text-emerald-700'; desc.innerText = 'Siap menerima orderan terdekat';
-                radarOff.classList.add('hidden'); radarOn.classList.remove('hidden');
+            const nextOnline = Boolean(driver.isOnline);
+            if (toggle.checked !== nextOnline) toggle.checked = nextOnline;
+            if (nextOnline) {
+                if (dot.className !== 'w-3 h-3 rounded-full bg-emerald-500 animate-ping') dot.className = 'w-3 h-3 rounded-full bg-emerald-500 animate-ping';
+                if (title.innerText !== 'Status Online (Aktif)') title.innerText = 'Status Online (Aktif)';
+                if (title.className !== 'font-bold text-base text-emerald-700') title.className = 'font-bold text-base text-emerald-700';
+                if (desc.innerText !== 'Siap menerima orderan terdekat') desc.innerText = 'Siap menerima orderan terdekat';
+                if (!radarOff.classList.contains('hidden')) radarOff.classList.add('hidden');
+                if (radarOn.classList.contains('hidden')) radarOn.classList.remove('hidden');
             } else {
-                dot.className = 'w-3 h-3 rounded-full bg-slate-400';
-                title.innerText = 'Status Offline'; title.className = 'font-bold text-base text-slate-800'; desc.innerText = 'Aktifkan untuk mulai menerima orderan';
-                radarOn.classList.add('hidden'); radarOff.classList.remove('hidden');
+                if (dot.className !== 'w-3 h-3 rounded-full bg-slate-400') dot.className = 'w-3 h-3 rounded-full bg-slate-400';
+                if (title.innerText !== 'Status Offline') title.innerText = 'Status Offline';
+                if (title.className !== 'font-bold text-base text-slate-800') title.className = 'font-bold text-base text-slate-800';
+                if (desc.innerText !== 'Aktifkan untuk mulai menerima orderan') desc.innerText = 'Aktifkan untuk mulai menerima orderan';
+                if (!radarOn.classList.contains('hidden')) radarOn.classList.add('hidden');
+                if (radarOff.classList.contains('hidden')) radarOff.classList.remove('hidden');
             }
         }
 
@@ -11193,6 +11396,9 @@
                     ...(currFcmToken ? { fcmToken: currFcmToken } : {})
                 };
                 await writeDriverDocSafe(appState.userData.id, driverUpdateFields, true);
+                if (!isFirestoreQuotaCoolingDown()) {
+                    await rtdbPatchUserFields('drivers', appState.userData.id, driverUpdateFields).catch(() => {});
+                }
                 syncAccountTelemetryToAdmin(true).catch(() => {});
                 if (wantOnline && !window.__exactAlarmPrompted && hasNativeAndroidBridge() &&
                     typeof window.AndroidBridge.canScheduleExactBackgroundAlarms === 'function' &&
@@ -11208,7 +11414,10 @@
                 }
             } catch (err) {
                 console.error("Toggle Online Update Error:", err);
+                const rollbackTs = Date.now();
+                window.__driverOnlineLocalPref = { id: appState.userData.id, isOnline: !wantOnline, ts: rollbackTs };
                 appState.userData.isOnline = !wantOnline;
+                appState.userData.isOnlineUpdatedAt = rollbackTs;
                 updateDriverUI(appState.userData);
                 saveSessionState();
                 showDialog('Gagal Mengubah Status', `Terjadi gangguan saat memperbarui status driver: ${err.message || 'Periksa koneksi internet Anda.'}`, 'error');
@@ -13466,8 +13675,10 @@
                     ? { status: 'completed', completedAt: Date.now(), deliveryProofSent: true, deliveryProofCount: proofCnt }
                     : { status: 'completed', completedAt: Date.now() });
             await writeOrderDocFast(order.trxId, updatePayload, true, 5500);
+            const doneOnlineTs = Date.now();
             rtdbPatchUserFields('drivers', appState.userData.id, {
                 isOnline: newBalance >= 1500 ? appState.userData.isOnline : false,
+                ...(newBalance < 1500 ? { isOnlineUpdatedAt: doneOnlineTs } : {}),
                 isBusy: false,
                 activeOrderId: null
             }).catch(() => {});
@@ -14688,7 +14899,7 @@
                 stopPartnerLiveLocationListener();
                 ['modal-account-history', 'modal-activity', 'modal-chat-contacts', 'modal-chat-history-popup', 'modal-active-detail', 'modal-topup', 'modal-order-form', 'modal-driver-photo-required', 'modal-driver-pending-activation', 'modal-merchant-pending-activation', 'modal-merchant-menu-form', 'modal-merchant-active-orders', 'modal-merchant-order-drawer', 'modal-merchant-order-popup', 'modal-food-home', 'modal-food-item-detail', 'modal-food-share', 'modal-food-checkout', 'modal-food-qris', 'modal-food-driver-found', 'modal-food-progress'].forEach(id => closeModal(id));
                 document.getElementById('active-order-drawer').classList.add('hidden');
-                document.getElementById('pax-searching-box').classList.add('hidden');
+                setPaxSearchingBoxVisible(false, { force: true });
                 document.getElementById('view-passenger').classList.add('hidden');
                 document.getElementById('view-driver').classList.add('hidden');
                 document.getElementById('view-merchant')?.classList.add('hidden');
@@ -14696,15 +14907,18 @@
                 syncActiveTransactionLockUI();
                 syncFloatingCsVisibility();
                 evaluateAdminUpdateState();
-                if (prevRole === 'driver' && prevUserId && db) {
-                    await Promise.race([getPublicDoc('drivers', prevUserId).update({ isOnline: false }), new Promise(r => setTimeout(r, 1500))]).catch(() => {});
-                    rtdbPatchUserFields('drivers', prevUserId, { isOnline: false }).catch(() => {});
+                const logoutOffTs = Date.now();
+                if (prevRole === 'driver' && prevUserId) {
+                    if (db && !isFirestoreQuotaCoolingDown()) {
+                        await Promise.race([getPublicDoc('drivers', prevUserId).update({ isOnline: false, isOnlineUpdatedAt: logoutOffTs }), new Promise(r => setTimeout(r, 1500))]).catch(() => {});
+                    }
+                    rtdbPatchUserFields('drivers', prevUserId, { isOnline: false, isOnlineUpdatedAt: logoutOffTs }).catch(() => {});
                 } else if (prevRole === 'merchant' && prevUserId) {
                     if (typeof clearLocalMerchantOnlinePref === 'function') clearLocalMerchantOnlinePref(prevUserId);
-                    if (db) {
-                        await Promise.race([getPublicDoc('merchants', prevUserId).update({ isOnline: false, isOnlineUpdatedAt: Date.now() }), new Promise(r => setTimeout(r, 1500))]).catch(() => {});
+                    if (db && !isFirestoreQuotaCoolingDown()) {
+                        await Promise.race([getPublicDoc('merchants', prevUserId).update({ isOnline: false, isOnlineUpdatedAt: logoutOffTs }), new Promise(r => setTimeout(r, 1500))]).catch(() => {});
                     }
-                    rtdbPatchUserFields('merchants', prevUserId, { isOnline: false, isOnlineUpdatedAt: Date.now() }).catch(() => {});
+                    rtdbPatchUserFields('merchants', prevUserId, { isOnline: false, isOnlineUpdatedAt: logoutOffTs }).catch(() => {});
                 }
                 if (prevRole && prevUserId && db) {
                     getPublicDoc('account_locations', `${prevRole}_${prevUserId}`).set({ isOnline: false, lastSeen: Date.now() }, { merge: true }).catch(() => {});
@@ -15437,7 +15651,7 @@
                     currentWatchedCallTrxId = null;
                     if (unsubOrders) { unsubOrders(); unsubOrders = null; }
                     ['modal-food-driver-found', 'modal-food-qris', 'modal-food-progress', 'modal-active-detail'].forEach(id => closeModal(id));
-                    document.getElementById('pax-searching-box')?.classList.add('hidden');
+                    setPaxSearchingBoxVisible(false, { force: true });
                     document.getElementById('active-order-drawer')?.classList.add('hidden');
                     appState.activeOrderId = null;
                     appState.activeOrderData = null;
@@ -17854,7 +18068,7 @@
                     closeModal('modal-food-checkout');
                     closeModal('modal-food-home');
                     stopPublicFoodCatalogListeners();
-                    document.getElementById('pax-searching-box')?.classList.remove('hidden');
+                    setPaxSearchingBoxVisible(true);
                     document.getElementById('pax-search-detail').innerText = `Mencari driver Food terdekat #1 (${availableDrivers[0].name}) • 20 detik...`;
                     startPassengerOfferWatchdog(orderData);
                     listenPassengerOrders();
@@ -18201,7 +18415,7 @@
             if (trxId) markPersistentSeenEvent(`food-finished-${trxId}`);
             ['modal-food-progress', 'modal-food-qris', 'modal-food-driver-found', 'modal-active-detail'].forEach(id => closeModal(id));
             document.getElementById('active-order-drawer')?.classList.add('hidden');
-            document.getElementById('pax-searching-box')?.classList.add('hidden');
+            setPaxSearchingBoxVisible(false, { force: true });
             appState.activeOrderId = null;
             appState.activeOrderData = null;
             if (appState.uiState) {
@@ -18845,18 +19059,21 @@
             const suspendedNow = isAccountSuspendedData(remoteData);
             const rejectedOrDeleted = remoteData.activationStatus === 'rejected' || remoteData.deletedByAdmin || remoteData.status === 'deleted';
             const lowBalOffline = Number(remoteData.balance || 0) < 1500;
-            const serverChangeTs = Math.max(
-                Number(remoteData.isOnlineUpdatedAt || 0),
-                Number(remoteData.updatedAt || 0),
-                Number(remoteData.suspendedAt || 0),
-                Number(remoteData.rejectedAt || 0)
-            );
+            const serverExplicitOnlineTs = Number(remoteData.isOnlineUpdatedAt || 0);
+            const serverChangeTs = serverExplicitOnlineTs > 0
+                ? serverExplicitOnlineTs
+                : Math.max(
+                    Number(remoteData.updatedAt || 0),
+                    Number(remoteData.suspendedAt || 0),
+                    Number(remoteData.rejectedAt || 0)
+                );
 
             if (suspendedNow || rejectedOrDeleted || lowBalOffline) {
+                const effTs = serverChangeTs || Date.now();
                 if (isLiveServer && id) {
-                    setLocalMerchantOnlinePref(id, false, Math.max(serverChangeTs, Date.now()), true);
+                    setLocalMerchantOnlinePref(id, false, effTs, true);
                 }
-                return { isOnline: false, updatedAt: Math.max(serverChangeTs, curLocalTs), needsRemoteFlush: false };
+                return { isOnline: false, updatedAt: effTs, needsRemoteFlush: false };
             }
 
             if (!isLiveServer) {
@@ -18871,10 +19088,10 @@
             }
 
             const serverOnline = Boolean(remoteData.isOnline);
-            if (id) {
-                setLocalMerchantOnlinePref(id, serverOnline, Math.max(serverChangeTs, Date.now()), true);
+            if (id && serverChangeTs > 0) {
+                setLocalMerchantOnlinePref(id, serverOnline, serverChangeTs, true);
             }
-            return { isOnline: serverOnline, updatedAt: Math.max(serverChangeTs, Date.now()), needsRemoteFlush: false };
+            return { isOnline: serverOnline, updatedAt: serverChangeTs, needsRemoteFlush: false };
         }
 
         async function completeMerchantLoginSession(merchDoc, googleUser = null) {
@@ -18960,10 +19177,13 @@
             const desc = document.getElementById('merch-status-desc');
             const approved = isMerchantActivatedByAdmin(data) || Boolean(getLocalMerchantApprovalState(data.id)?.approved);
             const online = Boolean(data.isOnline) && approved && !isAccountSuspendedData(data);
-            if (toggle) toggle.checked = online;
-            if (dot) dot.className = online ? 'w-3 h-3 rounded-full bg-emerald-500 animate-pulse' : 'w-3 h-3 rounded-full bg-slate-400';
-            if (title) title.innerText = online ? 'Gerai Buka (Online)' : 'Gerai Tutup (Offline)';
-            if (desc) desc.innerText = online ? 'Menu Anda tampil di Gageh Food & siap terima order' : 'Aktifkan untuk tampil di Food & terima pesanan';
+            if (toggle && toggle.checked !== online) toggle.checked = online;
+            const nextDotCls = online ? 'w-3 h-3 rounded-full bg-emerald-500 animate-pulse' : 'w-3 h-3 rounded-full bg-slate-400';
+            if (dot && dot.className !== nextDotCls) dot.className = nextDotCls;
+            const nextTitle = online ? 'Gerai Buka (Online)' : 'Gerai Tutup (Offline)';
+            if (title && title.innerText !== nextTitle) title.innerText = nextTitle;
+            const nextDesc = online ? 'Menu Anda tampil di Gageh Food & siap terima order' : 'Aktifkan untuk tampil di Food & terima pesanan';
+            if (desc && desc.innerText !== nextDesc) desc.innerText = nextDesc;
 
             renderFoodConfigUiState();
             window.syncFloatingCsVisibility();
@@ -19168,22 +19388,20 @@
             saveSessionState();
             try {
                 const fcmToken = getNativeFcmToken();
-                await writeMerchantDocSafe(appState.userData.id, {
+                const merchOnlinePatch = {
                     isOnline: nextOnline,
                     isOnlineUpdatedAt: nowMs,
+                    updatedAt: nowMs,
                     lastSeen: nowMs,
                     server: getActiveAccountServer(),
                     ...(fcmToken ? { fcmToken } : {})
-                }, true);
+                };
+                await writeMerchantDocSafe(appState.userData.id, merchOnlinePatch, true);
+                if (!isFirestoreQuotaCoolingDown()) {
+                    await rtdbPatchUserFields('merchants', appState.userData.id, merchOnlinePatch).catch(() => {});
+                }
                 setLocalMerchantOnlinePref(appState.userData.id, nextOnline, nowMs, true);
-                rtdbPatchUserFields('merchants', appState.userData.id, {
-                    isOnline: nextOnline,
-                    isOnlineUpdatedAt: nowMs,
-                    lastSeen: nowMs,
-                    server: getActiveAccountServer(),
-                    ...(fcmToken ? { fcmToken } : {})
-                }).catch(() => {});
-                await syncAccountTelemetryToAdmin(true);
+                syncAccountTelemetryToAdmin(true).catch(() => {});
             } catch (err) {
                 appState.userData.isOnline = prevOnline;
                 setLocalMerchantOnlinePref(appState.userData.id, prevOnline, Date.now(), true);
@@ -20285,7 +20503,7 @@
                     appState.userData.balance = finalMerchBal;
                     if (finalMerchBal < 1500) {
                         appState.userData.isOnline = false;
-                        rtdbPatchUserFields('merchants', appState.userData.id, { isOnline: false, isOnlineUpdatedAt: nowMs }).catch(() => {});
+                        rtdbPatchUserFields('merchants', appState.userData.id, { isOnline: false, isOnlineUpdatedAt: nowMs, updatedAt: nowMs }).catch(() => {});
                     }
                     updateMerchantUI(appState.userData);
                     saveSessionState();
