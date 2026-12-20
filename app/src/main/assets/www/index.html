@@ -4082,7 +4082,7 @@
         const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
         const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
         const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
-        const OFFICIAL_OTA_MIN_VERSION = '2.2.5';
+        const OFFICIAL_OTA_MIN_VERSION = '2.2.6';
         const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
@@ -6453,10 +6453,14 @@
                         if (fm && !fm.classList.contains('hidden') && typeof window.refreshFoodCatalog === 'function') {
                             void window.refreshFoodCatalog(true);
                         }
+                        if (appState.role === 'merchant' && appState.userData?.id && typeof window.refreshMerchantMenusFromRtdb === 'function') {
+                            void window.refreshMerchantMenusFromRtdb(false);
+                        }
                     }
                 }, { pollMs: 12000, timeoutMs: 3500 });
             }
             if (rtdbLiveSyncTimer) return;
+            let lastMerchantMenuSyncMs = 0;
             rtdbLiveSyncTimer = setInterval(async () => {
                 if (isLoggingOut || document.visibilityState !== 'visible') return;
                 if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
@@ -6473,6 +6477,10 @@
                         }
                     }
                     if (!appState.role || !appState.userData?.id) return;
+                    if (appState.role === 'merchant' && typeof window.refreshMerchantMenusFromRtdb === 'function' && (now - lastMerchantMenuSyncMs) >= 18000) {
+                        lastMerchantMenuSyncMs = now;
+                        void window.refreshMerchantMenusFromRtdb(false);
+                    }
                     // RTDB realtime check setiap 6 detik (0 baca Firestore)
                     if ((now - lastRtdbQuickSyncMs) >= 5800) {
                         lastRtdbQuickSyncMs = now;
@@ -16229,35 +16237,67 @@
             if (RTDB_DISABLED) return { cfg: null, mRows: null, menuRows: null };
             if (inFlightLightFoodCatalogPromise) return inFlightLightFoodCatalogPromise;
             inFlightLightFoodCatalogPromise = (async () => {
-                const [c1, c2, fastCat, usersMerchMap] = await Promise.all([
+                const [c1, c2, fastCat, usersMerchMap, canonMenuShallow] = await Promise.all([
                     rtdbFetchNode('rtdb_app_config/food_config', 2600).catch(() => null),
                     rtdbFetchNode('app_config/food_config', 2600).catch(() => null),
                     rtdbFetchNode('rtdb_public_catalog', 3200).catch(() => null),
-                    rtdbFetchNode('rtdb_users/merchants', 3200).catch(() => null)
+                    rtdbFetchNode('rtdb_users/merchants', 3200).catch(() => null),
+                    rtdbFetchShallow('rtdb_food_menus', 2800).catch(() => null)
                 ]);
                 const cfg = gsPickNewerRecord(c1, c2, true);
                 const fastMerchMap = (fastCat && fastCat.merchants && typeof fastCat.merchants === 'object') ? fastCat.merchants : null;
                 const fastMenuMap = (fastCat && fastCat.menus && typeof fastCat.menus === 'object') ? fastCat.menus : null;
+                const hasUsersMerch = Boolean(usersMerchMap && typeof usersMerchMap === 'object' && Object.keys(usersMerchMap).length > 0);
+                const hasCanonShallow = Boolean(canonMenuShallow && typeof canonMenuShallow === 'object');
 
-                // Gabungkan rtdb_users/merchants dengan rtdb_public_catalog/merchants agar status buka/saldo selalu terbaru
+                // Node kanonik rtdb_users/merchants selalu menjadi patokan utama agar status buka/hapus/ACC tidak berkedip data lama
                 const mMergedMap = new Map();
-                const addMerchMap = (obj) => {
+                const addMerchMap = (obj, onlyExistingOrNoCanon = false) => {
                     if (!obj || typeof obj !== 'object') return;
                     Object.entries(obj).forEach(([k, v]) => {
                         if (!v || typeof v !== 'object') return;
                         const id = String(v.id || v.docId || k).trim();
                         if (!id) return;
                         const prev = mMergedMap.get(id);
-                        mMergedMap.set(id, prev ? gsPickNewerRecord(v, prev, true) : { ...v, id });
+                        if (onlyExistingOrNoCanon && hasUsersMerch && !prev) return;
+                        mMergedMap.set(id, prev ? gsPickNewerRecord(prev, { ...v, id }, true) : { ...v, id });
                     });
                 };
-                addMerchMap(fastMerchMap);
-                addMerchMap(usersMerchMap);
+                if (hasUsersMerch) {
+                    addMerchMap(usersMerchMap, false);
+                    addMerchMap(fastMerchMap, true);
+                } else {
+                    addMerchMap(fastMerchMap, false);
+                }
 
-                // Jalur cepat: langsung pakai rtdb_public_catalog/menus jika ada data (tanpa membuang 780 request)
+                // Jalur cepat: pakai rtdb_public_catalog/menus yang terverifikasi masih ada di node kanonik rtdb_food_menus
                 if (fastMenuMap && Object.keys(fastMenuMap).length > 0 && mMergedMap.size > 0) {
                     const mRows = Array.from(mMergedMap.values());
-                    const menuRows = Object.entries(fastMenuMap).map(([k, v]) => (v && typeof v === 'object' ? { ...v, id: String(v.id || v.docId || k).trim() } : null)).filter(Boolean);
+                    const menuRows = [];
+                    Object.entries(fastMenuMap).forEach(([k, v]) => {
+                        if (!v || typeof v !== 'object') return;
+                        const id = String(v.id || v.docId || k).trim();
+                        if (!id) return;
+                        if (hasCanonShallow && !canonMenuShallow[id]) return;
+                        menuRows.push({ ...v, id });
+                    });
+                    // Cek apakah ada menu baru di node kanonik yang belum masuk mirror katalog (biasanya 0-3 item)
+                    if (hasCanonShallow) {
+                        const missingCanonIds = Object.keys(canonMenuShallow).filter((id) => !fastMenuMap[id]).slice(0, 12);
+                        if (missingCanonIds.length > 0) {
+                            const activeMerchIdsFast = new Set(mRows.filter((m) => isMerchantActiveForFoodCatalog(m)).map((m) => m.id));
+                            await rtdbRunPool(missingCanonIds, 6, async (id) => {
+                                const mid = await rtdbFetchNode(`rtdb_food_menus/${id}/merchantId`, 2000).catch(() => null);
+                                if (!mid || !activeMerchIdsFast.has(String(mid))) return;
+                                const obj = { id, docId: id, merchantId: String(mid) };
+                                await Promise.all(RTDB_MENU_LIGHT_FIELDS.map(async (f) => {
+                                    const val = await rtdbFetchNode(`rtdb_food_menus/${id}/${f}`, 2000).catch(() => null);
+                                    if (val !== null && val !== undefined) obj[f] = val;
+                                }));
+                                if (obj.name) menuRows.push(obj);
+                            });
+                        }
+                    }
                     return { cfg, mRows, menuRows };
                 }
 
@@ -16337,34 +16377,34 @@
                     .limit(200)
                     .onSnapshot((snap) => {
                         const isFromCache = Boolean(snap?.metadata?.fromCache);
-                        if (isFromCache && (snap.empty || foodCatalogInitialized || publicMerchantsMap.size > 0)) {
-                            return;
-                        }
+                        if (isFromCache) return;
+                        if (!RTDB_DISABLED && !foodCatalogInitialized) return;
                         const nextMap = new Map(publicMerchantsMap);
+                        const lastRtdbMs = Number(lastFoodCatalogRefreshMs || 0);
                         let changed = false;
                         snap.forEach((docSnap) => {
                             const m = docSnap.data() || {};
                             const id = String(m.id || docSnap.id || '').trim();
                             if (!id) return;
                             const existing = nextMap.get(id);
+                            const fsTs = gsGetFreshTs(m);
                             if (existing) {
                                 const exTs = gsGetFreshTs(existing);
-                                const fsTs = gsGetFreshTs(m);
                                 if (exTs > 0 && (fsTs === 0 || fsTs <= exTs)) return;
+                            } else if (!RTDB_DISABLED && foodCatalogInitialized && (fsTs === 0 || fsTs <= (lastRtdbMs - 2000))) {
+                                return;
                             }
                             const eff = existing ? gsPickNewerRecord(existing, { ...m, id }, true) : { ...m, id };
                             if (isMerchantActiveForFoodCatalog(eff)) {
                                 nextMap.set(id, eff);
                                 changed = true;
-                            } else if (nextMap.has(id) && gsGetFreshTs(m) > gsGetFreshTs(existing)) {
+                            } else if (nextMap.has(id) && fsTs > gsGetFreshTs(existing)) {
                                 nextMap.delete(id);
                                 changed = true;
                             }
                         });
-                        if (isFromCache && nextMap.size === 0) return;
-                        if (changed || publicMerchantsMap.size === 0) {
+                        if (changed) {
                             publicMerchantsMap = nextMap;
-                            saveFoodCatalogTextCache();
                             renderFoodCatalogLists();
                         }
                     }, (err) => {
@@ -16381,11 +16421,12 @@
                     .limit(400)
                     .onSnapshot((snap) => {
                         const isFromCache = Boolean(snap?.metadata?.fromCache);
-                        if (isFromCache && (snap.empty || foodCatalogInitialized || publicFoodMenusList.length > 0)) {
-                            return;
-                        }
+                        if (isFromCache) return;
+                        if (!RTDB_DISABLED && !foodCatalogInitialized) return;
                         const mergedMap = new Map();
                         publicFoodMenusList.forEach((it) => { if (it && it.id) mergedMap.set(it.id, it); });
+                        const lastRtdbMs = Number(lastFoodCatalogRefreshMs || 0);
+                        let changed = false;
                         snap.forEach((docSnap) => {
                             const item = docSnap.data() || {};
                             const id = String(item.id || docSnap.id || '').trim();
@@ -16400,29 +16441,28 @@
                                 item.photos = [foodMenuPhotoCache.get(id)];
                             }
                             const existing = mergedMap.get(id);
+                            const fsTs = gsGetFreshTs(item);
                             if (existing) {
                                 const exTs = gsGetFreshTs(existing);
-                                const fsTs = gsGetFreshTs(item);
                                 if (exTs > 0 && (fsTs === 0 || fsTs <= exTs)) return;
+                            } else if (!RTDB_DISABLED && foodCatalogInitialized && (fsTs === 0 || fsTs <= (lastRtdbMs - 2000))) {
+                                return;
                             }
                             const eff = existing ? gsPickNewerRecord(existing, { ...item, id }, true) : { ...item, id };
                             if (isMenuSellableForFoodCatalog(eff)) {
                                 mergedMap.set(id, eff);
-                            } else if (existing && gsGetFreshTs(item) > gsGetFreshTs(existing)) {
+                                changed = true;
+                            } else if (existing && fsTs > gsGetFreshTs(existing)) {
                                 mergedMap.delete(id);
+                                changed = true;
                             }
                         });
-                        const list = Array.from(mergedMap.values()).filter((x) => isMenuSellableForFoodCatalog(x));
-                        if (isFromCache && list.length === 0) return;
-                        list.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
-                        publicFoodMenusList = list;
-                        if (!isFromCache || list.length > 0) {
-                            foodCatalogInitialized = true;
-                            isFoodCatalogLoading = false;
-                            setFoodLoadingBannerState(false);
-                            saveFoodCatalogTextCache();
+                        if (changed) {
+                            const list = Array.from(mergedMap.values()).filter((x) => isMenuSellableForFoodCatalog(x));
+                            list.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
+                            publicFoodMenusList = list;
+                            renderFoodCatalogLists();
                         }
-                        renderFoodCatalogLists();
                     }, (err) => {
                         if (isFirestoreQuotaError(err)) markFirestoreQuotaExceeded();
                         console.warn('Public food menus listener warning:', err?.message || err);
@@ -16756,9 +16796,7 @@
             }
             activeFoodCategoryFilter = 'all';
             activeFoodMerchantFilter = '';
-            if (getActiveSellableFoodItems().length === 0) {
-                loadFoodCatalogTextCache();
-            }
+            // Jangan tampilkan cache teks lama agar menu yang sudah diubah/dihapus tidak berkedip tampil
             const sellableCount = getActiveSellableFoodItems().length;
             const needsInitialLoad = !foodCatalogInitialized || sellableCount === 0;
             if (needsInitialLoad) isFoodCatalogLoading = true;
@@ -17060,18 +17098,15 @@
         window.refreshFoodCatalog = async (forceServer = true) => {
             startPublicFoodListeners();
             const now = Date.now();
-            if (getActiveSellableFoodItems().length === 0) {
-                loadFoodCatalogTextCache();
-            }
             const hasSellable = getActiveSellableFoodItems().length > 0;
-            if (!forceServer && unsubPublicMerchants && unsubPublicFoodMenus && foodCatalogInitialized && hasSellable && (now - lastFoodCatalogRefreshMs) < 12000) {
+            if (!forceServer && foodCatalogInitialized && hasSellable && (now - lastFoodCatalogRefreshMs) < 10000) {
                 renderFoodConfigUiState();
                 renderFoodCatalogLists();
                 hydrateFoodMenuPhotosProgressively(getActiveSellableFoodItems());
                 return;
             }
             lastFoodCatalogRefreshMs = now;
-            if (!hasSellable) {
+            if (!foodCatalogInitialized || !hasSellable) {
                 isFoodCatalogLoading = true;
                 setFoodLoadingBannerState(true, 'Mengambil daftar gerai & menu terbaru...');
                 renderFoodCatalogLists();
@@ -17079,24 +17114,46 @@
                 setFoodLoadingBannerState(false);
             }
 
+            const mergeStrictRtdbFirst = (rtdbRows, fsRows) => {
+                if (Array.isArray(rtdbRows)) {
+                    const map = new Map();
+                    rtdbRows.forEach((r) => {
+                        if (!r) return;
+                        const id = String(r.id || r.docId || '').trim();
+                        if (id) map.set(id, { ...r, id });
+                    });
+                    if (Array.isArray(fsRows)) {
+                        fsRows.forEach((fr) => {
+                            if (!fr) return;
+                            const id = String(fr.id || fr.docId || '').trim();
+                            if (!id || !map.has(id)) return;
+                            const prev = map.get(id);
+                            if (gsGetFreshTs(fr) > gsGetFreshTs(prev)) {
+                                map.set(id, gsPickNewerRecord(prev, { ...fr, id }, true));
+                            }
+                        });
+                    }
+                    return Array.from(map.values());
+                }
+                return Array.isArray(fsRows) ? fsRows : [];
+            };
+
             const applyCatalogSnapshot = (effCfg, rtdbM, fsM, rtdbMn, fsMn, kickPhotos = true) => {
                 if (effCfg && typeof effCfg === 'object') {
                     applyFoodConfigFromRemoteDoc(effCfg, false);
                 }
                 if (Array.isArray(rtdbM) || Array.isArray(fsM)) {
-                    const mergedM = gsMergeRecordListByTs(rtdbM, fsM, 'id', true);
+                    const mergedM = mergeStrictRtdbFirst(rtdbM, fsM);
                     const nextMap = new Map();
                     mergedM.forEach((m) => {
                         if (!m) return;
                         const id = String(m.id || m.docId || '').trim();
                         if (id && isMerchantActiveForFoodCatalog(m)) nextMap.set(id, { ...m, id });
                     });
-                    if (nextMap.size > 0 || (Array.isArray(rtdbM) && rtdbM.length === 0 && !Array.isArray(fsM))) {
-                        publicMerchantsMap = nextMap;
-                    }
+                    publicMerchantsMap = nextMap;
                 }
                 if (Array.isArray(rtdbMn) || Array.isArray(fsMn)) {
-                    const mergedMn = gsMergeRecordListByTs(rtdbMn, fsMn, 'id', true);
+                    const mergedMn = mergeStrictRtdbFirst(rtdbMn, fsMn);
                     const list = [];
                     mergedMn.forEach((item) => {
                         if (!item) return;
@@ -17116,15 +17173,12 @@
                         }
                     });
                     list.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
-                    if (list.length > 0 || (Array.isArray(rtdbMn) && rtdbMn.length === 0 && !Array.isArray(fsMn))) {
-                        publicFoodMenusList = list;
-                    }
+                    publicFoodMenusList = list;
                 }
-                if (publicMerchantsMap.size > 0 || publicFoodMenusList.length > 0 || (Array.isArray(rtdbM) && Array.isArray(rtdbMn))) {
+                if (Array.isArray(rtdbM) || Array.isArray(rtdbMn) || Array.isArray(fsM) || Array.isArray(fsMn)) {
                     foodCatalogInitialized = true;
                     isFoodCatalogLoading = false;
                     setFoodLoadingBannerState(false);
-                    saveFoodCatalogTextCache();
                 }
                 renderFoodConfigUiState();
                 renderFoodCatalogLists();
@@ -19109,17 +19163,23 @@
 
         // ==================== MERCHANT MENU CRUD (+ 3 FOTO PERSEGI 1:1 & VARIAN) ====================
 
+        let isMerchantMenusLoading = false;
+        let merchantMenusRtdbLive = false;
+        let merchantMenusPullInFlight = null;
+
         function renderMerchantMenuList() {
             const listEl = document.getElementById('merch-menu-list');
             const badgeEl = document.getElementById('merch-menu-count-badge');
             if (!listEl) return;
             if (badgeEl) badgeEl.innerText = `${merchantMenusCache.length} Menu`;
             if (merchantMenusCache.length === 0) {
-                listEl.innerHTML = '<p class="text-xs text-slate-400 text-center py-6">Belum ada menu. Tekan tombol "Tambah Menu" di pojok kiri bawah.</p>';
+                listEl.innerHTML = isMerchantMenusLoading
+                    ? '<p class="text-xs text-slate-400 text-center py-6"><i class="fas fa-spinner fa-spin mr-1.5"></i>Memuat menu gerai terbaru...</p>'
+                    : '<p class="text-xs text-slate-400 text-center py-6">Belum ada menu. Tekan tombol "Tambah Menu" di pojok kiri bawah.</p>';
                 return;
             }
             listEl.innerHTML = merchantMenusCache.map((item) => {
-                const photo = (Array.isArray(item.photos) ? item.photos.find((p) => isSafeImageSrc(p)) : '') || '';
+                const photo = (Array.isArray(item.photos) ? item.photos.find((p) => isSafeImageSrc(p)) : '') || foodMenuPhotoCache.get(item.id) || '';
                 const imgHtml = photo
                     ? `<img src="${photo}" alt="${escapeHtml(item.name)}" class="w-16 h-16 rounded-xl object-cover border border-slate-200 shrink-0">`
                     : `<div class="w-16 h-16 rounded-xl bg-orange-100 text-orange-600 flex items-center justify-center text-xl shrink-0"><i class="fas fa-utensils"></i></div>`;
@@ -19167,165 +19227,306 @@
             } catch (_) {}
         }
 
+        const MERCH_MENU_RTDB_FIELDS = [...new Set([...RTDB_MENU_LIGHT_FIELDS, 'docId', 'merchantId', 'approvedAt', 'rejectedAt', 'rejectReason', 'deletedAt'])];
+
+        async function hydrateMerchantMenuPhotosAsync(items, merchId) {
+            if (!Array.isArray(items) || !items.length) return;
+            let updatedAny = false;
+            const targets = items.filter((it) => it && it.id && !(Array.isArray(it.photos) && it.photos.some(isSafeImageSrc)));
+            if (!targets.length) return;
+            await Promise.allSettled(targets.map(async (it) => {
+                const id = String(it.id);
+                if (foodMenuPhotoCache.has(id)) {
+                    it.photos = [foodMenuPhotoCache.get(id)];
+                    updatedAny = true;
+                    return;
+                }
+                const idbPh = await gsFoodPhotoIdbGet(id).catch(() => null);
+                if (isSafeImageSrc(idbPh)) {
+                    foodMenuPhotoCache.set(id, idbPh);
+                    it.photos = [idbPh];
+                    updatedAny = true;
+                }
+            }));
+            if (updatedAny && appState.role === 'merchant' && appState.userData?.id === merchId) {
+                renderMerchantMenuList();
+            }
+            const needNet = targets.filter((it) => !(Array.isArray(it.photos) && it.photos.some(isSafeImageSrc)) && !foodMenuPhotoCache.has(String(it.id)));
+            if (!needNet.length) return;
+            let netUpdated = false;
+            await rtdbRunPool(needNet, 5, async (it) => {
+                const id = String(it.id);
+                let arr = await rtdbFetchNode(`rtdb_food_menus/${id}/photos`, 3500).catch(() => null);
+                if (!Array.isArray(arr) || !arr.length) {
+                    arr = await rtdbFetchNode(`food_menus/${id}/photos`, 3000).catch(() => null);
+                }
+                if ((!Array.isArray(arr) || !arr.length) && !isFirestoreQuotaCoolingDown()) {
+                    const fsDoc = await fetchFirestoreDocViaRestSafe('food_menus', id, 3200, ['photos']).catch(() => null);
+                    if (fsDoc && Array.isArray(fsDoc.photos)) arr = fsDoc.photos;
+                }
+                const valid = Array.isArray(arr) ? arr.filter((p) => isSafeImageSrc(p)).slice(0, 3) : [];
+                if (valid.length > 0) {
+                    foodMenuPhotoCache.set(id, valid[0]);
+                    gsFoodPhotoIdbSet(id, valid[0]);
+                    const cur = merchantMenusCache.find((x) => x.id === id);
+                    if (cur) {
+                        cur.photos = valid;
+                        netUpdated = true;
+                    }
+                }
+            });
+            if (netUpdated && !isLoggingOut && appState.role === 'merchant' && appState.userData?.id === merchId) {
+                renderMerchantMenuList();
+            }
+        }
+
         function listenMerchantMenus() {
             if (unsubMerchantMenus) { unsubMerchantMenus(); unsubMerchantMenus = null; }
-            if (!db || !appState.userData?.id) return;
-            const merchId = appState.userData.id;
+            if (!appState.userData?.id) return;
+            const merchId = String(appState.userData.id);
             isInitialMerchantMenuSync = true;
+            merchantMenusRtdbLive = false;
             const stored = getLocalMerchMenuStates(merchId);
             const prevMenuMap = new Map(Object.entries(stored || {}));
             const hadStoredBaseline = Boolean(stored);
             window.__localSavedMenuIds = window.__localSavedMenuIds || new Map();
             window.__localDeletedMenuIds = window.__localDeletedMenuIds || new Set();
 
-            const applyMerchantRestRows = (rows) => {
-                if (!Array.isArray(rows) || isLoggingOut || appState.role !== 'merchant' || appState.userData?.id !== merchId) return;
+            const notifyAndApplyMerchantMenus = (rawRows, fromCanonicalRtdb = false) => {
+                if (!Array.isArray(rawRows) || isLoggingOut || appState.role !== 'merchant' || String(appState.userData?.id || '') !== merchId) return;
                 const photoById = new Map();
                 merchantMenusCache.forEach((m) => {
-                    if (m?.id && Array.isArray(m.photos) && m.photos.length) photoById.set(m.id, m.photos);
+                    if (m?.id && Array.isArray(m.photos) && m.photos.length) photoById.set(String(m.id), m.photos);
                 });
-                const restList = [];
-                rows.forEach((d) => {
+                const nowTs = Date.now();
+                const currentIds = new Set();
+                const nextStoredObj = {};
+                const list = [];
+
+                rawRows.forEach((d) => {
                     const itemId = String(d?.id || d?.docId || '').trim();
-                    if (!itemId || d.deletedByAdmin) return;
+                    if (!itemId) return;
+                    if (String(d.merchantId || '') !== merchId) return;
+                    if (window.__localDeletedMenuIds.has(itemId)) return;
+                    const prev = prevMenuMap.get(itemId);
+                    if (d.deletedByAdmin || d.status === 'deleted') {
+                        if (prev && !window.__localDeletedMenuIds.has(itemId)) {
+                            const delKey = `merch-menu-del-${itemId}-${d.updatedAt || d.deletedAt || ''}`;
+                            if (!hasPersistentSeenEvent(delKey)) {
+                                markPersistentSeenEvent(delKey);
+                                triggerFeedback('notify');
+                                sendAndroidSystemNotification('Menu Dihapus Admin', `Menu "${d.name || prev.name || itemId}" telah dihapus oleh Admin Kontrol.`, delKey, true);
+                            }
+                        }
+                        return;
+                    }
                     const cachedPh = photoById.get(itemId) || (foodMenuPhotoCache.has(itemId) ? [foodMenuPhotoCache.get(itemId)] : undefined);
-                    restList.push({ ...d, id: itemId, ...(Array.isArray(d.photos) ? {} : (cachedPh ? { photos: cachedPh } : {})) });
+                    const item = { ...d, id: itemId, ...(Array.isArray(d.photos) && d.photos.length ? {} : (cachedPh ? { photos: cachedPh } : {})) };
+                    list.push(item);
+                    currentIds.add(itemId);
+
+                    const appr = String(item.approvalStatus || 'pending');
+                    const itemStock = Number(item.stock || 0);
+                    const isLocalSave = Number(window.__localSavedMenuIds.get(itemId) || 0) > (nowTs - 12000);
+                    if (prev) {
+                        if (prev.approvalStatus !== appr) {
+                            if (appr === 'approved') {
+                                const appKey = `merch-menu-app-${itemId}-${item.approvedAt || item.updatedAt || ''}`;
+                                if (!hasPersistentSeenEvent(appKey)) {
+                                    markPersistentSeenEvent(appKey);
+                                    triggerFeedback('notify');
+                                    sendAndroidSystemNotification('Menu Food Disetujui!', `Menu "${item.name}" telah disetujui Admin & tampil di katalog Gageh Food.`, appKey, true);
+                                    if (!isInitialMerchantMenuSync && document.visibilityState === 'visible') {
+                                        showDialog('Menu Food Disetujui!', `Menu "${item.name}" telah disetujui Admin dan kini tampil di katalog Gageh Food.`, 'info');
+                                    }
+                                }
+                            } else if (appr === 'rejected') {
+                                const rejKey = `merch-menu-rej-${itemId}-${item.rejectedAt || item.updatedAt || ''}`;
+                                if (!hasPersistentSeenEvent(rejKey)) {
+                                    markPersistentSeenEvent(rejKey);
+                                    triggerFeedback('notify');
+                                    sendAndroidSystemNotification('Menu Food Ditolak Admin', `Menu "${item.name}" ditolak Admin Kontrol. Periksa detail atau foto menu Anda.`, rejKey, true);
+                                    if (!isInitialMerchantMenuSync && document.visibilityState === 'visible') {
+                                        showDialog('Menu Food Ditolak', `Menu "${item.name}" ditolak Admin Kontrol. Silakan perbarui detail/foto menu lalu simpan ulang.`, 'error');
+                                    }
+                                }
+                            }
+                        }
+                        if (prev.stock > 0 && itemStock <= 0) {
+                            const oosKey = `merch-menu-oos-${itemId}-${item.updatedAt || ''}`;
+                            if (!hasPersistentSeenEvent(oosKey)) {
+                                markPersistentSeenEvent(oosKey);
+                                triggerFeedback('notify');
+                                sendAndroidSystemNotification('Stok Menu Habis!', `Stok menu "${item.name}" kini 0. Perbarui stok agar pembeli tetap dapat memesan.`, oosKey, false);
+                            }
+                        }
+                    } else if ((!isInitialMerchantMenuSync || hadStoredBaseline) && !isLocalSave) {
+                        const newKey = `merch-menu-new-${itemId}`;
+                        if (!hasPersistentSeenEvent(newKey)) {
+                            markPersistentSeenEvent(newKey);
+                            triggerFeedback('notify');
+                            sendAndroidSystemNotification(
+                                'Menu Baru Ditambahkan!',
+                                `Menu "${item.name}" (${appr === 'approved' ? 'Langsung Tayang' : 'Menunggu Persetujuan Admin'}) telah masuk ke daftar gerai.`,
+                                newKey,
+                                true
+                            );
+                        }
+                    }
+                    const snapEntry = { name: item.name || '', approvalStatus: appr, isAvailable: item.isAvailable !== false, stock: itemStock };
+                    prevMenuMap.set(itemId, snapEntry);
+                    nextStoredObj[itemId] = snapEntry;
                 });
-                restList.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
-                if (merchantMenusCache.length === 0 || restList.length > 0) {
-                    merchantMenusCache = restList;
-                    renderMerchantMenuList();
+
+                if (fromCanonicalRtdb && (!isInitialMerchantMenuSync || hadStoredBaseline)) {
+                    for (const [oldId, oldVal] of prevMenuMap.entries()) {
+                        if (!currentIds.has(oldId)) {
+                            if (!window.__localDeletedMenuIds.has(oldId)) {
+                                const remKey = `merch-menu-rem-${oldId}`;
+                                if (!hasPersistentSeenEvent(remKey)) {
+                                    markPersistentSeenEvent(remKey);
+                                    triggerFeedback('notify');
+                                    sendAndroidSystemNotification('Menu Dihapus Admin', `Menu "${oldVal.name || oldId}" telah dihapus dari katalog gerai oleh Admin.`, remKey, true);
+                                }
+                            }
+                            prevMenuMap.delete(oldId);
+                        }
+                    }
                 }
+
+                // Pertahankan menu yang baru disimpan lokal (< 15 detik) jika mirror RTDB masih propagasi
+                for (const [savedId, savedAt] of window.__localSavedMenuIds.entries()) {
+                    if ((nowTs - Number(savedAt || 0)) < 15000 && !currentIds.has(savedId) && !window.__localDeletedMenuIds.has(savedId)) {
+                        const localObj = merchantMenusCache.find((x) => x.id === savedId);
+                        if (localObj && String(localObj.merchantId || '') === merchId) list.push(localObj);
+                    }
+                }
+
+                saveLocalMerchMenuStates(merchId, nextStoredObj);
+                isInitialMerchantMenuSync = false;
+                isMerchantMenusLoading = false;
+                if (fromCanonicalRtdb) merchantMenusRtdbLive = true;
+                list.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
+                merchantMenusCache = list;
+                renderMerchantMenuList();
+                void hydrateMerchantMenuPhotosAsync(list, merchId);
             };
 
-            rtdbFetchShallow('food_menus', 4500).then(async (sf) => {
-                const ids = sf && typeof sf === 'object' ? Object.keys(sf) : [];
-                if (!ids.length) return;
-                const rows = [];
-                await rtdbRunPool(ids, 8, async (id) => {
-                    const mid = await rtdbFetchNode(`food_menus/${id}/merchantId`, 3000);
-                    if (String(mid || '') !== String(merchId)) return;
-                    const obj = { id, merchantId: String(mid) };
-                    await Promise.all(RTDB_MENU_LIGHT_FIELDS.map(async (f) => {
-                        const v = await rtdbFetchNode(`food_menus/${id}/${f}`, 3000);
-                        if (v !== null && v !== undefined) obj[f] = v;
-                    }));
-                    rows.push(obj);
-                });
-                if (rows.length > 0) applyMerchantRestRows(rows);
-            }).catch(() => {});
+            window.refreshMerchantMenusFromRtdb = async (showSpinner = false) => {
+                if (isLoggingOut || appState.role !== 'merchant' || String(appState.userData?.id || '') !== merchId) return;
+                if (merchantMenusPullInFlight) return merchantMenusPullInFlight;
+                if (showSpinner && merchantMenusCache.length === 0) {
+                    isMerchantMenusLoading = true;
+                    renderMerchantMenuList();
+                }
+                merchantMenusPullInFlight = (async () => {
+                    try {
+                        const [fastMenus, sfCanon, sfMirror] = await Promise.all([
+                            rtdbFetchNode('rtdb_public_catalog/menus', 3600).catch(() => null),
+                            rtdbFetchShallow('rtdb_food_menus', 3800).catch(() => null),
+                            rtdbFetchShallow('food_menus', 3500).catch(() => null)
+                        ]);
+                        const hasCanon = Boolean(sfCanon && typeof sfCanon === 'object');
+                        const hasMirror = Boolean(sfMirror && typeof sfMirror === 'object');
+                        const hasFast = Boolean(fastMenus && typeof fastMenus === 'object');
+                        if (!hasCanon && !hasMirror && !hasFast) {
+                            if (!isFirestoreQuotaCoolingDown()) {
+                                const fsRows = await runFirestoreQueryViaRest('food_menus', 'merchantId', 'EQUAL', encodeFirestoreRestValue(merchId), 150, 5000, FOOD_MENU_LIGHT_FIELDS).catch(() => null);
+                                if (Array.isArray(fsRows)) notifyAndApplyMerchantMenus(fsRows, false);
+                            }
+                            return;
+                        }
 
-            if (!isFirestoreQuotaCoolingDown()) {
-                runFirestoreQueryViaRest('food_menus', 'merchantId', 'EQUAL', encodeFirestoreRestValue(merchId), 150, 5500, FOOD_MENU_LIGHT_FIELDS)
-                    .then(applyMerchantRestRows)
-                    .catch((err) => { if (isFirestoreQuotaError(err)) markFirestoreQuotaExceeded(); });
-            }
+                        // Tampilkan cepat menu merchant dari rtdb_public_catalog/menus yg masih ada di node kanonik
+                        const fastById = new Map();
+                        const otherMerchIds = new Set();
+                        if (hasFast) {
+                            Object.entries(fastMenus).forEach(([k, v]) => {
+                                if (!v || typeof v !== 'object') return;
+                                const id = String(v.id || v.docId || k).trim();
+                                if (!id) return;
+                                const mid = String(v.merchantId || '');
+                                if (mid && mid !== merchId) {
+                                    otherMerchIds.add(id);
+                                    return;
+                                }
+                                if (mid === merchId && (!hasCanon || sfCanon[id])) {
+                                    fastById.set(id, { ...v, id, merchantId: merchId });
+                                }
+                            });
+                        }
 
-            if (isFirestoreQuotaCoolingDown()) return;
+                        // Ambil semua ID milik merchant dari node kanonik rtdb_food_menus (prioritas utama!) + mirror food_menus jika lebih baru
+                        const candidateIds = Array.from(new Set([
+                            ...(hasCanon ? Object.keys(sfCanon) : []),
+                            ...(hasMirror ? Object.keys(sfMirror) : [])
+                        ])).filter((id) => !window.__localDeletedMenuIds.has(id) && (!otherMerchIds.has(id) || (hasCanon && sfCanon[id] && !hasFast)));
+
+                        const exactRows = [];
+                        await rtdbRunPool(candidateIds, 10, async (id) => {
+                            let baseNode = (hasCanon && sfCanon[id]) ? 'rtdb_food_menus' : 'food_menus';
+                            if (hasCanon && sfCanon[id] && hasMirror && sfMirror[id]) {
+                                const [u1, u2] = await Promise.all([
+                                    rtdbFetchNode(`rtdb_food_menus/${id}/updatedAt`, 2200).catch(() => 0),
+                                    rtdbFetchNode(`food_menus/${id}/updatedAt`, 2200).catch(() => 0)
+                                ]);
+                                if (Number(u2 || 0) > Number(u1 || 0)) baseNode = 'food_menus';
+                            }
+                            const mid = await rtdbFetchNode(`${baseNode}/${id}/merchantId`, 2500).catch(() => null);
+                            if (String(mid || '') !== merchId) return;
+                            const obj = { ...(fastById.get(id) || {}), id, docId: id, merchantId: merchId };
+                            await Promise.all(MERCH_MENU_RTDB_FIELDS.map(async (f) => {
+                                const v = await rtdbFetchNode(`${baseNode}/${id}/${f}`, 2500).catch(() => null);
+                                if (v !== null && v !== undefined) obj[f] = v;
+                            }));
+                            if (obj.name || obj.price !== undefined) exactRows.push(obj);
+                        });
+
+                        // Jika fetch detail kanonik berhasil, pakai hasil kanonik (jangan biarkan item lama dari mirror muncul lagi!)
+                        if (hasCanon || hasMirror) {
+                            notifyAndApplyMerchantMenus(exactRows, hasCanon);
+                        } else if (fastById.size > 0) {
+                            notifyAndApplyMerchantMenus(Array.from(fastById.values()), false);
+                        }
+                    } finally {
+                        isMerchantMenusLoading = false;
+                        merchantMenusPullInFlight = null;
+                        if (merchantMenusCache.length === 0) renderMerchantMenuList();
+                    }
+                })();
+                return merchantMenusPullInFlight;
+            };
+
+            void window.refreshMerchantMenusFromRtdb(true);
+
+            if (!db || isFirestoreQuotaCoolingDown()) return;
             unsubMerchantMenus = getPublicCol('food_menus')
                 .where('merchantId', '==', merchId)
                 .limit(150)
                 .onSnapshot((snap) => {
-                    if (snap?.metadata?.fromCache && snap.empty && merchantMenusCache.length > 0) return;
-                    const list = [];
-                    const currentIds = new Set();
-                    const nextStoredObj = {};
+                    if (snap?.metadata?.fromCache) return;
+                    if (!RTDB_DISABLED && !merchantMenusRtdbLive) return;
+                    const mergedById = new Map();
+                    merchantMenusCache.forEach((m) => { if (m && m.id) mergedById.set(String(m.id), m); });
+                    let changed = false;
                     const nowTs = Date.now();
                     snap.forEach((docSnap) => {
                         const d = docSnap.data() || {};
-                        const itemId = String(d.id || docSnap.id || '');
-                        if (!itemId) return;
-                        const prev = prevMenuMap.get(itemId);
-                        if (d.deletedByAdmin) {
-                            if (prev && !window.__localDeletedMenuIds.has(itemId)) {
-                                const delKey = `merch-menu-del-${itemId}-${d.updatedAt || d.deletedAt || ''}`;
-                                if (!hasPersistentSeenEvent(delKey)) {
-                                    markPersistentSeenEvent(delKey);
-                                    triggerFeedback('notify');
-                                    sendAndroidSystemNotification('Menu Dihapus Admin', `Menu "${d.name || prev.name || itemId}" telah dihapus oleh Admin Kontrol.`, delKey, true);
-                                }
-                            }
-                            return;
-                        }
-                        const item = { ...d, id: itemId };
-                        list.push(item);
-                        currentIds.add(item.id);
-                        const appr = String(item.approvalStatus || 'pending');
-                        const itemStock = Number(item.stock || 0);
-                        const isLocalSave = Number(window.__localSavedMenuIds.get(item.id) || 0) > (nowTs - 12000);
-
+                        const itemId = String(d.id || docSnap.id || '').trim();
+                        if (!itemId || window.__localDeletedMenuIds.has(itemId)) return;
+                        const prev = mergedById.get(itemId);
+                        const fsTs = gsGetFreshTs(d);
                         if (prev) {
-                            if (prev.approvalStatus !== appr) {
-                                if (appr === 'approved') {
-                                    const appKey = `merch-menu-app-${item.id}-${item.approvedAt || item.updatedAt || ''}`;
-                                    if (!hasPersistentSeenEvent(appKey)) {
-                                        markPersistentSeenEvent(appKey);
-                                        triggerFeedback('notify');
-                                        sendAndroidSystemNotification('Menu Food Disetujui!', `Menu "${item.name}" telah disetujui Admin & tampil di katalog Gageh Food.`, appKey, true);
-                                        if (!isInitialMerchantMenuSync && document.visibilityState === 'visible') {
-                                            showDialog('Menu Food Disetujui!', `Menu "${item.name}" telah disetujui Admin dan kini tampil di katalog Gageh Food.`, 'info');
-                                        }
-                                    }
-                                } else if (appr === 'rejected') {
-                                    const rejKey = `merch-menu-rej-${item.id}-${item.rejectedAt || item.updatedAt || ''}`;
-                                    if (!hasPersistentSeenEvent(rejKey)) {
-                                        markPersistentSeenEvent(rejKey);
-                                        triggerFeedback('notify');
-                                        sendAndroidSystemNotification('Menu Food Ditolak Admin', `Menu "${item.name}" ditolak Admin Kontrol. Periksa detail atau foto menu Anda.`, rejKey, true);
-                                        if (!isInitialMerchantMenuSync && document.visibilityState === 'visible') {
-                                            showDialog('Menu Food Ditolak', `Menu "${item.name}" ditolak Admin Kontrol. Silakan perbarui detail/foto menu lalu simpan ulang.`, 'error');
-                                        }
-                                    }
-                                }
+                            if (fsTs > gsGetFreshTs(prev)) {
+                                mergedById.set(itemId, gsPickNewerRecord(prev, { ...d, id: itemId }, true));
+                                changed = true;
                             }
-                            if (prev.stock > 0 && itemStock <= 0) {
-                                const oosKey = `merch-menu-oos-${item.id}-${item.updatedAt || ''}`;
-                                if (!hasPersistentSeenEvent(oosKey)) {
-                                    markPersistentSeenEvent(oosKey);
-                                    triggerFeedback('notify');
-                                    sendAndroidSystemNotification('Stok Menu Habis!', `Stok menu "${item.name}" kini 0. Perbarui stok agar pembeli tetap dapat memesan.`, oosKey, false);
-                                }
-                            }
-                        } else if ((!isInitialMerchantMenuSync || hadStoredBaseline) && !isLocalSave) {
-                            const newKey = `merch-menu-new-${item.id}`;
-                            if (!hasPersistentSeenEvent(newKey)) {
-                                markPersistentSeenEvent(newKey);
-                                triggerFeedback('notify');
-                                sendAndroidSystemNotification(
-                                    'Menu Baru Ditambahkan!',
-                                    `Menu "${item.name}" (${appr === 'approved' ? 'Langsung Tayang' : 'Menunggu Persetujuan Admin'}) telah masuk ke daftar gerai.`,
-                                    newKey,
-                                    true
-                                );
-                            }
+                        } else if (fsTs > 0 && fsTs > (nowTs - 15000)) {
+                            mergedById.set(itemId, { ...d, id: itemId });
+                            changed = true;
                         }
-
-                        const snapEntry = { name: item.name || '', approvalStatus: appr, isAvailable: item.isAvailable !== false, stock: itemStock };
-                        prevMenuMap.set(item.id, snapEntry);
-                        nextStoredObj[item.id] = snapEntry;
                     });
-
-                    if (!isInitialMerchantMenuSync || hadStoredBaseline) {
-                        for (const [oldId, oldVal] of prevMenuMap.entries()) {
-                            if (!currentIds.has(oldId)) {
-                                if (!window.__localDeletedMenuIds.has(oldId)) {
-                                    const remKey = `merch-menu-rem-${oldId}`;
-                                    if (!hasPersistentSeenEvent(remKey)) {
-                                        markPersistentSeenEvent(remKey);
-                                        triggerFeedback('notify');
-                                        sendAndroidSystemNotification('Menu Dihapus Admin', `Menu "${oldVal.name || oldId}" telah dihapus dari katalog gerai oleh Admin.`, remKey, true);
-                                    }
-                                }
-                                prevMenuMap.delete(oldId);
-                            }
-                        }
-                    }
-
-                    saveLocalMerchMenuStates(merchId, nextStoredObj);
-                    isInitialMerchantMenuSync = false;
-                    list.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
-                    merchantMenusCache = list;
-                    renderMerchantMenuList();
+                    if (changed) notifyAndApplyMerchantMenus(Array.from(mergedById.values()), false);
                 }, (err) => console.warn('Merchant menus listener warning:', err?.message || err));
         }
 
@@ -19524,20 +19725,28 @@
             showDialog('Hapus Menu?', 'Menu ini akan dihapus permanen dari daftar gerai Anda.', 'confirm', async () => {
                 window.__localDeletedMenuIds = window.__localDeletedMenuIds || new Set();
                 window.__localDeletedMenuIds.add(menuId);
+                merchantMenusCache = merchantMenusCache.filter((m) => m.id !== menuId);
+                renderMerchantMenuList();
+                const nowTs = Date.now();
                 try {
-                    if (db && !isFirestoreQuotaCoolingDown()) await getPublicDoc('food_menus', menuId).delete();
-                    rtdbRequest(`food_menus/${menuId}`, 'DELETE', null, 4000).catch(() => {});
-                    rtdbRequest(`rtdb_food_menus/${menuId}`, 'DELETE', null, 4000).catch(() => {});
-                    rtdbRequest(`rtdb_public_catalog/menus/${menuId}`, 'DELETE', null, 4000).catch(() => {});
-                    rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: Date.now() }, 3000).catch(() => {});
-                    merchantMenusCache = merchantMenusCache.filter((m) => m.id !== menuId);
-                    renderMerchantMenuList();
+                    await rtdbRequest(`rtdb_food_menus/${menuId}`, 'DELETE', null, 5500);
+                    void Promise.allSettled([
+                        rtdbRequest(`food_menus/${menuId}`, 'DELETE', null, 4500),
+                        rtdbRequest(`rtdb_public_catalog/menus/${menuId}`, 'DELETE', null, 4500),
+                        rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: nowTs }, 3500),
+                        rtdbBumpSyncVer('menus')
+                    ]);
+                    if (db && !isFirestoreQuotaCoolingDown()) {
+                        getPublicDoc('food_menus', menuId).delete().catch(() => {});
+                    }
                 } catch (_) {
-                    await writeGenericDocSafe('food_menus', menuId, { deletedByAdmin: true, isAvailable: false, updatedAt: Date.now() }, true).then(() => {
-                        rtdbRequest(`food_menus/${menuId}`, 'DELETE', null, 4000).catch(() => {});
-                        rtdbRequest(`rtdb_food_menus/${menuId}`, 'DELETE', null, 4000).catch(() => {});
-                        merchantMenusCache = merchantMenusCache.filter((m) => m.id !== menuId);
-                        renderMerchantMenuList();
+                    await writeGenericDocSafe('food_menus', menuId, { deletedByAdmin: true, isAvailable: false, updatedAt: nowTs }, true).then(() => {
+                        void Promise.allSettled([
+                            rtdbRequest(`food_menus/${menuId}`, 'DELETE', null, 4000),
+                            rtdbRequest(`rtdb_food_menus/${menuId}`, 'DELETE', null, 4000),
+                            rtdbRequest(`rtdb_public_catalog/menus/${menuId}`, 'DELETE', null, 4000),
+                            rtdbBumpSyncVer('menus')
+                        ]);
                     }).catch(() => {});
                 }
             }, 'Hapus Menu');

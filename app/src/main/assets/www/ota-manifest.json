@@ -1,11 +1,11 @@
 {
-  "version": "2.2.5",
+  "version": "2.2.6",
   "minNativeVersionCode": 1,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.2.5 • Anti-Bentrok, Food Cepat & Admin Instan",
-  "message": "Mencegah bentrok data saat kuota Firestore reset (selalu menang data terbaru RTDB), mempercepat menu Food (teks tampil instan + cache foto progresif paralel), dan mempercepat seluruh tindakan Admin Kontrol walau sinyal lemah."
+  "title": "Gageh Surian v2.2.6 • Menu Merchant & Data Live Terbaru",
+  "message": "Memperbaiki menu aplikasi Merchant agar langsung tampil dari RTDB, menghilangkan kedipan data lama/ACC yang sudah dieksekusi di Admin Kontrol & aplikasi user, serta memastikan hanya data live terbaru yang ditampilkan."
 }
