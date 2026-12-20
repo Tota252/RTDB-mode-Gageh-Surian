@@ -15724,9 +15724,46 @@
             renderFoodCatalogLists();
         };
 
+        const foodAnalyticsDebounceMap = new Map();
+        function trackFoodAnalytics(kind, targetId, merchantId) {
+            try {
+                if (typeof db === 'undefined' || !db || !firebase?.firestore?.FieldValue) return;
+                const cleanId = String(targetId || '').trim();
+                const cleanMerch = String(merchantId || '').trim();
+                if (!cleanId) return;
+                const key = `${kind}:${cleanId}`;
+                const now = Date.now();
+                if ((now - (foodAnalyticsDebounceMap.get(key) || 0)) < 30000) return;
+                foodAnalyticsDebounceMap.set(key, now);
+                const inc = firebase.firestore.FieldValue.increment(1);
+                const hKey = String(Math.floor(now / 3600000));
+                if (kind === 'merchant_explore') {
+                    getPublicDoc('merchants', cleanId).update({
+                        exploreCount: inc,
+                        [`hourlyExplores.${hKey}`]: inc,
+                        lastExploredAt: now
+                    }).catch(() => {});
+                } else if (kind === 'menu_view') {
+                    getPublicDoc('food_menus', cleanId).update({
+                        viewCount: inc,
+                        [`hourlyViews.${hKey}`]: inc,
+                        lastViewedAt: now
+                    }).catch(() => {});
+                    if (cleanMerch) {
+                        getPublicDoc('merchants', cleanMerch).update({
+                            menuViewCount: inc,
+                            [`hourlyMenuViews.${hKey}`]: inc,
+                            lastExploredAt: now
+                        }).catch(() => {});
+                    }
+                }
+            } catch (_) {}
+        }
+
         window.setFoodMerchantFilter = (mId) => {
             const next = String(mId || '').trim();
             activeFoodMerchantFilter = (activeFoodMerchantFilter === next) ? '' : next;
+            if (activeFoodMerchantFilter) trackFoodAnalytics('merchant_explore', activeFoodMerchantFilter, activeFoodMerchantFilter);
             renderFoodCatalogLists();
         };
 
@@ -16194,7 +16231,7 @@
         const FOOD_MENU_LIGHT_FIELDS = [
             'id', 'merchantId', 'merchantName', 'name', 'category', 'price', 'stock',
             'description', 'variants', 'approvalStatus', 'isAvailable', 'deletedByAdmin',
-            'createdAt', 'updatedAt'
+            'createdAt', 'updatedAt', 'viewCount', 'lastViewedAt'
         ];
 
         window.refreshFoodCatalog = async () => {
@@ -16308,6 +16345,7 @@
             if (!item) return showDialog('Menu Tidak Tersedia', 'Menu sudah habis atau gerai sedang tutup.', 'info');
             const m = publicMerchantsMap.get(String(item.merchantId || '')) || {};
             activeFoodDetailItem = { ...item, merchantObj: m };
+            trackFoodAnalytics('menu_view', item.id, item.merchantId);
 
             document.getElementById('food-detail-category').innerText = item.category || 'Makanan';
             document.getElementById('food-detail-name').innerText = item.name || '-';
