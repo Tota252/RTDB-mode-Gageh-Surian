@@ -4093,7 +4093,7 @@
         const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
         const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
         const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
-        const OFFICIAL_OTA_MIN_VERSION = '2.2.10';
+        const OFFICIAL_OTA_MIN_VERSION = '2.3.0';
         const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
@@ -5042,21 +5042,27 @@
         }
 
         function startAdminStatusNotificationListener() {
-            if (!db) return;
+            if (!db || isFirestoreQuotaCoolingDown()) {
+                processAdminStatusNotifications(cachedAdminStatusNotifs);
+                return;
+            }
             if (!unsubStatusNotifications) {
                 unsubStatusNotifications = getPublicCol('status_notifications').limit(40).onSnapshot((snap) => {
                     const list = snap.docs.map((docSnap) => ({ id: docSnap.id, ...(docSnap.data() || {}) }));
                     list.sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
                     cachedAdminStatusNotifs = list.slice(0, 20);
                     processAdminStatusNotifications(cachedAdminStatusNotifs);
-                }, (err) => console.warn('Status notifications listener warning:', err?.message || err));
+                }, (err) => {
+                    if (isFirestoreQuotaError(err)) markFirestoreQuotaExceeded();
+                    console.warn('Status notifications listener warning:', err?.message || err);
+                });
             } else {
                 processAdminStatusNotifications(cachedAdminStatusNotifs);
             }
         }
 
         function startAdminBroadcastAndUpdateListeners() {
-            if (!db) return;
+            if (!db || isFirestoreQuotaCoolingDown()) return;
             if (!unsubBroadcasts) {
                 unsubBroadcasts = getPublicCol('broadcasts').limit(40).onSnapshot((snap) => {
                     if (snap?.metadata?.fromCache && snap.empty && activeBroadcastList.length > 0) return;
@@ -5075,7 +5081,7 @@
                         window.__initialBroadcastPromptDone = true;
                         openBroadcastModalWithTimer(true);
                     }
-                }, (err) => console.warn('Broadcasts listener warning:', err?.message || err));
+                }, (err) => { if (isFirestoreQuotaError(err)) markFirestoreQuotaExceeded(); console.warn('Broadcasts listener warning:', err?.message || err); });
             }
 
             if (!unsubAppConfigUpdate && !isFirestoreQuotaCoolingDown()) {
@@ -5197,7 +5203,7 @@
             if ((now - lastQuotaToastAtMs) > 90000 && typeof window.showTopToast === 'function') {
                 lastQuotaToastAtMs = now;
                 try {
-                    window.showTopToast('Firestore sedang batas kuota (429). Sinkronisasi otomatis memakai Realtime Database.', 'warning');
+                    window.showTopToast('Batas kuota Firestore tercapai (429). Sementara memakai cadangan Realtime Database & otomatis kembali ke Firestore saat kuota tersedia.', 'warning');
                 } catch (_) {}
             }
         }
@@ -5340,18 +5346,26 @@
             }
         }
 
-        function gsPickNewerRecord(rtdbRec, fsRec, preferRtdbOnTie = true) {
+        function gsPickNewerRecord(rtdbRec, fsRec, preferRtdbOnTie = isFirestoreQuotaCoolingDown()) {
             if (!rtdbRec && !fsRec) return null;
             if (!rtdbRec) return fsRec;
             if (!fsRec) return rtdbRec;
             const rTs = gsGetFreshTs(rtdbRec);
             const fTs = gsGetFreshTs(fsRec);
             const rtdbWins = rTs > fTs || (preferRtdbOnTie && rTs === fTs);
-            const merged = rtdbWins ? { ...fsRec, ...rtdbRec } : { ...rtdbRec, ...fsRec };
-            return gsPreserveNewerOnlineField(merged, rtdbWins ? fsRec : rtdbRec, true);
+            const winRec = rtdbWins ? rtdbRec : fsRec;
+            const loseRec = rtdbWins ? fsRec : rtdbRec;
+            const merged = { ...loseRec, ...winRec };
+            const winOnline = gsPreserveNewerOnlineField(winRec, loseRec, true);
+            if (winOnline && typeof winOnline.isOnline === "boolean") {
+                merged.isOnline = winOnline.isOnline;
+                if (Number(winOnline.isOnlineUpdatedAt || 0) > 0) merged.isOnlineUpdatedAt = Number(winOnline.isOnlineUpdatedAt);
+                else delete merged.isOnlineUpdatedAt;
+            }
+            return merged;
         }
 
-        function gsMergeRecordListByTs(rtdbList, fsList, idKey = 'id', preferRtdbOnTie = true) {
+        function gsMergeRecordListByTs(rtdbList, fsList, idKey = 'id', preferRtdbOnTie = isFirestoreQuotaCoolingDown()) {
             const map = new Map();
             const getId = (r) => String(r?.[idKey] || r?.id || r?.trxId || r?.docId || '').trim();
             if (Array.isArray(fsList)) {
@@ -6449,17 +6463,19 @@
                         return reconciled.length > 0 ? reconciled : null;
                     };
                     const fsCooling = isFirestoreQuotaCoolingDown();
+                    const shouldPollFirestoreRest = !fsCooling && (force || (now - Number(lastFirestoreBgSyncMs || 0)) >= 60000);
+                    if (shouldPollFirestoreRest) lastFirestoreBgSyncMs = now;
                     const [rtdbProf, fsProf, fsOwnedOrders, fsTargetedOrders, rtdbOwnedOrders, rtdbTargetedOrders, fsFoodCfg, rtdbFoodCfg, fsUpdCfg, fsOtaCfg, rtdbCallsMap] = await Promise.all([
                         fetchRtdbProfile(),
-                        fsCooling ? Promise.resolve(null) : fetchFirestoreProfile(),
-                        fsCooling ? Promise.resolve(null) : fetchBoundedOrders(ownerOrderField, orderLimit),
-                        (role === 'driver' && !fsCooling) ? fetchBoundedOrders('targetDriverId', 15) : Promise.resolve(null),
+                        shouldPollFirestoreRest ? fetchFirestoreProfile() : Promise.resolve(null),
+                        shouldPollFirestoreRest ? fetchBoundedOrders(ownerOrderField, orderLimit) : Promise.resolve(null),
+                        (role === 'driver' && shouldPollFirestoreRest) ? fetchBoundedOrders('targetDriverId', 15) : Promise.resolve(null),
                         fetchRtdbOwnedOrders(),
                         fetchRtdbTargetedOrders(),
-                        fsCooling ? Promise.resolve(null) : fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3200).catch(() => null),
+                        shouldPollFirestoreRest ? fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3200).catch(() => null) : Promise.resolve(null),
                         fetchRtdbFoodCfg(),
-                        fsCooling ? Promise.resolve(null) : fetchFirestoreDocViaRestSafe('app_config', 'driver_update', 3200).catch(() => null),
-                        fsCooling ? Promise.resolve(null) : fetchFirestoreDocViaRestSafe('app_config', 'web_ota', 3200).catch(() => null),
+                        shouldPollFirestoreRest ? fetchFirestoreDocViaRestSafe('app_config', 'driver_update', 3200).catch(() => null) : Promise.resolve(null),
+                        shouldPollFirestoreRest ? fetchFirestoreDocViaRestSafe('app_config', 'web_ota', 3200).catch(() => null) : Promise.resolve(null),
                         rtdbFetchNode(`rtdb_calls_by_user/${userId}`, 3000).catch(() => null)
                     ]);
 
@@ -6467,7 +6483,7 @@
                         return handleAccountDeletedByAdmin();
                     }
 
-                    const mergedFoodCfg = gsPickNewerRecord(rtdbFoodCfg, fsFoodCfg, true);
+                    const mergedFoodCfg = gsPickNewerRecord(rtdbFoodCfg, fsFoodCfg, fsCooling);
                     if (mergedFoodCfg && typeof mergedFoodCfg === 'object') {
                         const prevFoodCfg = globalConfigUpdateDocs['app_config:food_config'];
                         const effFoodCfg = prevFoodCfg ? gsPickNewerRecord(prevFoodCfg, mergedFoodCfg, true) : mergedFoodCfg;
@@ -6483,8 +6499,8 @@
                         globalConfigUpdateDocs['app_config:web_ota'] = prevOta ? gsPickNewerRecord(prevOta, fsOtaCfg, true) : fsOtaCfg;
                     }
 
-                    const mergedOwnedList = gsMergeRecordListByTs(rtdbOwnedOrders, fsOwnedOrders, 'trxId', true);
-                    const mergedTargetedList = gsMergeRecordListByTs(rtdbTargetedOrders, fsTargetedOrders, 'trxId', true);
+                    const mergedOwnedList = gsMergeRecordListByTs(rtdbOwnedOrders, fsOwnedOrders, 'trxId', fsCooling);
+                    const mergedTargetedList = gsMergeRecordListByTs(rtdbTargetedOrders, fsTargetedOrders, 'trxId', fsCooling);
                     const ownedOrdersSnap = Array.isArray(mergedOwnedList) && mergedOwnedList.length > 0
                         ? _wrapSnapRows(mergedOwnedList)
                         : null;
@@ -6493,7 +6509,7 @@
                         : null;
 
                     const fsValidProf = (fsProf && !fsProf.__notFound) ? fsProf : null;
-                    let serverDriverObj = gsPickNewerRecord(rtdbProf, fsValidProf, true);
+                    let serverDriverObj = gsPickNewerRecord(rtdbProf, fsValidProf, fsCooling);
                     const resolvedProfileObj = serverDriverObj;
                     const rtdbSessionProf = rtdbProf;
                     const rtdbUserCallsMap = rtdbCallsMap;
@@ -6922,7 +6938,7 @@
                 rtdbLegacy && typeof rtdbLegacy === 'object' ? { ...rtdbLegacy, trxId: rtdbLegacy.trxId || trxId } : null,
                 true
             );
-            const liveDoc = gsPickNewerRecord(mergedRtdb, fsDoc, true);
+            const liveDoc = gsPickNewerRecord(mergedRtdb, fsDoc, fsCooling);
             if (liveDoc) return liveDoc;
             if (appState.activeOrderData && appState.activeOrderData.trxId === trxId) {
                 return appState.activeOrderData;
@@ -9166,7 +9182,7 @@
                 ).catch(() => [])
             ]);
             const rtdbRows = rtdbMapToArray(rtdbRaw, 'trxId').filter((o) => o && ['accepted', 'arrived'].includes(o.status));
-            return gsMergeRecordListByTs(rtdbRows, Array.isArray(fsRows) ? fsRows : [], 'trxId', true)
+            return gsMergeRecordListByTs(rtdbRows, Array.isArray(fsRows) ? fsRows : [], 'trxId', fsCooling)
                 .filter((o) => o && ['accepted', 'arrived'].includes(o.status));
         }
 
@@ -9205,7 +9221,7 @@
                     drvMap.set(id, merged);
                 });
                 const mergedRtdbDrv = Array.from(drvMap.values());
-                const mergedDriversList = gsMergeRecordListByTs(mergedRtdbDrv, Array.isArray(fsDriversList) ? fsDriversList : [], 'id', true);
+                const mergedDriversList = gsMergeRecordListByTs(mergedRtdbDrv, Array.isArray(fsDriversList) ? fsDriversList : [], 'id', fsCooling);
 
                 const result = {
                     fetchedAt: Date.now(),
@@ -9580,14 +9596,14 @@
                     rtdbLegacyDrv && typeof rtdbLegacyDrv === 'object' ? { ...rtdbLegacyDrv, id: rtdbLegacyDrv.id || driverId } : null,
                     true
                 );
-                const d = gsPickNewerRecord(mergedRtdbDrv, fsDrv, true);
+                const d = gsPickNewerRecord(mergedRtdbDrv, fsDrv, fsCooling);
                 if (!d) return false;
                 if (isAccountSuspendedData(d) || d.deletedByAdmin || d.status === 'deleted') return false;
                 if (!hasDriverFormalPhoto(d) || !isDriverActivatedByAdmin(d)) return false;
                 if (!d.isOnline || (Number(d.balance) || 0) < 1500) return false;
                 if (d.isBusy || (d.activeOrderId && d.activeOrderId !== currentOrderTrxId)) return false;
                 const rtdbDrvOrders = rtdbMapToArray(rtdbDrvOrdersRaw, 'trxId');
-                const driverOrdersList = gsMergeRecordListByTs(rtdbDrvOrders, Array.isArray(fsDrvOrders) ? fsDrvOrders : [], 'trxId', true);
+                const driverOrdersList = gsMergeRecordListByTs(rtdbDrvOrders, Array.isArray(fsDrvOrders) ? fsDrvOrders : [], 'trxId', fsCooling);
                 let hasActiveOrder = false;
                 driverOrdersList.forEach(o => {
                     if (o && o.trxId !== currentOrderTrxId && ['accepted', 'arrived'].includes(o.status)) hasActiveOrder = true;
@@ -11371,7 +11387,7 @@
             if (unsubDriverDoc) unsubDriverDoc();
             let isInitialDriverDocSnap = true;
             const watchedDrvId = appState.userData.id;
-            if (db) {
+            if (db && !isFirestoreQuotaCoolingDown()) {
                 unsubDriverDoc = getPublicDoc('drivers', watchedDrvId).onSnapshot((snap) => {
                     if (isLoggingOut) return;
                     const snapFromCache = Boolean(snap.metadata?.fromCache);
@@ -16943,9 +16959,8 @@
                     .onSnapshot((snap) => {
                         const isFromCache = Boolean(snap?.metadata?.fromCache);
                         if (isFromCache) return;
-                        if (!RTDB_DISABLED && !foodCatalogInitialized) return;
+                        if (isFirestoreQuotaCoolingDown() && !RTDB_DISABLED && !foodCatalogInitialized) return;
                         const nextMap = new Map(publicMerchantsMap);
-                        const lastRtdbMs = Number(lastFoodCatalogRefreshMs || 0);
                         let changed = false;
                         snap.forEach((docSnap) => {
                             const m = docSnap.data() || {};
@@ -16955,11 +16970,9 @@
                             const fsTs = gsGetFreshTs(m);
                             if (existing) {
                                 const exTs = gsGetFreshTs(existing);
-                                if (exTs > 0 && (fsTs === 0 || fsTs <= exTs)) return;
-                            } else if (!RTDB_DISABLED && foodCatalogInitialized && (fsTs === 0 || fsTs <= (lastRtdbMs - 2000))) {
-                                return;
+                                if (exTs > 0 && fsTs > 0 && fsTs < exTs) return;
                             }
-                            const eff = existing ? gsPickNewerRecord(existing, { ...m, id }, true) : { ...m, id };
+                            const eff = existing ? gsPickNewerRecord(existing, { ...m, id }, isFirestoreQuotaCoolingDown()) : { ...m, id };
                             if (isMerchantActiveForFoodCatalog(eff)) {
                                 nextMap.set(id, eff);
                                 changed = true;
@@ -16987,10 +17000,9 @@
                     .onSnapshot((snap) => {
                         const isFromCache = Boolean(snap?.metadata?.fromCache);
                         if (isFromCache) return;
-                        if (!RTDB_DISABLED && !foodCatalogInitialized) return;
+                        if (isFirestoreQuotaCoolingDown() && !RTDB_DISABLED && !foodCatalogInitialized) return;
                         const mergedMap = new Map();
                         publicFoodMenusList.forEach((it) => { if (it && it.id) mergedMap.set(it.id, it); });
-                        const lastRtdbMs = Number(lastFoodCatalogRefreshMs || 0);
                         let changed = false;
                         snap.forEach((docSnap) => {
                             const item = docSnap.data() || {};
@@ -17009,11 +17021,9 @@
                             const fsTs = gsGetFreshTs(item);
                             if (existing) {
                                 const exTs = gsGetFreshTs(existing);
-                                if (exTs > 0 && (fsTs === 0 || fsTs <= exTs)) return;
-                            } else if (!RTDB_DISABLED && foodCatalogInitialized && (fsTs === 0 || fsTs <= (lastRtdbMs - 2000))) {
-                                return;
+                                if (exTs > 0 && fsTs > 0 && fsTs < exTs) return;
                             }
-                            const eff = existing ? gsPickNewerRecord(existing, { ...item, id }, true) : { ...item, id };
+                            const eff = existing ? gsPickNewerRecord(existing, { ...item, id }, isFirestoreQuotaCoolingDown()) : { ...item, id };
                             if (isMenuSellableForFoodCatalog(eff)) {
                                 mergedMap.set(id, eff);
                                 changed = true;
@@ -17697,6 +17707,25 @@
             }, 12000);
 
             const mergeStrictRtdbFirst = (rtdbRows, fsRows) => {
+                const fsHealthy = !isFirestoreQuotaCoolingDown() && Array.isArray(fsRows) && fsRows.length > 0;
+                if (fsHealthy) {
+                    const map = new Map();
+                    if (Array.isArray(rtdbRows)) {
+                        rtdbRows.forEach((r) => {
+                            if (!r) return;
+                            const id = String(r.id || r.docId || '').trim();
+                            if (id) map.set(id, { ...r, id });
+                        });
+                    }
+                    fsRows.forEach((fr) => {
+                        if (!fr) return;
+                        const id = String(fr.id || fr.docId || '').trim();
+                        if (!id) return;
+                        const prev = map.get(id);
+                        map.set(id, prev ? gsPickNewerRecord(prev, { ...fr, id }, false) : { ...fr, id });
+                    });
+                    return Array.from(map.values());
+                }
                 if (Array.isArray(rtdbRows)) {
                     const map = new Map();
                     rtdbRows.forEach((r) => {
@@ -17708,11 +17737,9 @@
                         fsRows.forEach((fr) => {
                             if (!fr) return;
                             const id = String(fr.id || fr.docId || '').trim();
-                            if (!id || !map.has(id)) return;
+                            if (!id) return;
                             const prev = map.get(id);
-                            if (gsGetFreshTs(fr) > gsGetFreshTs(prev)) {
-                                map.set(id, gsPickNewerRecord(prev, { ...fr, id }, true));
-                            }
+                            map.set(id, prev ? gsPickNewerRecord(prev, { ...fr, id }, true) : { ...fr, id });
                         });
                     }
                     return Array.from(map.values());
@@ -17836,7 +17863,7 @@
                 if (mySeq !== foodCatalogRefreshSeq) return;
                 const hasAnyCatalog = Array.isArray(rtdbRes?.mRows) || Array.isArray(rtdbRes?.menuRows) || Array.isArray(fsMRows) || Array.isArray(fsMenuRows);
                 if (fsCfg || Array.isArray(fsMRows) || Array.isArray(fsMenuRows)) {
-                    const effCfg = gsPickNewerRecord(rtdbRes?.cfg, fsCfg, true);
+                    const effCfg = gsPickNewerRecord(rtdbRes?.cfg, fsCfg, isFirestoreQuotaCoolingDown());
                     if (hasAnyCatalog) foodCatalogLoadError = '';
                     applyCatalogSnapshot(effCfg, rtdbRes?.mRows, fsMRows, rtdbRes?.menuRows, fsMenuRows, true);
                 }
@@ -20122,11 +20149,10 @@
                 .limit(150)
                 .onSnapshot((snap) => {
                     if (snap?.metadata?.fromCache) return;
-                    if (!RTDB_DISABLED && !merchantMenusRtdbLive) return;
+                    if (isFirestoreQuotaCoolingDown() && !RTDB_DISABLED && !merchantMenusRtdbLive) return;
                     const mergedById = new Map();
                     merchantMenusCache.forEach((m) => { if (m && m.id) mergedById.set(String(m.id), m); });
                     let changed = false;
-                    const nowTs = Date.now();
                     snap.forEach((docSnap) => {
                         const d = docSnap.data() || {};
                         const itemId = String(d.id || docSnap.id || '').trim();
@@ -20134,11 +20160,12 @@
                         const prev = mergedById.get(itemId);
                         const fsTs = gsGetFreshTs(d);
                         if (prev) {
-                            if (fsTs > gsGetFreshTs(prev)) {
-                                mergedById.set(itemId, gsPickNewerRecord(prev, { ...d, id: itemId }, true));
+                            const exTs = gsGetFreshTs(prev);
+                            if (fsTs > exTs || (!isFirestoreQuotaCoolingDown() && fsTs === exTs)) {
+                                mergedById.set(itemId, gsPickNewerRecord(prev, { ...d, id: itemId }, isFirestoreQuotaCoolingDown()));
                                 changed = true;
                             }
-                        } else if (fsTs > 0 && fsTs > (nowTs - 15000)) {
+                        } else {
                             mergedById.set(itemId, { ...d, id: itemId });
                             changed = true;
                         }
