@@ -1,11 +1,11 @@
 {
-  "version": "2.2.9",
+  "version": "2.2.10",
   "minNativeVersionCode": 1,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.2.9 • Radar Stabil & Sinkron Akun Penuh",
-  "message": "Memperbaiki radar mencari orderan yang kedip/hilang-timbul di penumpang & driver, menambah fallback RTDB saat mencari driver order baru (tetap jalan meski Firestore 429), dan menyinkronkan status online/offline driver & merchant secara penuh di aplikasi dan Admin Kontrol."
+  "title": "Gageh Surian v2.2.10 • Batal Stabil & Sinkron Order Bersih",
+  "message": "Memperbaiki order hantu di indeks RTDB yang bikin radar mencari driver muncul lagi / kedip dan gagal dibatalkan, membersihkan target driver kadaluarsa otomatis, mencegah penulisan stub order rusak, dan memprioritaskan status online/offline terbaru dari node akun utama."
 }

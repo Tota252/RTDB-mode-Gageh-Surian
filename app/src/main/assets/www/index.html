@@ -4093,7 +4093,7 @@
         const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
         const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
         const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
-        const OFFICIAL_OTA_MIN_VERSION = '2.2.9';
+        const OFFICIAL_OTA_MIN_VERSION = '2.2.10';
         const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
@@ -5255,12 +5255,80 @@
             return baseRec;
         }
 
+        const ENDED_ORDERS_STORAGE_KEY = 'GAGEH_ENDED_ORDERS_V1';
+        const _locallyEndedOrdersMap = (() => {
+            const m = new Map();
+            try {
+                const raw = localStorage.getItem(ENDED_ORDERS_STORAGE_KEY);
+                const parsed = raw ? JSON.parse(raw) : null;
+                const cutoff = Date.now() - 86400000;
+                if (parsed && typeof parsed === 'object') {
+                    Object.entries(parsed).forEach(([k, v]) => {
+                        if (k && v && Number(v.ts || 0) > cutoff) m.set(k, v);
+                    });
+                }
+            } catch (_) {}
+            return m;
+        })();
+
+        function markOrderEndedLocally(trxId, status = 'cancelled') {
+            const id = String(trxId || '').trim();
+            if (!id) return;
+            _locallyEndedOrdersMap.set(id, { status: String(status || 'cancelled'), ts: Date.now() });
+            if (_locallyEndedOrdersMap.size > 80) {
+                const oldestKey = _locallyEndedOrdersMap.keys().next().value;
+                if (oldestKey) _locallyEndedOrdersMap.delete(oldestKey);
+            }
+            try {
+                const obj = {};
+                _locallyEndedOrdersMap.forEach((v, k) => { obj[k] = v; });
+                localStorage.setItem(ENDED_ORDERS_STORAGE_KEY, JSON.stringify(obj));
+            } catch (_) {}
+        }
+
+        function isOrderEndedLocally(orderOrId) {
+            if (!orderOrId) return false;
+            const isObj = typeof orderOrId === 'object';
+            const id = String(isObj ? (orderOrId.trxId || orderOrId.id || '') : orderOrId).trim();
+            if (!id) return false;
+            const rec = _locallyEndedOrdersMap.get(id);
+            if (!rec) return false;
+            if (isObj) {
+                const reactAt = Number(orderOrId.reactivatedByAdminAt || 0);
+                if (reactAt > Number(rec.ts || 0) + 1000) {
+                    _locallyEndedOrdersMap.delete(id);
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        function getKnownLocalOrderRecord(trxId) {
+            const id = String(trxId || '').trim();
+            if (!id) return null;
+            if (appState.activeOrderData && String(appState.activeOrderData.trxId || appState.activeOrderData.id || '') === id) {
+                return appState.activeOrderData;
+            }
+            if (appState.incomingOrderData && String(appState.incomingOrderData.trxId || appState.incomingOrderData.id || '') === id) {
+                return appState.incomingOrderData;
+            }
+            if (typeof merchantOrdersCache !== 'undefined' && Array.isArray(merchantOrdersCache)) {
+                const found = merchantOrdersCache.find((o) => String(o?.trxId || o?.id || '') === id);
+                if (found) return found;
+            }
+            if (typeof activityItemsCache !== 'undefined' && Array.isArray(activityItemsCache)) {
+                const found = activityItemsCache.find((o) => String(o?.trxId || o?.id || '') === id);
+                if (found) return found;
+            }
+            return null;
+        }
+
         function setPaxSearchingBoxVisible(show, opts = {}) {
             const box = document.getElementById('pax-searching-box');
             if (!box) return;
             const wantVisible = Boolean(show);
             if (!wantVisible && !opts.force) {
-                if (appState.role === 'passenger' && appState.activeOrderId && appState.activeOrderData?.status === 'searching') {
+                if (appState.role === 'passenger' && appState.activeOrderId && !isOrderEndedLocally(appState.activeOrderId) && appState.activeOrderData?.status === 'searching') {
                     return;
                 }
             }
@@ -6079,13 +6147,67 @@
                     return true;
                 }
                 if (col === 'orders') {
-                    const cleanOrd = sanitizeObjForRtdb({ ...payloadObj, trxId: payloadObj.trxId || id, id, updatedAt: payloadObj.updatedAt || nowTs });
-                    if (!(await writeCanon(`rtdb_orders/${id}`, cleanOrd, 6500))) return false;
-                    const tasks = [rtdbRequest(`orders/${id}`, 'PATCH', cleanOrd, 5000)];
-                    if (cleanOrd.paxId) tasks.push(rtdbRequest(`rtdb_orders_by_pax/${toRtdbSafeKey(cleanOrd.paxId)}/${id}`, 'PATCH', cleanOrd, 4200));
-                    if (cleanOrd.driverId) tasks.push(rtdbRequest(`rtdb_orders_by_driver/${toRtdbSafeKey(cleanOrd.driverId)}/${id}`, 'PATCH', cleanOrd, 4200));
-                    if (cleanOrd.merchantId) tasks.push(rtdbRequest(`rtdb_orders_by_merchant/${toRtdbSafeKey(cleanOrd.merchantId)}/${id}`, 'PATCH', cleanOrd, 4200));
-                    if (cleanOrd.targetDriverId) tasks.push(rtdbRequest(`rtdb_orders_by_target/${toRtdbSafeKey(cleanOrd.targetDriverId)}/${id}`, 'PATCH', cleanOrd, 4200));
+                    const patchObj = sanitizeObjForRtdb({ ...payloadObj, trxId: payloadObj.trxId || id, id, updatedAt: Number(payloadObj.updatedAt || nowTs) || nowTs });
+                    const localBase = getKnownLocalOrderRecord(id);
+                    const needsExistingFetch = !patchObj.paxId || !patchObj.status || Object.prototype.hasOwnProperty.call(patchObj, 'targetDriverId') || !patchObj.driverId || !patchObj.merchantId;
+                    const existingOrd = needsExistingFetch
+                        ? await rtdbFetchNode(`rtdb_orders/${id}`, 3000).catch(() => null)
+                        : null;
+                    const prevBase = {
+                        ...(existingOrd && typeof existingOrd === 'object' ? existingOrd : {}),
+                        ...(localBase && typeof localBase === 'object' ? localBase : {})
+                    };
+                    const prevTargetId = String(existingOrd?.targetDriverId || localBase?.targetDriverId || '').trim();
+                    const prevDriverId = String(existingOrd?.driverId || localBase?.driverId || '').trim();
+                    const prevMerchantId = String(existingOrd?.merchantId || localBase?.merchantId || '').trim();
+                    const prevPaxId = String(existingOrd?.paxId || localBase?.paxId || '').trim();
+                    const fullOrd = sanitizeObjForRtdb({
+                        ...prevBase,
+                        ...patchObj,
+                        trxId: patchObj.trxId || prevBase.trxId || id,
+                        id,
+                        updatedAt: patchObj.updatedAt || nowTs
+                    });
+                    // Guard: jangan menulis stub parsial kosong tanpa status ke rtdb_orders
+                    if (!fullOrd.status) {
+                        return false;
+                    }
+                    if (!(await writeCanon(`rtdb_orders/${id}`, fullOrd, 6500))) return false;
+                    const effPaxId = String(fullOrd.paxId || prevPaxId || '').trim();
+                    const effDriverId = String(fullOrd.driverId || prevDriverId || '').trim();
+                    const effMerchantId = String(fullOrd.merchantId || prevMerchantId || '').trim();
+                    const effTargetId = fullOrd.targetDriverId ? String(fullOrd.targetDriverId).trim() : '';
+                    const isSearchingNow = fullOrd.status === 'searching';
+                    const tasks = [rtdbRequest(`orders/${id}`, 'PATCH', fullOrd, 5000)];
+                    if (effPaxId) {
+                        const pkLow = toRtdbSafeKey(effPaxId);
+                        if (pkLow) tasks.push(rtdbRequest(`rtdb_orders_by_pax/${pkLow}/${id}`, 'PATCH', fullOrd, 4200));
+                        if (effPaxId !== pkLow) tasks.push(rtdbRequest(`rtdb_orders_by_pax/${effPaxId}/${id}`, 'PATCH', fullOrd, 3500));
+                    }
+                    if (effDriverId) {
+                        const dkLow = toRtdbSafeKey(effDriverId);
+                        if (dkLow) tasks.push(rtdbRequest(`rtdb_orders_by_driver/${dkLow}/${id}`, 'PATCH', fullOrd, 4200));
+                    }
+                    if (prevDriverId && prevDriverId !== effDriverId) {
+                        const pdk = toRtdbSafeKey(prevDriverId);
+                        if (pdk) tasks.push(rtdbRequest(`rtdb_orders_by_driver/${pdk}/${id}`, 'PATCH', fullOrd, 3500));
+                    }
+                    if (effMerchantId) {
+                        const mkLow = toRtdbSafeKey(effMerchantId);
+                        if (mkLow) tasks.push(rtdbRequest(`rtdb_orders_by_merchant/${mkLow}/${id}`, 'PATCH', fullOrd, 4200));
+                    }
+                    if (isSearchingNow && effTargetId) {
+                        const tk = toRtdbSafeKey(effTargetId);
+                        if (tk) tasks.push(rtdbRequest(`rtdb_orders_by_target/${tk}/${id}`, 'PATCH', fullOrd, 4200));
+                    }
+                    // Bersihkan antrean target driver lama jika status sudah bukan searching atau target berubah
+                    const targetsToClear = new Set();
+                    if (prevTargetId && (!isSearchingNow || prevTargetId !== effTargetId)) targetsToClear.add(prevTargetId);
+                    if (!isSearchingNow && effTargetId) targetsToClear.add(effTargetId);
+                    targetsToClear.forEach((tid) => {
+                        const tk = toRtdbSafeKey(tid);
+                        if (tk) tasks.push(rtdbRequest(`rtdb_orders_by_target/${tk}/${id}`, 'DELETE', null, 3500));
+                    });
                     tasks.push(rtdbBumpSyncVer('orders'));
                     await Promise.allSettled(tasks);
                     return true;
@@ -6219,11 +6341,24 @@
                             rtdbFetchNode(`${col}/${userId}`, 3800).catch(() => null)
                         ]);
                         if (mirrorDoc && rootDoc && typeof mirrorDoc === 'object' && typeof rootDoc === 'object') {
-                            const mt = Math.max(Number(mirrorDoc.updatedAt || 0), Number(mirrorDoc.isOnlineUpdatedAt || 0));
-                            const rt = Math.max(Number(rootDoc.updatedAt || 0), Number(rootDoc.isOnlineUpdatedAt || 0));
-                            const rootWins = rt > mt;
-                            let merged = rootWins ? { ...mirrorDoc, ...rootDoc } : { ...rootDoc, ...mirrorDoc };
-                            merged = gsPreserveNewerOnlineField(merged, rootWins ? mirrorDoc : rootDoc, true);
+                            const mExpOn = Number(mirrorDoc.isOnlineUpdatedAt || 0);
+                            const rExpOn = Number(rootDoc.isOnlineUpdatedAt || 0);
+                            let merged = { ...rootDoc, ...mirrorDoc };
+                            // Canonical rtdb_users menang kecuali legacy punya isOnlineUpdatedAt eksplisit yg lebih baru
+                            if (rExpOn > 0 && rExpOn > mExpOn && typeof rootDoc.isOnline === 'boolean') {
+                                merged.isOnline = rootDoc.isOnline;
+                                merged.isOnlineUpdatedAt = rExpOn;
+                            }
+                            const mt = Number(mirrorDoc.updatedAt || 0);
+                            const rt = Number(rootDoc.updatedAt || 0);
+                            if (rt > mt) {
+                                merged = { ...mirrorDoc, ...rootDoc };
+                                merged = gsPreserveNewerOnlineField(merged, mirrorDoc, true);
+                                if (mExpOn > 0 && rExpOn === 0 && typeof mirrorDoc.isOnline === 'boolean') {
+                                    merged.isOnline = mirrorDoc.isOnline;
+                                    merged.isOnlineUpdatedAt = mExpOn;
+                                }
+                            }
                             return { ...merged, id: merged.id || userId };
                         }
                         const picked = (mirrorDoc && typeof mirrorDoc === 'object') ? mirrorDoc : ((rootDoc && typeof rootDoc === 'object') ? rootDoc : null);
@@ -6237,18 +6372,81 @@
                         if (c1 && c2) return Number(c2.updatedAt || 0) >= Number(c1.updatedAt || 0) ? c2 : c1;
                         return c1 || c2 || null;
                     };
+                    const reconcileRtdbActiveOrders = async (idxNode, rawKey, arr) => {
+                        if (!Array.isArray(arr) || arr.length === 0) return [];
+                        const activeEntries = arr.filter((o) => o && o.trxId && ['searching', 'accepted', 'arrived'].includes(o.status));
+                        if (activeEntries.length === 0) return arr;
+                        const canonChecks = await Promise.all(
+                            activeEntries.slice(0, 6).map(async (entry) => {
+                                const tid = String(entry.trxId || '').trim();
+                                const [canon, legacy] = await Promise.all([
+                                    rtdbFetchNode(`rtdb_orders/${tid}`, 3000).catch(() => null),
+                                    rtdbFetchNode(`orders/${tid}`, 2800).catch(() => null)
+                                ]);
+                                const best = gsPickNewerRecord(
+                                    canon && typeof canon === 'object' ? { ...canon, trxId: canon.trxId || tid } : null,
+                                    legacy && typeof legacy === 'object' ? { ...legacy, trxId: legacy.trxId || tid } : null,
+                                    true
+                                );
+                                return { tid, entry, best };
+                            })
+                        );
+                        const overrideMap = new Map();
+                        const dropSet = new Set();
+                        canonChecks.forEach(({ tid, entry, best }) => {
+                            if (best && best.status) {
+                                overrideMap.set(tid, best);
+                                if (best.status !== entry.status) {
+                                    // Self-heal zombie index entry agar tidak hidup lagi di siklus berikutnya
+                                    if (idxNode === 'rtdb_orders_by_target' && best.status !== 'searching') {
+                                        rtdbRequest(`${idxNode}/${rawKey}/${tid}`, 'DELETE', null, 3000).catch(() => {});
+                                    } else {
+                                        rtdbRequest(`${idxNode}/${rawKey}/${tid}`, 'PATCH', sanitizeObjForRtdb(best), 3000).catch(() => {});
+                                    }
+                                }
+                            } else if (!best || !best.status) {
+                                // Stub parsial atau orphan tanpa status: jangan bangkitkan sebagai transaksi aktif
+                                const ageMs = Date.now() - Number(entry.updatedAt || entry.createdAt || 0);
+                                if (ageMs > 12000) {
+                                    dropSet.add(tid);
+                                    if (idxNode === 'rtdb_orders_by_target') {
+                                        rtdbRequest(`${idxNode}/${rawKey}/${tid}`, 'DELETE', null, 3000).catch(() => {});
+                                    }
+                                }
+                            }
+                        });
+                        const out = [];
+                        arr.forEach((o) => {
+                            const tid = String(o?.trxId || '').trim();
+                            if (!tid || dropSet.has(tid)) return;
+                            const rep = overrideMap.get(tid);
+                            if (rep) {
+                                out.push(rep);
+                            } else if (!isOrderEndedLocally(tid)) {
+                                out.push(o);
+                            }
+                        });
+                        return out;
+                    };
                     const fetchRtdbOwnedOrders = async () => {
                         const key = toRtdbSafeKey(userId);
                         const idxNode = role === 'driver' ? 'rtdb_orders_by_driver' : (role === 'merchant' ? 'rtdb_orders_by_merchant' : 'rtdb_orders_by_pax');
-                        const raw = await rtdbFetchNode(`${idxNode}/${key}`, 3600).catch(() => null);
-                        const arr = rtdbMapToArray(raw, 'trxId');
-                        return arr.length > 0 ? arr : null;
+                        const rawId = String(userId || '').trim();
+                        const [rawLow, rawExact] = await Promise.all([
+                            rtdbFetchNode(`${idxNode}/${key}`, 3600).catch(() => null),
+                            (rawId && rawId !== key) ? rtdbFetchNode(`${idxNode}/${rawId}`, 3200).catch(() => null) : Promise.resolve(null)
+                        ]);
+                        const mergedArr = gsMergeRecordListByTs(rtdbMapToArray(rawLow, 'trxId'), rtdbMapToArray(rawExact, 'trxId'), 'trxId', true);
+                        const reconciled = await reconcileRtdbActiveOrders(idxNode, key, mergedArr);
+                        return reconciled.length > 0 ? reconciled : null;
                     };
                     const fetchRtdbTargetedOrders = async () => {
                         if (role !== 'driver') return null;
-                        const raw = await rtdbFetchNode(`rtdb_orders_by_target/${toRtdbSafeKey(userId)}`, 3600).catch(() => null);
+                        const key = toRtdbSafeKey(userId);
+                        const raw = await rtdbFetchNode(`rtdb_orders_by_target/${key}`, 3600).catch(() => null);
                         const arr = rtdbMapToArray(raw, 'trxId');
-                        return arr.length > 0 ? arr : null;
+                        const reconciled = await reconcileRtdbActiveOrders('rtdb_orders_by_target', key, arr);
+                        return reconciled.length > 0 ? reconciled : null;
                     };
                     const fsCooling = isFirestoreQuotaCoolingDown();
                     const [rtdbProf, fsProf, fsOwnedOrders, fsTargetedOrders, rtdbOwnedOrders, rtdbTargetedOrders, fsFoodCfg, rtdbFoodCfg, fsUpdCfg, fsOtaCfg, rtdbCallsMap] = await Promise.all([
@@ -6444,8 +6642,9 @@
                     if (role !== 'merchant' && ownedOrdersSnap) {
                         ownedOrdersSnap.forEach((docSnap) => {
                             const o = docSnap.data();
+                            if (!o || !o.trxId || isOrderEndedLocally(o)) return;
                             const finishedFood = role === 'passenger' && isFoodOrderService(o) && Boolean(o.foodBuyerConfirmedAt);
-                            if (o && ['searching', 'accepted', 'arrived'].includes(o.status) && !finishedFood) {
+                            if (['searching', 'accepted', 'arrived'].includes(o.status) && !finishedFood) {
                                 const ts = Number(o.reactivatedByAdminAt || o.offerSentAt || o.createdAt || 0);
                                 const bestTs = liveActiveOrder ? Number(liveActiveOrder.reactivatedByAdminAt || liveActiveOrder.offerSentAt || liveActiveOrder.createdAt || 0) : -1;
                                 if (!liveActiveOrder || ts >= bestTs) {
@@ -6465,29 +6664,40 @@
                             handleMerchantOrdersUpdate(merchOrders);
                         }
                     } else if (liveActiveOrder) {
+                        const changedOrder = appState.activeOrderId !== liveActiveOrder.trxId;
                         appState.activeOrderId = liveActiveOrder.trxId;
                         appState.activeOrderData = liveActiveOrder;
                         if (role === 'passenger' && liveActiveOrder.status === 'searching') {
                             setPaxSearchingBoxVisible(true);
-                            listenPassengerOrders();
+                            if (changedOrder || !unsubOrders || window.__watchedPaxOrderId !== liveActiveOrder.trxId) {
+                                listenPassengerOrders();
+                            }
                             startPassengerOfferWatchdog(liveActiveOrder);
                         } else {
                             setPaxSearchingBoxVisible(false, { force: true });
                             updateActiveDrawerUI(liveActiveOrder);
                             startGlobalActiveChatNotificationListener(liveActiveOrder.trxId);
                             listenIncomingCalls(liveActiveOrder.trxId);
-                            if (role === 'passenger') listenPassengerOrders();
+                            if (role === 'passenger' && (changedOrder || !unsubOrders || window.__watchedPaxOrderId !== liveActiveOrder.trxId)) {
+                                listenPassengerOrders();
+                            }
                         }
                         syncActiveTransactionLockUI();
                     } else if (appState.activeOrderId && role !== 'merchant') {
                         const directOrder = await fetchOrderSnapshotSafe(appState.activeOrderId).catch(() => null);
                         const finishedFoodLocal = role === 'passenger' && directOrder && isFoodOrderService(directOrder) && Boolean(directOrder.foodBuyerConfirmedAt);
-                        if ((directOrder && !['searching', 'accepted', 'arrived'].includes(directOrder.status)) || finishedFoodLocal) {
-                            if (directOrder && role === 'passenger' && isFoodOrderService(directOrder) && directOrder.status === 'completed' && directOrder.foodBuyerConfirmedAt) {
-                                markPersistentSeenEvent(`food-finished-${directOrder.trxId || appState.activeOrderId}`);
+                        if ((directOrder && !['searching', 'accepted', 'arrived'].includes(directOrder.status)) || finishedFoodLocal || isOrderEndedLocally(appState.activeOrderId)) {
+                            const endId = appState.activeOrderId;
+                            if (directOrder && ['cancelled', 'completed', 'no_driver'].includes(directOrder.status)) {
+                                markOrderEndedLocally(endId, directOrder.status);
                             }
+                            if (directOrder && role === 'passenger' && isFoodOrderService(directOrder) && directOrder.status === 'completed' && directOrder.foodBuyerConfirmedAt) {
+                                markPersistentSeenEvent(`food-finished-${directOrder.trxId || endId}`);
+                            }
+                            if (unsubOrders) { unsubOrders(); unsubOrders = null; window.__watchedPaxOrderId = ''; }
                             if (unsubGlobalActiveChat) { unsubGlobalActiveChat(); unsubGlobalActiveChat = null; }
                             if (unsubCalls) { unsubCalls(); unsubCalls = null; }
+                            stopPassengerOfferWatchdog();
                             stopPartnerLiveLocationListener();
                             currentWatchedCallTrxId = null;
                             appState.activeOrderId = null;
@@ -6496,6 +6706,7 @@
                             document.getElementById('active-order-drawer')?.classList.add('hidden');
                             closeModal('modal-active-detail');
                             ['modal-food-driver-found', 'modal-food-qris', 'modal-food-progress'].forEach(id => closeModal(id));
+                            saveSessionState();
                             syncActiveTransactionLockUI();
                         }
                     }
@@ -6505,7 +6716,7 @@
                         let incomingCandidate = null;
                         targetedOrdersSnap.forEach((docSnap) => {
                             const o = docSnap.data();
-                            if (isIncomingOfferFreshAndEligible(o, userId, 60000)) {
+                            if (o && !isOrderEndedLocally(o) && isIncomingOfferFreshAndEligible(o, userId, 60000)) {
                                 incomingCandidate = o;
                             }
                         });
@@ -8976,7 +9187,24 @@
 
                 const rtdbUsersArr = rtdbMapToArray(rtdbUsersDrvRaw, 'id');
                 const rtdbLegacyArr = rtdbMapToArray(rtdbLegacyDrvRaw, 'id');
-                const mergedRtdbDrv = gsMergeRecordListByTs(rtdbUsersArr, rtdbLegacyArr, 'id', true);
+                // Canonical rtdb_users/drivers menjadi acuan utama agar legacy isOnline tanpa isOnlineUpdatedAt tidak menghidupkan driver offline
+                const drvMap = new Map();
+                rtdbLegacyArr.forEach((d) => { if (d && d.id) drvMap.set(String(d.id), d); });
+                rtdbUsersArr.forEach((u) => {
+                    if (!u || !u.id) return;
+                    const id = String(u.id);
+                    const leg = drvMap.get(id);
+                    if (!leg) { drvMap.set(id, u); return; }
+                    const uExp = Number(u.isOnlineUpdatedAt || 0);
+                    const lExp = Number(leg.isOnlineUpdatedAt || 0);
+                    const merged = { ...leg, ...u };
+                    if (lExp > 0 && lExp > uExp && typeof leg.isOnline === 'boolean') {
+                        merged.isOnline = leg.isOnline;
+                        merged.isOnlineUpdatedAt = lExp;
+                    }
+                    drvMap.set(id, merged);
+                });
+                const mergedRtdbDrv = Array.from(drvMap.values());
                 const mergedDriversList = gsMergeRecordListByTs(mergedRtdbDrv, Array.isArray(fsDriversList) ? fsDriversList : [], 'id', true);
 
                 const result = {
@@ -9104,19 +9332,39 @@
                     }
 
                     const existingPaxOrdersPromise = (async () => {
-                        const paxKey = toRtdbSafeKey(appState.userData.id);
+                        const rawPaxId = String(appState.userData.id || '').trim();
+                        const paxKey = toRtdbSafeKey(rawPaxId);
                         const fsCooling = isFirestoreQuotaCoolingDown();
-                        const [rtdbRaw, fsRows] = await Promise.all([
+                        const [rtdbLow, rtdbExact, fsRows] = await Promise.all([
                             rtdbFetchNode(`rtdb_orders_by_pax/${paxKey}`, 3200).catch(() => null),
+                            (rawPaxId && rawPaxId !== paxKey) ? rtdbFetchNode(`rtdb_orders_by_pax/${rawPaxId}`, 2800).catch(() => null) : Promise.resolve(null),
                             fsCooling ? Promise.resolve(null) : raceServerFirestoreQuery(
-                                () => runFirestoreQueryViaRest('orders', 'paxId', 'EQUAL', encodeFirestoreRestValue(appState.userData.id), 15, 3400),
-                                () => db ? getPublicCol('orders').where('paxId', '==', appState.userData.id).limit(15).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
+                                () => runFirestoreQueryViaRest('orders', 'paxId', 'EQUAL', encodeFirestoreRestValue(rawPaxId), 15, 3400),
+                                () => db ? getPublicCol('orders').where('paxId', '==', rawPaxId).limit(15).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
                                 3600
                             ).catch(() => null)
                         ]);
-                        const rtdbArr = rtdbMapToArray(rtdbRaw, 'trxId');
+                        const rtdbArr = gsMergeRecordListByTs(rtdbMapToArray(rtdbLow, 'trxId'), rtdbMapToArray(rtdbExact, 'trxId'), 'trxId', true);
                         const merged = gsMergeRecordListByTs(rtdbArr, Array.isArray(fsRows) ? fsRows : [], 'trxId', true);
-                        return merged.length > 0 ? merged : null;
+                        // Verifikasi order aktif terhadap rtdb_orders kanonik agar zombie di index tidak memblokir order baru
+                        const verified = [];
+                        for (const o of merged) {
+                            if (!o || !o.trxId || isOrderEndedLocally(o)) continue;
+                            if (['searching', 'accepted', 'arrived'].includes(o.status)) {
+                                const canon = await rtdbFetchNode(`rtdb_orders/${o.trxId}`, 2600).catch(() => null);
+                                if (canon && canon.status) {
+                                    if (['searching', 'accepted', 'arrived'].includes(canon.status)) {
+                                        verified.push({ ...o, ...canon, trxId: canon.trxId || o.trxId });
+                                    } else {
+                                        markOrderEndedLocally(o.trxId, canon.status);
+                                        rtdbRequest(`rtdb_orders_by_pax/${paxKey}/${o.trxId}`, 'PATCH', sanitizeObjForRtdb({ ...o, ...canon, trxId: o.trxId }), 2600).catch(() => {});
+                                    }
+                                }
+                            } else {
+                                verified.push(o);
+                            }
+                        }
+                        return verified.length > 0 ? verified : null;
                     })();
 
                     const hasFreshPrefetch = Array.isArray(orderSearchPrefetchState.drivers) &&
@@ -9460,7 +9708,12 @@
                         }, true, 4500);
                     }
                 } else {
-                    await writeOrderDocFast(liveOrder.trxId, { status: 'no_driver', targetDriverId: null }, true, 4500);
+                    await writeOrderDocFast(liveOrder.trxId, {
+                        status: 'no_driver',
+                        targetDriverId: null,
+                        paxId: liveOrder.paxId || null,
+                        ...(liveOrder.merchantId ? { merchantId: liveOrder.merchantId } : {})
+                    }, true, 4500);
                 }
             } finally {
                 advancingOfferInFlight.delete(lockKey);
@@ -9547,7 +9800,7 @@
                     let liveOrder = null;
                     snap.forEach((docSnap) => {
                         const o = { ...(docSnap.data() || {}), trxId: docSnap.data()?.trxId || docSnap.id };
-                        if (['searching', 'accepted', 'arrived'].includes(o.status)) {
+                        if (!isOrderEndedLocally(o) && ['searching', 'accepted', 'arrived'].includes(o.status)) {
                             const ts = Number(o.reactivatedByAdminAt || o.offerSentAt || o.createdAt || 0);
                             const bestTs = liveOrder ? Number(liveOrder.reactivatedByAdminAt || liveOrder.offerSentAt || liveOrder.createdAt || 0) : -1;
                             if (!liveOrder || ts >= bestTs) liveOrder = o;
@@ -9589,10 +9842,11 @@
         const _paxNoDriverLoopGuard = new Map();
 
         function listenPassengerOrders() {
-            if (unsubOrders) { unsubOrders(); unsubOrders = null; }
+            if (unsubOrders) { unsubOrders(); unsubOrders = null; window.__watchedPaxOrderId = ''; }
             if (!db || !appState.activeOrderId) return;
             if (unsubPassengerOrdersWatch) { unsubPassengerOrdersWatch(); unsubPassengerOrdersWatch = null; }
             const watchedOrderId = appState.activeOrderId;
+            window.__watchedPaxOrderId = watchedOrderId;
             unsubOrders = getPublicDoc('orders', watchedOrderId).onSnapshot((snap) => {
                 if (!appState.activeOrderId || appState.activeOrderId !== watchedOrderId) return;
                 if (!snap.exists) {
@@ -9606,6 +9860,7 @@
                         document.getElementById('active-order-drawer').classList.add('hidden');
                         closeModal('modal-active-detail');
                         appState.activeOrderId = null; appState.activeOrderData = null;
+                        window.__watchedPaxOrderId = '';
                         saveSessionState();
                         syncActiveTransactionLockUI();
                         listenPassengerReactivatedOrders();
@@ -9614,6 +9869,9 @@
                 }
                 const orderData = snap.data() || {};
                 const order = { ...orderData, trxId: orderData.trxId || snap.id || watchedOrderId };
+                if (isOrderEndedLocally(order) && ['searching', 'accepted', 'arrived'].includes(order.status)) {
+                    return;
+                }
                 const prevData = appState.activeOrderData;
                 const prevStatus = prevData?.status;
                 const roundTag = order.offerRound ? `-r${order.offerRound}` : '';
@@ -9758,17 +10016,42 @@
 
         window.cancelPassengerSearch = async (btnEl = null) => {
             if (!appState.activeOrderId) return;
-            const cancellingId = appState.activeOrderId;
+            const cancellingId = String(appState.activeOrderId).trim();
+            const curOrder = appState.activeOrderData && typeof appState.activeOrderData === 'object' ? { ...appState.activeOrderData } : null;
+            const cancelNowMs = Date.now();
             await window.withFirebaseButtonLoading(btnEl, async () => {
+                markOrderEndedLocally(cancellingId, 'cancelled');
                 stopPassengerOfferWatchdog();
-                try {
-                    await writeOrderDocFast(cancellingId, { status: 'cancelled', targetDriverId: null }, true, 3500);
-                } catch (e) {}
-                appState.activeOrderId = null; appState.activeOrderData = null;
+                if (unsubOrders) { unsubOrders(); unsubOrders = null; window.__watchedPaxOrderId = ''; }
+                if (unsubGlobalActiveChat) { unsubGlobalActiveChat(); unsubGlobalActiveChat = null; }
+                if (unsubCalls) { unsubCalls(); unsubCalls = null; }
+                stopPartnerLiveLocationListener();
+                currentWatchedCallTrxId = null;
+                appState.activeOrderId = null;
+                appState.activeOrderData = null;
+                setPaxSearchingBoxVisible(false, { force: true });
+                document.getElementById('active-order-drawer')?.classList.add('hidden');
                 saveSessionState();
                 syncActiveTransactionLockUI();
+                const cancelPayload = {
+                    status: 'cancelled',
+                    targetDriverId: null,
+                    cancelledBy: 'passenger',
+                    cancelledAt: cancelNowMs,
+                    updatedAt: cancelNowMs,
+                    paxId: curOrder?.paxId || appState.userData?.id || null,
+                    ...(curOrder?.driverId ? { driverId: curOrder.driverId } : {}),
+                    ...(curOrder?.merchantId ? { merchantId: curOrder.merchantId } : {})
+                };
+                try {
+                    await writeOrderDocFast(cancellingId, cancelPayload, true, 5000);
+                } catch (e) {}
+                // Pastikan index target driver lama juga dibersihkan
+                if (curOrder?.targetDriverId) {
+                    const tk = toRtdbSafeKey(curOrder.targetDriverId);
+                    if (tk) rtdbRequest(`rtdb_orders_by_target/${tk}/${cancellingId}`, 'DELETE', null, 3500).catch(() => {});
+                }
                 listenPassengerReactivatedOrders();
-                setPaxSearchingBoxVisible(false, { force: true });
             }, { fallbackId: 'btn-cancel-search', loadingText: 'Membatalkan...' });
         };
 
@@ -12837,7 +13120,16 @@
             if (!order || order.status !== 'accepted') return;
             showDialog('Batalkan Orderan?', 'Apakah Anda yakin ingin membatalkan orderan ini? Pesanan akan dibatalkan dan ditutup.', 'confirm', async () => {
                 try {
-                    await writeOrderDocFast(order.trxId, { status: 'cancelled', cancelledBy: 'driver', cancelledAt: Date.now() }, true, 5500);
+                    markOrderEndedLocally(order.trxId, 'cancelled');
+                    await writeOrderDocFast(order.trxId, {
+                        status: 'cancelled',
+                        targetDriverId: null,
+                        cancelledBy: 'driver',
+                        cancelledAt: Date.now(),
+                        paxId: order.paxId || null,
+                        driverId: order.driverId || appState.userData?.id || null,
+                        ...(order.merchantId ? { merchantId: order.merchantId } : {})
+                    }, true, 5500);
                     resolvePartnerFcmToken(order, 'pax').then(paxToken => {
                         if (paxToken) {
                             sendNativeFcmPush(
