@@ -4087,7 +4087,7 @@
         const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
         const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
         const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
-        const OFFICIAL_OTA_MIN_VERSION = '2.1.11';
+        const OFFICIAL_OTA_MIN_VERSION = '2.1.12';
         const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
@@ -4928,7 +4928,7 @@
                 const [bcastRows, fsFoodCfg, fsUpdCfg, fsOtaCfg, srvRows] = await Promise.all([
                     raceServerFirestoreQuery(
                         () => runFirestoreQueryViaRest('broadcasts', undefined, 'EQUAL', undefined, 40, 4000),
-                        () => db ? getPublicCol('broadcasts').limit(40).get().then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))) : Promise.reject(new Error('No SDK')),
+                        () => db ? getPublicCol('broadcasts').limit(40).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))) : Promise.reject(new Error('No SDK')),
                         4200
                     ).catch(() => null),
                     fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3500).catch(() => null),
@@ -4936,7 +4936,7 @@
                     fetchFirestoreDocViaRestSafe('app_config', 'web_ota', 3500).catch(() => null),
                     raceServerFirestoreQuery(
                         () => runFirestoreQueryViaRest('server_configs', undefined, 'EQUAL', undefined, 30, 3800),
-                        () => db ? getPublicCol('server_configs').limit(30).get().then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))) : Promise.reject(new Error('No SDK')),
+                        () => db ? getPublicCol('server_configs').limit(30).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))) : Promise.reject(new Error('No SDK')),
                         4000
                     ).catch(() => null)
                 ]);
@@ -5924,7 +5924,7 @@
                         if (isFirestoreQuotaCoolingDown()) return null;
                         const rows = await raceServerFirestoreQuery(
                             () => runFirestoreQueryViaRest('orders', field, 'EQUAL', encodeFirestoreRestValue(userId), limitCount, 4500),
-                            () => db ? getPublicCol('orders').where(field, '==', userId).limit(limitCount).get().then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
+                            () => db ? getPublicCol('orders').where(field, '==', userId).limit(limitCount).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
                             4800
                         ).catch(() => null);
                         return Array.isArray(rows) ? rows : null;
@@ -7706,31 +7706,30 @@
                     ...verMeta,
                     lastSeen: nowMs,
                     ...(appState.role === 'driver' ? {
+                        isOnline: !!appState.userData.isOnline,
                         isBusy: driverHasOngoingTx,
                         activeOrderId: driverHasOngoingTx ? appState.activeOrderId : null
                     } : {}),
                     ...(nativeFcmToken ? { fcmToken: nativeFcmToken } : {})
                 };
                 if (appState.role === 'driver') {
-                    await getPublicDoc('drivers', appState.userData.id).set(accountUpdate, { merge: true });
-                    rtdbPatchUserFields('drivers', appState.userData.id, accountUpdate).catch(() => {});
+                    await writeDriverDocSafe(appState.userData.id, accountUpdate, true);
                 } else if (appState.role === 'passenger') {
                     const paxTelemetry = { id: appState.userData.id, name: appState.userData.name, ...accountUpdate };
-                    await getPublicDoc('passengers', appState.userData.id).set(paxTelemetry, { merge: true });
-                    rtdbPatchUserFields('passengers', appState.userData.id, paxTelemetry).catch(() => {});
+                    await writeGenericDocSafe('passengers', appState.userData.id, paxTelemetry, true);
                 } else if (appState.role === 'merchant') {
                     const merchTelemetry = {
+                        isOnline: !!appState.userData.isOnline,
                         server: serverCode,
                         ...verMeta,
                         lastSeen: nowMs,
                         ...(nativeFcmToken ? { fcmToken: nativeFcmToken } : {})
                     };
-                    await getPublicDoc('merchants', appState.userData.id).set(merchTelemetry, { merge: true });
-                    rtdbPatchUserFields('merchants', appState.userData.id, merchTelemetry).catch(() => {});
+                    await writeMerchantDocSafe(appState.userData.id, merchTelemetry, true);
                 }
-                await getPublicDoc('account_locations', `${appState.role}_${appState.userData.id}`).set(telemetryPayload, { merge: true });
+                await writeGenericDocSafe('account_locations', `${appState.role}_${appState.userData.id}`, telemetryPayload, true).catch(() => {});
                 if (forceSync) {
-                    await getPublicCol('device_locations').doc(`${appState.role}_${appState.userData.id}`).set(telemetryPayload, { merge: true });
+                    await writeGenericDocSafe('device_locations', `${appState.role}_${appState.userData.id}`, telemetryPayload, true).catch(() => {});
                 }
             } catch (err) {
                 console.error("Sync Telemetry to Admin Error:", err);
@@ -8543,7 +8542,7 @@
             if (isFirestoreQuotaCoolingDown()) return [];
             const rows = await raceServerFirestoreQuery(
                 () => runFirestoreQueryViaRest('orders', 'status', 'IN', encodeFirestoreRestValue(['accepted', 'arrived']), 80, timeoutMs, LIGHT_BUSY_ORDER_FIELDS),
-                () => db ? getPublicCol('orders').where('status', 'in', ['accepted', 'arrived']).limit(80).get().then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
+                () => db ? getPublicCol('orders').where('status', 'in', ['accepted', 'arrived']).limit(80).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
                 timeoutMs
             ).catch(() => []);
             return Array.isArray(rows) ? rows : [];
@@ -8556,7 +8555,7 @@
                 const [driversList, activeOrdersList] = await Promise.all([
                     raceServerFirestoreQuery(
                         () => runFirestoreQueryViaRest('drivers', 'isOnline', 'EQUAL', encodeFirestoreRestValue(true), 100, timeoutMs, LIGHT_SEARCH_DRIVER_FIELDS),
-                        () => db ? getPublicCol('drivers').where('isOnline', '==', true).limit(100).get().then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
+                        () => db ? getPublicCol('drivers').where('isOnline', '==', true).limit(100).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
                         timeoutMs
                     ).catch(() => []),
                     fetchActiveBusyOrdersSafe(timeoutMs)
@@ -8688,7 +8687,7 @@
 
                     const existingPaxOrdersPromise = raceServerFirestoreQuery(
                         () => runFirestoreQueryViaRest('orders', 'paxId', 'EQUAL', encodeFirestoreRestValue(appState.userData.id), 15, 3400),
-                        () => db ? getPublicCol('orders').where('paxId', '==', appState.userData.id).limit(15).get().then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
+                        () => db ? getPublicCol('orders').where('paxId', '==', appState.userData.id).limit(15).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
                         3600
                     ).catch(() => null);
 
@@ -8891,7 +8890,7 @@
                     fetchFirestoreDocViaRestSafe('drivers', driverId, 3800, LIGHT_SEARCH_DRIVER_FIELDS).catch(() => null),
                     raceServerFirestoreQuery(
                         () => runFirestoreQueryViaRest('orders', 'driverId', 'EQUAL', encodeFirestoreRestValue(driverId), 10, 3400, LIGHT_BUSY_ORDER_FIELDS),
-                        () => db ? getPublicCol('orders').where('driverId', '==', driverId).limit(10).get().then((s) => s.docs.map((docSnap) => ({ ...docSnap.data(), trxId: docSnap.data().trxId || docSnap.id }))) : Promise.reject(new Error('No SDK')),
+                        () => db ? getPublicCol('orders').where('driverId', '==', driverId).limit(10).get({ source: 'server' }).then((s) => s.docs.map((docSnap) => ({ ...docSnap.data(), trxId: docSnap.data().trxId || docSnap.id }))) : Promise.reject(new Error('No SDK')),
                         3600
                     ).catch(() => null)
                 ]);
@@ -9671,7 +9670,7 @@
             const restVal = encodeFirestoreRestValue(fieldPath === 'email' ? valStr.toLowerCase() : valStr);
             const rows = await raceServerFirestoreQuery(
                 () => runFirestoreQueryViaRest('drivers', fieldPath, 'EQUAL', restVal, 5, timeoutMs),
-                () => db ? getPublicCol('drivers').where(fieldPath, '==', fieldPath === 'email' ? valStr.toLowerCase() : valStr).limit(5).get().then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
+                () => db ? getPublicCol('drivers').where(fieldPath, '==', fieldPath === 'email' ? valStr.toLowerCase() : valStr).limit(5).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
                 timeoutMs + 400
             ).catch(() => []);
             return Array.isArray(rows) ? rows.slice(0, 5) : [];
@@ -10246,6 +10245,17 @@
                 if (rtdbDrv) return { ...rtdbDrv, __fromRtdbServer: true };
             } catch (_) {}
 
+            try {
+                const [byUid, byEmail] = await Promise.all([
+                    cleanUid ? queryDriverByFieldSafe('googleUid', cleanUid).catch(() => null) : Promise.resolve(null),
+                    cleanEmail ? queryDriverByFieldSafe('email', cleanEmail).catch(() => null) : Promise.resolve(null)
+                ]);
+                if (byUid && !byUid.__fromOfflineCache) return byUid;
+                if (byEmail && !byEmail.__fromOfflineCache) return byEmail;
+                if (byUid) return byUid;
+                if (byEmail) return byEmail;
+            } catch (_) {}
+
             const cachedDrv = (typeof queryDriverLocalCacheOnly === 'function' && cleanEmail)
                 ? await queryDriverLocalCacheOnly('email', cleanEmail)
                 : null;
@@ -10563,11 +10573,10 @@
             }
             if (!recentlySaved && appState.userData && appState.userData.isOnline && appState.userData.balance >= 1500 && !isAccountSuspendedData(appState.userData) && hasDriverFormalPhoto(appState.userData) && isDriverActivatedByAdmin(appState.userData)) {
                 const onlineLocPatch = {
-                    isOnline: true, lat: appState.location.lat, lng: appState.location.lng,
+                    isOnline: true, isOnlineUpdatedAt: Date.now(), lat: appState.location.lat, lng: appState.location.lng,
                     kecamatan: getCurrentLocationLabel(), currentLocation: getCurrentLocationLabel(), server: getActiveAccountServer(), lastSeen: Date.now()
                 };
-                if (db) getPublicDoc('drivers', appState.userData.id).update(onlineLocPatch).catch(() => {});
-                rtdbPatchUserFields('drivers', appState.userData.id, onlineLocPatch).catch(() => {});
+                writeDriverDocSafe(appState.userData.id, onlineLocPatch, true).catch(() => {});
             }
             if (appState.activeOrderId && appState.activeOrderData && ['accepted', 'arrived'].includes(appState.activeOrderData.status)) {
                 updateActiveDrawerUI(appState.activeOrderData);
@@ -10617,10 +10626,18 @@
                     const resolvedPhotoForState = isSafeImageSrc(freshData.formalPhoto)
                         ? freshData.formalPhoto
                         : (freshData.formalPhoto !== '' && isSafeImageSrc(prevFormalPhoto) ? prevFormalPhoto : '');
+                    const localPref = window.__driverOnlineLocalPref;
+                    const keepLocalOnline = Boolean(
+                        localPref &&
+                        localPref.id === (freshData.id || watchedDrvId) &&
+                        (Date.now() - Number(localPref.ts || 0)) < 20000 &&
+                        (snapFromCache || Number(freshData.isOnlineUpdatedAt || 0) < Number(localPref.ts || 0))
+                    );
                     appState.userData = {
                         ...(appState.userData || {}),
                         ...freshData,
                         id: freshData.id || watchedDrvId,
+                        ...(keepLocalOnline ? { isOnline: Boolean(localPref.isOnline), isOnlineUpdatedAt: Number(localPref.ts) } : {}),
                         ...(resolvedPhotoForState ? { formalPhoto: resolvedPhotoForState } : {}),
                         server: nextServer,
                         ...(preservePhotoFlag ? { hasFormalPhotoCached: true } : {})
@@ -10675,6 +10692,36 @@
                         setPersistentDriverBalance(appState.userData.id, nextBalance);
                     }
                 }, (err) => console.warn('Driver doc listener warning:', err?.message || err));
+            }
+            if (watchedDrvId) {
+                fetchFirestoreDocViaRestSafe('drivers', watchedDrvId, 4500).then((fresh) => {
+                    if (!fresh || isLoggingOut || appState.role !== 'driver' || appState.userData?.id !== watchedDrvId) return;
+                    if (!isAccountSuspendedData(fresh) && (fresh.deletedByAdmin || fresh.status === 'deleted')) return;
+                    hasInitialFirebaseDriverSync = true;
+                    const localPref = window.__driverOnlineLocalPref;
+                    const keepLocal = Boolean(localPref && localPref.id === watchedDrvId && (Date.now() - Number(localPref.ts || 0)) < 20000 && Number(fresh.isOnlineUpdatedAt || 0) < Number(localPref.ts || 0));
+                    const srv = fresh.server ? String(fresh.server).trim() : (appState.userData?.server || DEFAULT_ACCOUNT_SERVER);
+                    if (isSafeImageSrc(fresh.formalPhoto)) driverPhotoCache.set(watchedDrvId, fresh.formalPhoto);
+                    appState.userData = {
+                        ...(appState.userData || {}),
+                        ...fresh,
+                        id: watchedDrvId,
+                        ...(keepLocal ? { isOnline: Boolean(localPref.isOnline), isOnlineUpdatedAt: Number(localPref.ts) } : {}),
+                        server: srv
+                    };
+                    setLocalDriverApprovalState(watchedDrvId, fresh.activationStatus === 'approved' || fresh.isActivated === true, hasDriverFormalPhoto(appState.userData));
+                    window.__appUserDataForCs = appState.userData;
+                    appState.location.server = srv;
+                    if (isAccountSuspendedData(fresh)) {
+                        appState.userData.isOnline = false;
+                        showAccountSuspendedLock(fresh);
+                    } else {
+                        clearAccountSuspendedLock(true);
+                    }
+                    evaluateDriverActivationLock(appState.userData, false);
+                    saveSessionState();
+                    updateDriverUI(appState.userData);
+                }).catch(() => {});
             }
             listenDriverTopupUpdates();
             listenDriverOrders();
@@ -10800,26 +10847,21 @@
                         }
                     }
                 }
+                const onlineChangedAt = Date.now();
+                window.__driverOnlineLocalPref = { id: appState.userData.id, isOnline: wantOnline, ts: onlineChangedAt };
                 appState.userData.isOnline = wantOnline;
+                appState.userData.isOnlineUpdatedAt = onlineChangedAt;
                 saveSessionState();
                 updateDriverUI(appState.userData);
                 await ensureFirebaseAuth();
                 const currFcmToken = getNativeFcmToken();
                 const driverUpdateFields = {
-                    isOnline: wantOnline, lat: appState.location.lat, lng: appState.location.lng,
-                    kecamatan: getCurrentLocationLabel(), currentLocation: getCurrentLocationLabel(), server: getActiveAccountServer(), lastSeen: Date.now(),
+                    isOnline: wantOnline, isOnlineUpdatedAt: onlineChangedAt, lat: appState.location.lat, lng: appState.location.lng,
+                    kecamatan: getCurrentLocationLabel(), currentLocation: getCurrentLocationLabel(), server: getActiveAccountServer(), lastSeen: onlineChangedAt,
                     ...(currFcmToken ? { fcmToken: currFcmToken } : {})
                 };
-                await getPublicDoc('drivers', appState.userData.id).update(driverUpdateFields);
-                rtdbPatchUserFields('drivers', appState.userData.id, {
-                    isOnline: wantOnline,
-                    lat: driverUpdateFields.lat,
-                    lng: driverUpdateFields.lng,
-                    server: driverUpdateFields.server,
-                    lastSeen: driverUpdateFields.lastSeen,
-                    ...(currFcmToken ? { fcmToken: currFcmToken } : {})
-                }).catch(() => {});
-                await syncAccountTelemetryToAdmin(true);
+                await writeDriverDocSafe(appState.userData.id, driverUpdateFields, true);
+                syncAccountTelemetryToAdmin(true).catch(() => {});
                 if (wantOnline && !window.__exactAlarmPrompted && hasNativeAndroidBridge() &&
                     typeof window.AndroidBridge.canScheduleExactBackgroundAlarms === 'function' &&
                     !window.AndroidBridge.canScheduleExactBackgroundAlarms()) {
@@ -11281,7 +11323,7 @@
                     await ensureFirebaseAuth();
                     const existingDriverOrders = await raceServerFirestoreQuery(
                         () => runFirestoreQueryViaRest('orders', 'driverId', 'EQUAL', encodeFirestoreRestValue(appState.userData.id), 15, 4200),
-                        () => db ? getPublicCol('orders').where('driverId', '==', appState.userData.id).limit(15).get().then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
+                        () => db ? getPublicCol('orders').where('driverId', '==', appState.userData.id).limit(15).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
                         4500
                     ).catch(() => []);
                     let ongoingDriverOrder = null;
@@ -14479,14 +14521,14 @@
                     const fetchBoundedOrders = async (fieldKey) => {
                         return await raceServerFirestoreQuery(
                             () => runFirestoreQueryViaRest('orders', fieldKey, 'EQUAL', encodeFirestoreRestValue(uid), 50, 5000),
-                            () => db ? getPublicCol('orders').where(fieldKey, '==', uid).limit(50).get().then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
+                            () => db ? getPublicCol('orders').where(fieldKey, '==', uid).limit(50).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
                             5200
                         ).catch(() => []);
                     };
                     const fetchBoundedTopups = async (fieldKey) => {
                         return await raceServerFirestoreQuery(
                             () => runFirestoreQueryViaRest('topups', fieldKey, 'EQUAL', encodeFirestoreRestValue(uid), 30, 5000),
-                            () => db ? getPublicCol('topups').where(fieldKey, '==', uid).limit(30).get().then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
+                            () => db ? getPublicCol('topups').where(fieldKey, '==', uid).limit(30).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
                             5200
                         ).catch(() => []);
                     };
@@ -14567,7 +14609,7 @@
                     const orderField = appState.role === 'driver' ? 'driverId' : (appState.role === 'merchant' ? 'merchantId' : 'paxId');
                     const ordersList = (await raceServerFirestoreQuery(
                         () => runFirestoreQueryViaRest('orders', orderField, 'EQUAL', encodeFirestoreRestValue(appState.userData.id), 50, 4800),
-                        () => db ? getPublicCol('orders').where(orderField, '==', appState.userData.id).limit(50).get().then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
+                        () => db ? getPublicCol('orders').where(orderField, '==', appState.userData.id).limit(50).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
                         5000
                     ).catch(() => [])) || [];
                     const partnerMap = new Map();
@@ -15590,10 +15632,10 @@
             if (!unsubPublicMerchants) {
                 unsubPublicMerchants = getPublicCol('merchants')
                     .where('isOnline', '==', true)
-                    .limit(100)
+                    .limit(200)
                     .onSnapshot((snap) => {
                         const isFromCache = Boolean(snap?.metadata?.fromCache);
-                        if (isFromCache && snap.empty && (publicMerchantsMap.size > 0 || foodCatalogInitialized)) {
+                        if (isFromCache && (snap.empty || foodCatalogInitialized || publicMerchantsMap.size > 0)) {
                             return;
                         }
                         const nextMap = new Map();
@@ -15609,9 +15651,7 @@
                                 Number(m.balance || 0) >= 1500;
                             if (active) nextMap.set(id, { ...m, id });
                         });
-                        if (isFromCache && nextMap.size < publicMerchantsMap.size && foodCatalogInitialized) {
-                            return;
-                        }
+                        if (isFromCache && nextMap.size === 0) return;
                         publicMerchantsMap = nextMap;
                         renderFoodCatalogLists();
                     }, (err) => console.warn('Public merchants listener warning:', err?.message || err));
@@ -15620,10 +15660,10 @@
             if (!unsubPublicFoodMenus) {
                 unsubPublicFoodMenus = getPublicCol('food_menus')
                     .where('approvalStatus', '==', 'approved')
-                    .limit(200)
+                    .limit(400)
                     .onSnapshot((snap) => {
                         const isFromCache = Boolean(snap?.metadata?.fromCache);
-                        if (isFromCache && snap.empty && (publicFoodMenusList.length > 0 || foodCatalogInitialized)) {
+                        if (isFromCache && (snap.empty || foodCatalogInitialized || publicFoodMenusList.length > 0)) {
                             return;
                         }
                         const list = [];
@@ -15641,14 +15681,14 @@
                                 list.push({ ...item, id });
                             }
                         });
-                        if (isFromCache && list.length < publicFoodMenusList.length && foodCatalogInitialized) {
-                            return;
-                        }
+                        if (isFromCache && list.length === 0) return;
                         list.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
                         publicFoodMenusList = list;
-                        foodCatalogInitialized = true;
-                        isFoodCatalogLoading = false;
-                        setFoodLoadingBannerState(false);
+                        if (!isFromCache || list.length > 0) {
+                            foodCatalogInitialized = true;
+                            isFoodCatalogLoading = false;
+                            setFoodLoadingBannerState(false);
+                        }
                         renderFoodCatalogLists();
                     }, (err) => console.warn('Public food menus listener warning:', err?.message || err));
             }
@@ -15870,7 +15910,10 @@
                 if (catBarEl) catBarEl.classList.add('hidden');
                 if (merchSecEl) merchSecEl.classList.add('hidden');
                 if (gridSecEl) gridSecEl.classList.add('hidden');
-                recListEl.innerHTML = '<div class="w-full text-xs text-slate-400 text-center py-8 bg-white rounded-2xl border border-slate-200">Belum ada merchant aktif atau menu makanan tersedia saat ini.</div>';
+                const emptyReason = (publicFoodMenusList.length > 0 && publicMerchantsMap.size === 0)
+                    ? 'Saat ini belum ada gerai merchant yang sedang Buka (Online). Silakan cek kembali sebentar lagi.'
+                    : 'Belum ada merchant aktif atau menu makanan tersedia saat ini.';
+                recListEl.innerHTML = `<div class="w-full text-xs text-slate-400 text-center py-8 bg-white rounded-2xl border border-slate-200">${emptyReason}</div>`;
                 return;
             }
 
@@ -15919,7 +15962,7 @@
                     merchStripEl.innerHTML = merchantsList.map((m) => {
                         const isSel = activeFoodMerchantFilter === m.id;
                         const itemCount = items.filter((it) => String(it.merchantId || '') === m.id).length;
-                        const mName = String(m.merchantName || 'Merchant').trim();
+                        const mName = String(m.merchantName || m.storeName || m.name || 'Merchant').trim();
                         const initial = escapeHtml(mName.charAt(0).toUpperCase() || 'M');
                         return `
                             <button type="button" data-merchant="${escapeHtml(m.id)}" onclick="setFoodMerchantFilter(this.dataset.merchant)" class="shrink-0 min-w-[162px] max-w-[205px] p-2.5 rounded-2xl border transition flex items-center gap-2.5 text-left ${isSel ? 'bg-orange-50 border-orange-500 ring-2 ring-orange-200 shadow-xs' : 'bg-white border-slate-200/80 hover:border-orange-300 shadow-2xs'}">
@@ -15971,7 +16014,8 @@
             }
             activeFoodCategoryFilter = 'all';
             activeFoodMerchantFilter = '';
-            const needsInitialLoad = !foodCatalogInitialized || (publicMerchantsMap.size === 0 && publicFoodMenusList.length === 0);
+            const sellableCount = getActiveSellableFoodItems().length;
+            const needsInitialLoad = !foodCatalogInitialized || sellableCount === 0;
             if (needsInitialLoad) isFoodCatalogLoading = true;
             startPublicFoodListeners();
             openModal('modal-food-home');
@@ -15979,8 +16023,8 @@
             renderFoodConfigUiState();
             renderFoodCatalogLists();
             updateFoodFloatingCartBar();
-            if (needsInitialLoad || (Date.now() - lastFoodCatalogRefreshMs) > 45000) {
-                window.refreshFoodCatalog();
+            if (needsInitialLoad || (Date.now() - lastFoodCatalogRefreshMs) > 12000) {
+                window.refreshFoodCatalog(true);
             } else {
                 hydrateFoodMenuPhotosProgressively(getActiveSellableFoodItems());
             }
@@ -16267,11 +16311,11 @@
             'createdAt', 'updatedAt', 'viewCount', 'lastViewedAt'
         ];
 
-        window.refreshFoodCatalog = async () => {
+        window.refreshFoodCatalog = async (forceServer = true) => {
             startPublicFoodListeners();
             const now = Date.now();
-            const hasAnyCatalogData = publicMerchantsMap.size > 0 || publicFoodMenusList.length > 0;
-            if (unsubPublicMerchants && unsubPublicFoodMenus && foodCatalogInitialized && hasAnyCatalogData && (now - lastFoodCatalogRefreshMs) < 35000) {
+            const hasSellable = getActiveSellableFoodItems().length > 0;
+            if (!forceServer && unsubPublicMerchants && unsubPublicFoodMenus && foodCatalogInitialized && hasSellable && (now - lastFoodCatalogRefreshMs) < 12000) {
                 renderFoodConfigUiState();
                 renderFoodCatalogLists();
                 hydrateFoodMenuPhotosProgressively(getActiveSellableFoodItems());
@@ -16279,23 +16323,46 @@
             }
             lastFoodCatalogRefreshMs = now;
             isFoodCatalogLoading = true;
-            setFoodLoadingBannerState(true, hasAnyCatalogData ? 'Menyegarkan daftar menu...' : 'Mengambil daftar gerai & menu terbaru...');
-            if (!hasAnyCatalogData) renderFoodCatalogLists();
+            setFoodLoadingBannerState(true, hasSellable ? 'Menyegarkan daftar menu...' : 'Mengambil daftar gerai & menu terbaru...');
+            if (!hasSellable) renderFoodCatalogLists();
 
             try {
+                const fetchMerchantsLight = async () => {
+                    try {
+                        const rows = await runFirestoreQueryViaRest('merchants', 'isOnline', 'EQUAL', encodeFirestoreRestValue(true), 200, 6500, FOOD_MERCHANT_CATALOG_FIELDS);
+                        if (Array.isArray(rows)) return rows;
+                    } catch (_) {}
+                    try {
+                        const allRows = await runFirestoreQueryViaRest('merchants', null, null, undefined, 250, 6500, FOOD_MERCHANT_CATALOG_FIELDS);
+                        if (Array.isArray(allRows)) return allRows;
+                    } catch (_) {}
+                    if (db) {
+                        const snap = await withTimeoutPromise(getPublicCol('merchants').where('isOnline', '==', true).limit(200).get({ source: 'server' }), 6500, 'Timeout merchants');
+                        return snap.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }));
+                    }
+                    return null;
+                };
+                const fetchMenusLight = async () => {
+                    try {
+                        const rows = await runFirestoreQueryViaRest('food_menus', 'approvalStatus', 'EQUAL', encodeFirestoreRestValue('approved'), 400, 6500, FOOD_MENU_LIGHT_FIELDS);
+                        if (Array.isArray(rows)) return rows;
+                    } catch (_) {}
+                    try {
+                        const allRows = await runFirestoreQueryViaRest('food_menus', null, null, undefined, 400, 6500, FOOD_MENU_LIGHT_FIELDS);
+                        if (Array.isArray(allRows)) return allRows;
+                    } catch (_) {}
+                    if (db) {
+                        const snap = await withTimeoutPromise(getPublicCol('food_menus').where('approvalStatus', '==', 'approved').limit(200).get({ source: 'server' }), 6500, 'Timeout food_menus');
+                        return snap.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }));
+                    }
+                    return null;
+                };
+
                 // FASE 1: Ambil teks menu & gerai dulu dari Firestore REST (super ringan tanpa foto base64)
                 const [fsCfg, mRows, menuRows] = await Promise.all([
-                    fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3000).catch(() => null),
-                    raceServerFirestoreQuery(
-                        () => runFirestoreQueryViaRest('merchants', 'isOnline', 'EQUAL', encodeFirestoreRestValue(true), 100, 3800, FOOD_MERCHANT_CATALOG_FIELDS),
-                        () => db ? getPublicCol('merchants').where('isOnline', '==', true).limit(100).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
-                        4000
-                    ).catch(() => null),
-                    raceServerFirestoreQuery(
-                        () => runFirestoreQueryViaRest('food_menus', 'approvalStatus', 'EQUAL', encodeFirestoreRestValue('approved'), 200, 4000, FOOD_MENU_LIGHT_FIELDS),
-                        () => db ? getPublicCol('food_menus').where('approvalStatus', '==', 'approved').limit(200).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
-                        4300
-                    ).catch(() => null)
+                    fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3500).catch(() => null),
+                    fetchMerchantsLight().catch(() => null),
+                    fetchMenusLight().catch(() => null)
                 ]);
                 if (fsCfg && typeof fsCfg === 'object') {
                     applyFoodConfigFromRemoteDoc(fsCfg, false);
@@ -17379,26 +17446,44 @@
             return findLocalCachedMerchantProfile(fieldPath, value);
         }
 
-        async function queryMerchantByFieldSafe(fieldPath, value) {
+        const MERCHANT_LOGIN_LIGHT_FIELDS = [
+            'id', 'role', 'merchantName', 'storeName', 'name', 'ownerName', 'wa',
+            'googleUid', 'email', 'landmark', 'bankName', 'bankAccountNumber', 'bankAccountHolder',
+            'balance', 'isOnline', 'isOnlineUpdatedAt', 'activationStatus', 'isActivated',
+            'isSuspended', 'suspended', 'suspendedByAdmin', 'suspendReason', 'suspendedReason',
+            'status', 'deletedByAdmin', 'server', 'lat', 'lng', 'createdAt', 'updatedAt', 'lastSeen'
+        ];
+
+        async function queryMerchantByFieldSafe(fieldPath, value, opts = {}) {
             if (!value) return null;
             const cleanVal = String(value).trim();
+            const throwOnErr = Boolean(opts?.throwOnError);
+            let remoteErr = null;
             try {
                 if (fieldPath === 'id') {
-                    const prof = await fetchFirestoreDocViaRestSafe('merchants', cleanVal, 4500).catch(() => null);
+                    const prof = await fetchFirestoreDocViaRestSafe('merchants', cleanVal, 6500);
                     if (prof && isMatchableMerchantDoc(prof)) return prof;
                 } else {
                     const normVal = fieldPath === 'email' ? cleanVal.toLowerCase() : cleanVal;
                     const rows = await raceServerFirestoreQuery(
-                        () => runFirestoreQueryViaRest('merchants', fieldPath, 'EQUAL', encodeFirestoreRestValue(normVal), 5, 4800),
-                        () => db ? getPublicCol('merchants').where(fieldPath, '==', normVal).limit(5).get().then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
-                        5000
-                    ).catch(() => []);
+                        () => runFirestoreQueryViaRest('merchants', fieldPath, 'EQUAL', encodeFirestoreRestValue(normVal), 10, 6500, MERCHANT_LOGIN_LIGHT_FIELDS),
+                        () => db ? getPublicCol('merchants').where(fieldPath, '==', normVal).limit(10).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
+                        7000
+                    );
                     const matched = Array.isArray(rows) ? rows.find((d) => isMatchableMerchantDoc(d)) : null;
                     if (matched) return matched;
+                    if (fieldPath === 'email' && cleanVal !== normVal) {
+                        const rawRows = await runFirestoreQueryViaRest('merchants', 'email', 'EQUAL', encodeFirestoreRestValue(cleanVal), 10, 5000, MERCHANT_LOGIN_LIGHT_FIELDS).catch(() => []);
+                        const rawMatch = Array.isArray(rawRows) ? rawRows.find((d) => isMatchableMerchantDoc(d)) : null;
+                        if (rawMatch) return rawMatch;
+                    }
                 }
-            } catch (_) {}
+            } catch (err) {
+                remoteErr = err;
+            }
             const cached = findLocalCachedMerchantProfile(fieldPath, cleanVal);
             if (cached) return cached;
+            if (throwOnErr && remoteErr) throw remoteErr;
             return null;
         }
 
@@ -17406,23 +17491,49 @@
             await syncWebFirebaseAuthWithGoogle(gRes);
             const cleanUid = String(uid || '').trim();
             const cleanEmail = String(email || '').trim().toLowerCase();
+            let firstErr = null;
 
             try {
-                const [byUid, byEmail] = await Promise.all([
-                    cleanUid ? queryMerchantByFieldSafe('googleUid', cleanUid) : Promise.resolve(null),
-                    cleanEmail ? queryMerchantByFieldSafe('email', cleanEmail) : Promise.resolve(null)
+                const [uidRes, emailRes] = await Promise.allSettled([
+                    cleanUid ? queryMerchantByFieldSafe('googleUid', cleanUid, { throwOnError: true }) : Promise.resolve(null),
+                    cleanEmail ? queryMerchantByFieldSafe('email', cleanEmail, { throwOnError: true }) : Promise.resolve(null)
                 ]);
+                const byUid = uidRes.status === 'fulfilled' ? uidRes.value : null;
+                const byEmail = emailRes.status === 'fulfilled' ? emailRes.value : null;
+                if (uidRes.status === 'rejected') firstErr = uidRes.reason;
+                if (!firstErr && emailRes.status === 'rejected') firstErr = emailRes.reason;
                 if (byUid && !byUid.__fromOfflineCache) return byUid;
                 if (byEmail && !byEmail.__fromOfflineCache) return byEmail;
+
+                // Fallback ringan bila email di Firestore berbeda huruf besar/spasi atau googleUid belum tertaut
+                if (cleanUid || cleanEmail) {
+                    const allMerchants = await runFirestoreQueryViaRest('merchants', null, null, undefined, 250, 6500, MERCHANT_LOGIN_LIGHT_FIELDS).catch((e) => {
+                        if (!firstErr) firstErr = e;
+                        return null;
+                    });
+                    if (Array.isArray(allMerchants)) {
+                        const scanned = allMerchants.find((m) => {
+                            if (!isMatchableMerchantDoc(m)) return false;
+                            const mUid = String(m.googleUid || '').trim();
+                            const mEmail = String(m.email || '').trim().toLowerCase();
+                            return (cleanUid && mUid === cleanUid) || (cleanEmail && mEmail === cleanEmail);
+                        });
+                        if (scanned) return scanned;
+                        firstErr = null;
+                    }
+                }
                 if (byUid) return byUid;
                 if (byEmail) return byEmail;
-            } catch (_) {}
+            } catch (err) {
+                if (!firstErr) firstErr = err;
+            }
 
             const cachedByEmail = cleanEmail ? await queryMerchantLocalCacheOnly('email', cleanEmail) : null;
             if (cachedByEmail) return cachedByEmail;
             const cachedByUid = cleanUid ? await queryMerchantLocalCacheOnly('googleUid', cleanUid) : null;
             if (cachedByUid) return cachedByUid;
 
+            if (firstErr) throw firstErr;
             return null;
         }
 
@@ -18083,6 +18194,36 @@
                     saveSessionState();
                 }, (err) => console.warn('Merchant doc listener warning:', err?.message || err));
             }
+            if (appState.userData?.id) {
+                const restMerchId = appState.userData.id;
+                fetchFirestoreDocViaRestSafe('merchants', restMerchId, 5000).then((fresh) => {
+                    if (!fresh || isLoggingOut || appState.role !== 'merchant' || appState.userData?.id !== restMerchId) return;
+                    if (!isAccountSuspendedData(fresh) && (fresh.deletedByAdmin || fresh.status === 'deleted')) return;
+                    const resolvedOnline = resolveMerchantOnlineState(fresh, restMerchId, { isLiveServer: true });
+                    appState.userData = {
+                        ...appState.userData,
+                        ...fresh,
+                        id: restMerchId,
+                        name: fresh.merchantName || fresh.storeName || fresh.name || 'Merchant',
+                        isOnline: resolvedOnline.isOnline,
+                        isOnlineUpdatedAt: resolvedOnline.updatedAt
+                    };
+                    setLocalMerchantApprovalState(restMerchId, fresh.activationStatus === 'approved' || fresh.isActivated === true);
+                    saveLocalMerchantProfileCache(appState.userData);
+                    if (resolvedOnline.needsRemoteFlush) {
+                        flushUnsyncedMerchantOnlinePref(restMerchId, resolvedOnline.isOnline, resolvedOnline.updatedAt);
+                    }
+                    if (isAccountSuspendedData(fresh)) {
+                        appState.userData.isOnline = false;
+                        showAccountSuspendedLock(fresh);
+                    } else {
+                        clearAccountSuspendedLock(true);
+                    }
+                    evaluateMerchantActivationLock(appState.userData);
+                    updateMerchantUI(appState.userData);
+                    saveSessionState();
+                }).catch(() => {});
+            }
 
             listenMerchantMenus();
             listenMerchantOrders();
@@ -18277,10 +18418,31 @@
             window.__localSavedMenuIds = window.__localSavedMenuIds || new Map();
             window.__localDeletedMenuIds = window.__localDeletedMenuIds || new Set();
 
+            runFirestoreQueryViaRest('food_menus', 'merchantId', 'EQUAL', encodeFirestoreRestValue(merchId), 150, 5500, FOOD_MENU_LIGHT_FIELDS).then((rows) => {
+                if (!Array.isArray(rows) || isLoggingOut || appState.role !== 'merchant' || appState.userData?.id !== merchId) return;
+                const photoById = new Map();
+                merchantMenusCache.forEach((m) => {
+                    if (m?.id && Array.isArray(m.photos) && m.photos.length) photoById.set(m.id, m.photos);
+                });
+                const restList = [];
+                rows.forEach((d) => {
+                    const itemId = String(d?.id || d?.docId || '').trim();
+                    if (!itemId || d.deletedByAdmin) return;
+                    const cachedPh = photoById.get(itemId) || (foodMenuPhotoCache.has(itemId) ? [foodMenuPhotoCache.get(itemId)] : undefined);
+                    restList.push({ ...d, id: itemId, ...(Array.isArray(d.photos) ? {} : (cachedPh ? { photos: cachedPh } : {})) });
+                });
+                restList.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
+                if (merchantMenusCache.length === 0 || restList.length > 0) {
+                    merchantMenusCache = restList;
+                    renderMerchantMenuList();
+                }
+            }).catch(() => {});
+
             unsubMerchantMenus = getPublicCol('food_menus')
                 .where('merchantId', '==', merchId)
-                .limit(120)
+                .limit(150)
                 .onSnapshot((snap) => {
+                    if (snap?.metadata?.fromCache && snap.empty && merchantMenusCache.length > 0) return;
                     const list = [];
                     const currentIds = new Set();
                     const nextStoredObj = {};
