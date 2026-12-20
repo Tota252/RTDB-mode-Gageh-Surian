@@ -5108,7 +5108,7 @@
         let inFlightFastSyncPromise = null;
 
         const LIGHT_DRIVER_SYNC_FIELDS = [
-            'id', 'name', 'wa', 'plat', 'vehicle', 'server', 'balance', 'isOnline', 'isBusy', 'activeOrderId',
+            'id', 'name', 'wa', 'plat', 'vehicle', 'server', 'balance', 'isOnline', 'isOnlineUpdatedAt', 'updatedAt', 'isBusy', 'activeOrderId',
             'lat', 'lng', 'locUpdatedAt', 'lastSeen', 'activationStatus', 'isActivated', 'isSuspended',
             'status', 'deletedByAdmin', 'suspendReason', 'suspendedAt', 'hasFormalPhotoCached', 'fcmToken'
         ];
@@ -5885,7 +5885,7 @@
             if (isLoggingOut || !appState.role || !appState.userData?.id) return;
             const now = Date.now();
             if (!force && inFlightFastSyncPromise) return inFlightFastSyncPromise;
-            if (!force && (now - lastFastSyncMs) < 12000) return;
+            if (!force && (now - lastFastSyncMs) < 5500) return;
             lastFastSyncMs = now;
             inFlightFastSyncPromise = (async () => {
                 try {
@@ -5987,6 +5987,20 @@
                             window.__appUserDataForCs = appState.userData;
                             if (role === 'driver') {
                                 if (isLiveServerProfile) {
+                                    const localPref = window.__driverOnlineLocalPref;
+                                    const serverOnlineTs = Math.max(Number(d.isOnlineUpdatedAt || 0), Number(d.updatedAt || 0));
+                                    const keepLocalOnline = Boolean(
+                                        localPref &&
+                                        localPref.id === (d.id || userId) &&
+                                        (Date.now() - Number(localPref.ts || 0)) < 8000 &&
+                                        serverOnlineTs < Number(localPref.ts || 0)
+                                    );
+                                    if (keepLocalOnline) {
+                                        mergedProf.isOnline = Boolean(localPref.isOnline);
+                                        mergedProf.isOnlineUpdatedAt = Number(localPref.ts);
+                                    } else if (localPref && localPref.id === (d.id || userId)) {
+                                        window.__driverOnlineLocalPref = null;
+                                    }
                                     hasInitialFirebaseDriverSync = true;
                                     setLocalDriverApprovalState(
                                         d.id,
@@ -6004,8 +6018,8 @@
                                 }
                             } else if (role === 'merchant') {
                                 const merchId = d.id || userId;
-                                const prevApproved = Boolean(localAct?.approved) || isMerchantActivatedByAdmin(appState.userData);
-                                const nextApproved = d.activationStatus === 'approved' || d.isActivated === true;
+                                const prevApproved = isMerchantActivatedByAdmin(appState.userData);
+                                const nextApproved = d.activationStatus === 'approved' || d.isActivated === true || d.activationStatus === 'active';
                                 const prevBal = Number(lastKnownMerchantBalance ?? appState.userData?.balance ?? 0);
                                 const nextBal = Number(d.balance ?? prevBal);
                                 if (isLiveServerProfile) {
@@ -6186,55 +6200,26 @@
         }
 
         function startRtdbLiveSyncLoop() {
-            if (RTDB_DISABLED) return;
             if (rtdbLiveSyncTimer) return;
             rtdbLiveSyncTimer = setInterval(async () => {
-                if (isLoggingOut || !appState.role || !appState.userData?.id) return;
-                if (document.visibilityState !== 'visible') return;
-                if (!cachedRtdbBaseUrl) return;
+                if (isLoggingOut || document.visibilityState !== 'visible') return;
+                if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
                 rtdbLiveSyncTick++;
-                const userId = appState.userData.id;
                 try {
-                    // 1. Panggilan masuk universal untuk Penumpang, Driver, & Merchant (setiap 3 detik)
-                    const userCalls = await rtdbFetchNode(`rtdb_calls_by_user/${userId}`, 2600).catch(() => null);
-                    if (userCalls && typeof userCalls === 'object' && typeof handleIncomingCallSnapshotData === 'function') {
-                        const ringing = rtdbMapToArray(userCalls, 'trxId').find((c) => c && c.status === 'ringing' && c.receiverId === userId);
-                        if (ringing && (!currentCallRole || activeCallDocId !== ringing.trxId)) {
-                            const fullCall = await rtdbFetchNode(`rtdb_calls/${ringing.trxId}`, 2600).catch(() => null);
-                            await handleIncomingCallSnapshotData(ringing.trxId, fullCall || ringing);
+                    const foodModal = document.getElementById('modal-food-home');
+                    const isFoodOpen = Boolean(foodModal && !foodModal.classList.contains('hidden'));
+                    if (isFoodOpen && typeof window.refreshFoodCatalog === 'function') {
+                        const needsFood = !foodCatalogInitialized || getActiveSellableFoodItems().length === 0 || (Date.now() - Number(lastFoodCatalogRefreshMs || 0)) > 7500;
+                        if (needsFood && !isFoodCatalogLoading) {
+                            void window.refreshFoodCatalog(true);
                         }
                     }
-
-                    // 2. Config / Blokir APK / Maintenance tiap ~15 detik via RTDB (hemat read Firestore)
-                    if (rtdbLiveSyncTick % 5 === 0) {
-                        const [cfgMap, srvMap] = await Promise.all([
-                            rtdbFetchNode('rtdb_app_config', 2600).catch(() => null),
-                            rtdbFetchNode('rtdb_server_configs', 2600).catch(() => null)
-                        ]);
-                        let touched = false;
-                        if (cfgMap && typeof cfgMap === 'object') {
-                            Object.entries(cfgMap).forEach(([k, v]) => {
-                                if (v && typeof v === 'object') {
-                                    globalConfigUpdateDocs[`app_config:${k}`] = v;
-                                    touched = true;
-                                }
-                            });
-                            if (cfgMap.food_config && typeof applyFoodConfigFromRemoteDoc === 'function') {
-                                applyFoodConfigFromRemoteDoc(cfgMap.food_config);
-                            }
-                        }
-                        if (srvMap && typeof srvMap === 'object') {
-                            Object.entries(srvMap).forEach(([k, v]) => {
-                                if (v && typeof v === 'object') {
-                                    globalConfigUpdateDocs[`server_configs:${k}`] = v;
-                                    touched = true;
-                                }
-                            });
-                        }
-                        if (touched) evaluateAdminUpdateState();
+                    if (!appState.role || !appState.userData?.id) return;
+                    if (!isFirestoreQuotaCoolingDown()) {
+                        void fastSyncStateFromFirebase(false);
                     }
                 } catch (_) {}
-            }, 3000);
+            }, 6000);
         }
 
         window.onAndroidAppReopened = async function() {
@@ -8378,14 +8363,13 @@
                 saveSessionState();
                 refreshNativeFcmToken();
                 rtdbMirrorGenericDoc('passengers', paxId, paxRecord).catch(() => {});
-                if (db) {
-                    await Promise.race([
-                        ensureFirebaseAuth()
-                            .then(() => getPublicDoc('passengers', paxId).set(paxRecord, { merge: true }))
-                            .then(() => syncAccountTelemetryToAdmin(true)),
-                        new Promise(r => setTimeout(r, 6500))
-                    ]).catch(() => {});
-                }
+                await Promise.race([
+                    ensureFirebaseAuth()
+                        .catch(() => null)
+                        .then(() => writeGenericDocSafe('passengers', paxId, paxRecord, true))
+                        .then(() => syncAccountTelemetryToAdmin(true).catch(() => {})),
+                    new Promise(r => setTimeout(r, 7000))
+                ]).catch(() => {});
                 closeModal('modal-passenger-auth');
                 enterPassengerDashboard(false);
             }, { fallbackId: 'btn-login-passenger', loadingText: 'Menghubungkan Server...' });
@@ -8421,7 +8405,17 @@
                     clearAccountSuspendedLock(true);
                 }
                 evaluateAdminUpdateState();
-            }, (err) => console.error("Listener Passenger Error:", err));
+            }, (err) => {
+                console.warn("Listener Passenger Error:", err?.message || err);
+                try { if (unsubPassengerDoc) { unsubPassengerDoc(); unsubPassengerDoc = null; } } catch (_) {}
+                if (!isLoggingOut && appState.role === 'passenger' && appState.userData?.id) {
+                    setTimeout(() => {
+                        if (!isLoggingOut && appState.role === 'passenger' && !unsubPassengerDoc) {
+                            listenPassengerDocDeletion();
+                        }
+                    }, 3500);
+                }
+            });
         }
 
         function enterPassengerDashboard(showLocationAlert = false, fromCacheRestore = false) {
@@ -9663,7 +9657,6 @@
         }
 
         async function writeDriverDocSafe(driverId, payloadObj, isMerge = false) {
-            const timeoutMs = 8000;
             const rtdbPayload = { ...payloadObj };
             delete rtdbPayload.balance;
             delete rtdbPayload.__allowRtdbBalanceWrite;
@@ -9672,6 +9665,8 @@
             Object.keys(payloadObj).forEach((k) => {
                 if (payloadObj[k] !== undefined) fields[k] = encodeFirestoreRestValue(payloadObj[k]);
             });
+            const bodyStr = JSON.stringify({ fields });
+            const timeoutMs = bodyStr.length > 45000 ? 15000 : 7000;
             const masks = isMerge
                 ? Object.keys(fields).map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&')
                 : '';
@@ -9686,8 +9681,9 @@
                     const resp = await fetch(url, {
                         method: 'PATCH',
                         headers,
-                        body: JSON.stringify({ fields }),
-                        signal: controller.signal
+                        body: bodyStr,
+                        signal: controller.signal,
+                        cache: 'no-store'
                     });
                     if (resp.status === 429) {
                         markFirestoreQuotaExceeded();
@@ -9717,6 +9713,21 @@
                     await doPatch(false);
                     rtdbMirrorGenericDoc('drivers', driverId, rtdbPayload).catch(() => {});
                     return;
+                }
+                if (!isFirestoreQuotaError(err) && (!err?.httpStatus || err.httpStatus >= 500 || err.isAbort)) {
+                    try {
+                        await doPatch(false);
+                        rtdbMirrorGenericDoc('drivers', driverId, rtdbPayload).catch(() => {});
+                        return;
+                    } catch (_) {}
+                    if (db) {
+                        await withTimeoutPromise(
+                            getPublicDoc('drivers', driverId).set(payloadObj, { merge: Boolean(isMerge) }),
+                            timeoutMs,
+                            'Koneksi Firestore timeout'
+                        );
+                        return;
+                    }
                 }
                 throw err;
             }
@@ -10612,12 +10623,16 @@
                         ? freshData.formalPhoto
                         : (freshData.formalPhoto !== '' && isSafeImageSrc(prevFormalPhoto) ? prevFormalPhoto : '');
                     const localPref = window.__driverOnlineLocalPref;
+                    const serverOnlineTs = Math.max(Number(freshData.isOnlineUpdatedAt || 0), Number(freshData.updatedAt || 0));
                     const keepLocalOnline = Boolean(
                         localPref &&
                         localPref.id === (freshData.id || watchedDrvId) &&
-                        (Date.now() - Number(localPref.ts || 0)) < 20000 &&
-                        (snapFromCache || Number(freshData.isOnlineUpdatedAt || 0) < Number(localPref.ts || 0))
+                        (Date.now() - Number(localPref.ts || 0)) < 8000 &&
+                        (snapFromCache || serverOnlineTs < Number(localPref.ts || 0))
                     );
+                    if (!snapFromCache && !keepLocalOnline && localPref && localPref.id === (freshData.id || watchedDrvId)) {
+                        window.__driverOnlineLocalPref = null;
+                    }
                     appState.userData = {
                         ...(appState.userData || {}),
                         ...freshData,
@@ -10676,7 +10691,17 @@
                     } else if (nextBalance !== knownPrev) {
                         setPersistentDriverBalance(appState.userData.id, nextBalance);
                     }
-                }, (err) => console.warn('Driver doc listener warning:', err?.message || err));
+                }, (err) => {
+                    console.warn('Driver doc listener warning:', err?.message || err);
+                    try { if (unsubDriverDoc) { unsubDriverDoc(); unsubDriverDoc = null; } } catch (_) {}
+                    if (!isLoggingOut && appState.role === 'driver' && appState.userData?.id === watchedDrvId) {
+                        setTimeout(() => {
+                            if (!isLoggingOut && appState.role === 'driver' && appState.userData?.id === watchedDrvId && !unsubDriverDoc) {
+                                void fastSyncStateFromFirebase(true);
+                            }
+                        }, 3500);
+                    }
+                });
             }
             if (watchedDrvId) {
                 fetchFirestoreDocViaRestSafe('drivers', watchedDrvId, 4500).then((fresh) => {
@@ -10684,7 +10709,9 @@
                     if (!isAccountSuspendedData(fresh) && (fresh.deletedByAdmin || fresh.status === 'deleted')) return;
                     hasInitialFirebaseDriverSync = true;
                     const localPref = window.__driverOnlineLocalPref;
-                    const keepLocal = Boolean(localPref && localPref.id === watchedDrvId && (Date.now() - Number(localPref.ts || 0)) < 20000 && Number(fresh.isOnlineUpdatedAt || 0) < Number(localPref.ts || 0));
+                    const serverOnlineTs = Math.max(Number(fresh.isOnlineUpdatedAt || 0), Number(fresh.updatedAt || 0));
+                    const keepLocal = Boolean(localPref && localPref.id === watchedDrvId && (Date.now() - Number(localPref.ts || 0)) < 8000 && serverOnlineTs < Number(localPref.ts || 0));
+                    if (!keepLocal && localPref && localPref.id === watchedDrvId) window.__driverOnlineLocalPref = null;
                     const srv = fresh.server ? String(fresh.server).trim() : (appState.userData?.server || DEFAULT_ACCOUNT_SERVER);
                     if (isSafeImageSrc(fresh.formalPhoto)) driverPhotoCache.set(watchedDrvId, fresh.formalPhoto);
                     appState.userData = {
@@ -15274,13 +15301,14 @@
         };
 
         async function writeGenericDocSafe(colName, docId, payloadObj, isMerge = false) {
-            const timeoutMs = 8000;
             const shouldMirrorRtdb = ['drivers', 'merchants', 'passengers', 'app_config', 'server_configs', 'broadcasts', 'status_notifications'].includes(String(colName || '').trim());
 
             const fields = {};
             Object.keys(payloadObj).forEach((k) => {
                 if (payloadObj[k] !== undefined) fields[k] = encodeFirestoreRestValue(payloadObj[k]);
             });
+            const bodyStr = JSON.stringify({ fields });
+            const timeoutMs = bodyStr.length > 45000 ? 15000 : 7000;
             const masks = isMerge
                 ? Object.keys(fields).map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&')
                 : '';
@@ -15295,8 +15323,9 @@
                     const resp = await fetch(url, {
                         method: 'PATCH',
                         headers,
-                        body: JSON.stringify({ fields }),
-                        signal: controller.signal
+                        body: bodyStr,
+                        signal: controller.signal,
+                        cache: 'no-store'
                     });
                     if (resp.status === 429) {
                         markFirestoreQuotaExceeded();
@@ -15328,6 +15357,21 @@
                     const ok = await doPatch(false);
                     if (shouldMirrorRtdb) rtdbMirrorGenericDoc(colName, docId, payloadObj).catch(() => {});
                     return ok;
+                }
+                if (!isFirestoreQuotaError(err) && (!err?.httpStatus || err.httpStatus >= 500 || err.isAbort)) {
+                    try {
+                        const ok = await doPatch(false);
+                        if (shouldMirrorRtdb) rtdbMirrorGenericDoc(colName, docId, payloadObj).catch(() => {});
+                        return ok;
+                    } catch (_) {}
+                    if (db) {
+                        await withTimeoutPromise(
+                            getPublicDoc(colName, docId).set(payloadObj, { merge: Boolean(isMerge) }),
+                            timeoutMs,
+                            'Koneksi Firestore timeout'
+                        );
+                        return true;
+                    }
                 }
                 throw err;
             }
@@ -15581,6 +15625,19 @@
             await Promise.allSettled(workers);
         }
 
+        function isMerchantActiveForFoodCatalog(m) {
+            if (!m || typeof m !== 'object') return false;
+            const approved = m.activationStatus === 'approved' || m.activationStatus === 'active' || m.isActivated === true;
+            const isOnline = m.isOnline === true || m.isOnline === 'true';
+            return approved && !m.deletedByAdmin && m.status !== 'deleted' && !isAccountSuspendedData(m) && isOnline && Number(m.balance || 0) >= 1500;
+        }
+
+        function isMenuSellableForFoodCatalog(item) {
+            if (!item || typeof item !== 'object') return false;
+            const stockVal = item.stock === undefined || item.stock === null || item.stock === '' ? 1 : Number(item.stock);
+            return item.approvalStatus === 'approved' && item.isAvailable !== false && stockVal > 0 && !item.deletedByAdmin && item.status !== 'deleted';
+        }
+
         function startPublicFoodConfigListener() {
             if (globalConfigUpdateDocs?.['app_config:food_config']) {
                 applyFoodConfigFromRemoteDoc(globalConfigUpdateDocs['app_config:food_config'], true);
@@ -15592,7 +15649,14 @@
                         globalConfigUpdateDocs['app_config:food_config'] = d;
                         applyFoodConfigFromRemoteDoc(d, true);
                     }
-                }, () => {});
+                }, () => {
+                    try { if (unsubFoodConfigFirestore) { unsubFoodConfigFirestore(); unsubFoodConfigFirestore = null; } } catch (_) {}
+                    setTimeout(() => {
+                        if (!unsubFoodConfigFirestore && document.visibilityState === 'visible') {
+                            startPublicFoodConfigListener();
+                        }
+                    }, 3500);
+                });
             }
             if (!Number(foodServiceConfig?.updatedAt || 0)) {
                 fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3200).then((fsDoc) => {
@@ -15604,6 +15668,18 @@
                     renderFoodConfigUiState();
                 }, 30000);
             }
+        }
+
+        let foodListenerRetryTimer = null;
+        function scheduleFoodListenerRetry() {
+            if (foodListenerRetryTimer) return;
+            foodListenerRetryTimer = setTimeout(() => {
+                foodListenerRetryTimer = null;
+                const fm = document.getElementById('modal-food-home');
+                if (fm && !fm.classList.contains('hidden') && document.visibilityState === 'visible') {
+                    startPublicFoodListeners();
+                }
+            }, 3500);
         }
 
         function startPublicFoodListeners() {
@@ -15628,18 +15704,16 @@
                             const m = docSnap.data() || {};
                             const id = String(m.id || docSnap.id || '').trim();
                             if (!id) return;
-                            const active = (m.activationStatus === 'approved' || m.isActivated === true) &&
-                                !m.deletedByAdmin &&
-                                m.status !== 'deleted' &&
-                                !isAccountSuspendedData(m) &&
-                                Boolean(m.isOnline) &&
-                                Number(m.balance || 0) >= 1500;
-                            if (active) nextMap.set(id, { ...m, id });
+                            if (isMerchantActiveForFoodCatalog(m)) nextMap.set(id, { ...m, id });
                         });
                         if (isFromCache && nextMap.size === 0) return;
                         publicMerchantsMap = nextMap;
                         renderFoodCatalogLists();
-                    }, (err) => console.warn('Public merchants listener warning:', err?.message || err));
+                    }, (err) => {
+                        console.warn('Public merchants listener warning:', err?.message || err);
+                        try { if (unsubPublicMerchants) { unsubPublicMerchants(); unsubPublicMerchants = null; } } catch (_) {}
+                        scheduleFoodListenerRetry();
+                    });
             }
 
             if (!unsubPublicFoodMenus) {
@@ -15662,7 +15736,7 @@
                             } else if (foodMenuPhotoCache.has(id)) {
                                 item.photos = [foodMenuPhotoCache.get(id)];
                             }
-                            if (item.approvalStatus === 'approved' && item.isAvailable !== false && Number(item.stock || 0) > 0 && !item.deletedByAdmin) {
+                            if (isMenuSellableForFoodCatalog(item)) {
                                 list.push({ ...item, id });
                             }
                         });
@@ -15675,7 +15749,11 @@
                             setFoodLoadingBannerState(false);
                         }
                         renderFoodCatalogLists();
-                    }, (err) => console.warn('Public food menus listener warning:', err?.message || err));
+                    }, (err) => {
+                        console.warn('Public food menus listener warning:', err?.message || err);
+                        try { if (unsubPublicFoodMenus) { unsubPublicFoodMenus(); unsubPublicFoodMenus = null; } } catch (_) {}
+                        scheduleFoodListenerRetry();
+                    });
             }
         }
 
@@ -16213,22 +16291,14 @@
                     const menuData = await fetchFirestoreDocViaRestSafe('food_menus', cleanId, 4200);
                     if (menuData && typeof menuData === 'object') {
                         const rawItem = { ...menuData, id: cleanId };
-                        const itemOk = rawItem.approvalStatus === 'approved' && rawItem.isAvailable !== false && Number(rawItem.stock || 0) > 0 && !rawItem.deletedByAdmin;
+                        const itemOk = isMenuSellableForFoodCatalog(rawItem);
                         if (itemOk && rawItem.merchantId) {
                             let mObj = publicMerchantsMap.get(String(rawItem.merchantId));
                             if (!mObj) {
                                 const md = await fetchFirestoreDocViaRestSafe('merchants', String(rawItem.merchantId), 4200, FOOD_MERCHANT_CATALOG_FIELDS).catch(() => null);
-                                if (md) {
-                                    const mActive = (md.activationStatus === 'approved' || md.isActivated === true) &&
-                                        !md.deletedByAdmin &&
-                                        md.status !== 'deleted' &&
-                                        !isAccountSuspendedData(md) &&
-                                        Boolean(md.isOnline) &&
-                                        Number(md.balance || 0) >= 1500;
-                                    if (mActive) {
-                                        mObj = { ...md, id: String(rawItem.merchantId) };
-                                        publicMerchantsMap.set(String(rawItem.merchantId), mObj);
-                                    }
+                                if (md && isMerchantActiveForFoodCatalog(md)) {
+                                    mObj = { ...md, id: String(rawItem.merchantId) };
+                                    publicMerchantsMap.set(String(rawItem.merchantId), mObj);
                                 }
                             }
                             if (mObj) {
@@ -16315,14 +16385,14 @@
                 const fetchMerchantsLight = async () => {
                     try {
                         const rows = await runFirestoreQueryViaRest('merchants', 'isOnline', 'EQUAL', encodeFirestoreRestValue(true), 200, 6500, FOOD_MERCHANT_CATALOG_FIELDS);
-                        if (Array.isArray(rows)) return rows;
+                        if (Array.isArray(rows) && rows.length > 0) return rows;
                     } catch (_) {}
                     try {
                         const allRows = await runFirestoreQueryViaRest('merchants', null, null, undefined, 250, 6500, FOOD_MERCHANT_CATALOG_FIELDS);
-                        if (Array.isArray(allRows)) return allRows;
+                        if (Array.isArray(allRows) && allRows.length > 0) return allRows;
                     } catch (_) {}
                     if (db) {
-                        const snap = await withTimeoutPromise(getPublicCol('merchants').where('isOnline', '==', true).limit(200).get({ source: 'server' }), 6500, 'Timeout merchants');
+                        const snap = await withTimeoutPromise(getPublicCol('merchants').limit(250).get({ source: 'server' }), 6500, 'Timeout merchants');
                         return snap.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }));
                     }
                     return null;
@@ -16330,14 +16400,14 @@
                 const fetchMenusLight = async () => {
                     try {
                         const rows = await runFirestoreQueryViaRest('food_menus', 'approvalStatus', 'EQUAL', encodeFirestoreRestValue('approved'), 400, 6500, FOOD_MENU_LIGHT_FIELDS);
-                        if (Array.isArray(rows)) return rows;
+                        if (Array.isArray(rows) && rows.length > 0) return rows;
                     } catch (_) {}
                     try {
                         const allRows = await runFirestoreQueryViaRest('food_menus', null, null, undefined, 400, 6500, FOOD_MENU_LIGHT_FIELDS);
-                        if (Array.isArray(allRows)) return allRows;
+                        if (Array.isArray(allRows) && allRows.length > 0) return allRows;
                     } catch (_) {}
                     if (db) {
-                        const snap = await withTimeoutPromise(getPublicCol('food_menus').where('approvalStatus', '==', 'approved').limit(200).get({ source: 'server' }), 6500, 'Timeout food_menus');
+                        const snap = await withTimeoutPromise(getPublicCol('food_menus').limit(400).get({ source: 'server' }), 6500, 'Timeout food_menus');
                         return snap.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }));
                     }
                     return null;
@@ -16357,8 +16427,7 @@
                     mRows.forEach((m) => {
                         if (!m) return;
                         const id = String(m.id || m.docId || '').trim();
-                        const active = (m.activationStatus === 'approved' || m.isActivated === true) && !m.deletedByAdmin && m.status !== 'deleted' && !isAccountSuspendedData(m) && Boolean(m.isOnline) && Number(m.balance || 0) >= 1500;
-                        if (id && active) nextMap.set(id, { ...m, id });
+                        if (id && isMerchantActiveForFoodCatalog(m)) nextMap.set(id, { ...m, id });
                     });
                     publicMerchantsMap = nextMap;
                 }
@@ -16374,12 +16443,14 @@
                         } else if (foodMenuPhotoCache.has(id)) {
                             item.photos = [foodMenuPhotoCache.get(id)];
                         }
-                        if (item.approvalStatus === 'approved' && item.isAvailable !== false && Number(item.stock || 0) > 0 && !item.deletedByAdmin) {
+                        if (isMenuSellableForFoodCatalog(item)) {
                             list.push({ ...item, id });
                         }
                     });
                     list.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
                     publicFoodMenusList = list;
+                }
+                if (Array.isArray(mRows) && Array.isArray(menuRows)) {
                     foodCatalogInitialized = true;
                 }
                 isFoodCatalogLoading = false;
@@ -18123,7 +18194,17 @@
                     evaluateMerchantActivationLock(appState.userData);
                     updateMerchantUI(appState.userData);
                     saveSessionState();
-                }, (err) => console.warn('Merchant doc listener warning:', err?.message || err));
+                }, (err) => {
+                    console.warn('Merchant doc listener warning:', err?.message || err);
+                    try { if (unsubMerchantDoc) { unsubMerchantDoc(); unsubMerchantDoc = null; } } catch (_) {}
+                    if (!isLoggingOut && appState.role === 'merchant' && appState.userData?.id === watchedMerchId) {
+                        setTimeout(() => {
+                            if (!isLoggingOut && appState.role === 'merchant' && appState.userData?.id === watchedMerchId && !unsubMerchantDoc) {
+                                void fastSyncStateFromFirebase(true);
+                            }
+                        }, 3500);
+                    }
+                });
             }
             if (appState.userData?.id) {
                 const restMerchId = appState.userData.id;
