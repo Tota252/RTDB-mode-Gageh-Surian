@@ -4082,7 +4082,7 @@
         const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
         const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
         const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
-        const OFFICIAL_OTA_MIN_VERSION = '2.2.2';
+        const OFFICIAL_OTA_MIN_VERSION = '2.2.3';
         const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
@@ -5805,6 +5805,14 @@
             }
         }
 
+        function rtdbBumpSyncVer(mod) {
+            try {
+                const m = String(mod || '').trim();
+                if (!m || RTDB_DISABLED) return;
+                rtdbRequest('rtdb_sync_ver', 'PATCH', { [m]: Date.now() }, 2500).catch(() => null);
+            } catch (_) {}
+        }
+
         async function rtdbMirrorGenericDoc(colName, docId, payloadObj) {
             try {
                 const col = String(colName || '').trim();
@@ -5814,9 +5822,10 @@
                 if (col === 'passengers') {
                     const cleanPax = sanitizeObjForRtdb({ ...payloadObj, id, updatedAt: payloadObj.updatedAt || nowTs });
                     const [r1, r2] = await Promise.all([
-                        rtdbRequest(`passengers/${id}`, 'PATCH', cleanPax, 4500),
-                        rtdbRequest(`rtdb_users/passengers/${id}`, 'PATCH', cleanPax, 4000)
+                        rtdbRequest(`rtdb_users/passengers/${id}`, 'PATCH', cleanPax, 4000),
+                        rtdbRequest(`passengers/${id}`, 'PATCH', cleanPax, 4500)
                     ]);
+                    rtdbBumpSyncVer('accounts');
                     return Boolean(r1?.ok || r2?.ok);
                 }
                 if (col === 'merchants') {
@@ -5829,11 +5838,13 @@
                     if (!cleanMerch.__allowRtdbBalanceWrite) delete cleanMerch.balance;
                     delete cleanMerch.__allowRtdbBalanceWrite;
                     const [r1, r2] = await Promise.all([
-                        rtdbRequest(`merchants/${id}`, 'PATCH', cleanMerch, 4500),
                         rtdbRequest(`rtdb_users/merchants/${id}`, 'PATCH', cleanMerch, 4000),
+                        rtdbRequest(`merchants/${id}`, 'PATCH', cleanMerch, 4500),
                         rtdbRequest(`rtdb_public_catalog/merchants/${id}`, 'PATCH', cleanMerch, 4000).catch(() => null),
                         rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: nowTs }, 3000).catch(() => null)
                     ]);
+                    rtdbBumpSyncVer('accounts');
+                    rtdbBumpSyncVer('menus');
                     return Boolean(r1?.ok || r2?.ok);
                 }
                 if (col === 'drivers') {
@@ -5846,9 +5857,10 @@
                     if (!cleanDrv.__allowRtdbBalanceWrite) delete cleanDrv.balance;
                     delete cleanDrv.__allowRtdbBalanceWrite;
                     const [r1, r2] = await Promise.all([
-                        rtdbRequest(`drivers/${id}`, 'PATCH', cleanDrv, 4500),
-                        rtdbRequest(`rtdb_users/drivers/${id}`, 'PATCH', cleanDrv, 4000)
+                        rtdbRequest(`rtdb_users/drivers/${id}`, 'PATCH', cleanDrv, 4000),
+                        rtdbRequest(`drivers/${id}`, 'PATCH', cleanDrv, 4500)
                     ]);
+                    rtdbBumpSyncVer('accounts');
                     return Boolean(r1?.ok || r2?.ok);
                 }
                 if (col === 'food_menus') {
@@ -5857,32 +5869,36 @@
                     delete lightMenu.photos;
                     delete lightMenu.images;
                     const [r1, r2] = await Promise.all([
-                        rtdbRequest(`food_menus/${id}`, 'PATCH', cleanMenu, 5500),
                         rtdbRequest(`rtdb_food_menus/${id}`, 'PATCH', cleanMenu, 5500),
+                        rtdbRequest(`food_menus/${id}`, 'PATCH', cleanMenu, 5500),
                         rtdbRequest(`rtdb_public_catalog/menus/${id}`, 'PATCH', lightMenu, 4000).catch(() => null),
                         rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: nowTs }, 3000).catch(() => null)
                     ]);
+                    rtdbBumpSyncVer('menus');
                     return Boolean(r1?.ok || r2?.ok);
                 }
                 if (col === 'orders') {
                     const cleanOrd = sanitizeObjForRtdb({ ...payloadObj, trxId: payloadObj.trxId || id, id, updatedAt: payloadObj.updatedAt || nowTs });
                     const tasks = [
-                        rtdbRequest(`orders/${id}`, 'PATCH', cleanOrd, 5000),
-                        rtdbRequest(`rtdb_orders/${id}`, 'PATCH', cleanOrd, 5000)
+                        rtdbRequest(`rtdb_orders/${id}`, 'PATCH', cleanOrd, 5000),
+                        rtdbRequest(`orders/${id}`, 'PATCH', cleanOrd, 5000)
                     ];
                     if (cleanOrd.paxId) tasks.push(rtdbRequest(`rtdb_orders_by_pax/${toRtdbSafeKey(cleanOrd.paxId)}/${id}`, 'PATCH', cleanOrd, 4200));
                     if (cleanOrd.driverId) tasks.push(rtdbRequest(`rtdb_orders_by_driver/${toRtdbSafeKey(cleanOrd.driverId)}/${id}`, 'PATCH', cleanOrd, 4200));
                     if (cleanOrd.merchantId) tasks.push(rtdbRequest(`rtdb_orders_by_merchant/${toRtdbSafeKey(cleanOrd.merchantId)}/${id}`, 'PATCH', cleanOrd, 4200));
                     if (cleanOrd.targetDriverId) tasks.push(rtdbRequest(`rtdb_orders_by_target/${toRtdbSafeKey(cleanOrd.targetDriverId)}/${id}`, 'PATCH', cleanOrd, 4200));
                     const results = await Promise.all(tasks);
+                    rtdbBumpSyncVer('orders');
                     return results.some((r) => Boolean(r?.ok));
                 }
                 if (['topups', 'cs_reports', 'account_locations', 'device_locations', 'app_config', 'server_configs', 'broadcasts', 'status_notifications'].includes(col)) {
                     const cleanDoc = sanitizeObjForRtdb({ ...payloadObj, id, updatedAt: payloadObj.updatedAt || nowTs });
                     const [r1, r2] = await Promise.all([
-                        rtdbRequest(`${col}/${id}`, 'PATCH', cleanDoc, 4500),
-                        rtdbRequest(`rtdb_${col}/${id}`, 'PATCH', cleanDoc, 4200)
+                        rtdbRequest(`rtdb_${col}/${id}`, 'PATCH', cleanDoc, 4200),
+                        rtdbRequest(`${col}/${id}`, 'PATCH', cleanDoc, 4500)
                     ]);
+                    if (col === 'topups') rtdbBumpSyncVer('topups');
+                    else if (col === 'app_config' || col === 'server_configs') rtdbBumpSyncVer('config');
                     return Boolean(r1?.ok || r2?.ok);
                 }
                 return false;
@@ -6000,18 +6016,17 @@
                     };
 
                     const fetchRtdbProfile = async () => {
-                        const [rootDoc, mirrorDoc] = await Promise.all([
-                            rtdbFetchNode(`${col}/${userId}`, 3800).catch(() => null),
-                            rtdbFetchNode(`rtdb_users/${col}/${userId}`, 3200).catch(() => null)
+                        const [mirrorDoc, rootDoc] = await Promise.all([
+                            rtdbFetchNode(`rtdb_users/${col}/${userId}`, 3500).catch(() => null),
+                            rtdbFetchNode(`${col}/${userId}`, 3800).catch(() => null)
                         ]);
-                        if (rootDoc && mirrorDoc && typeof rootDoc === 'object' && typeof mirrorDoc === 'object') {
-                            const rt = Number(rootDoc.updatedAt || rootDoc.isOnlineUpdatedAt || 0);
+                        if (mirrorDoc && rootDoc && typeof mirrorDoc === 'object' && typeof rootDoc === 'object') {
                             const mt = Number(mirrorDoc.updatedAt || mirrorDoc.isOnlineUpdatedAt || 0);
-                            const merged = mt > rt ? { ...rootDoc, ...mirrorDoc } : { ...mirrorDoc, ...rootDoc };
-                            if (typeof rootDoc.balance === 'number') merged.balance = rootDoc.balance;
+                            const rt = Number(rootDoc.updatedAt || rootDoc.isOnlineUpdatedAt || 0);
+                            const merged = rt > mt ? { ...mirrorDoc, ...rootDoc } : { ...rootDoc, ...mirrorDoc };
                             return { ...merged, id: merged.id || userId };
                         }
-                        const picked = (rootDoc && typeof rootDoc === 'object') ? rootDoc : ((mirrorDoc && typeof mirrorDoc === 'object') ? mirrorDoc : null);
+                        const picked = (mirrorDoc && typeof mirrorDoc === 'object') ? mirrorDoc : ((rootDoc && typeof rootDoc === 'object') ? rootDoc : null);
                         return picked ? { ...picked, id: picked.id || userId } : null;
                     };
                     const fetchRtdbFoodCfg = async () => {
@@ -6340,8 +6355,34 @@
 
         let lastRtdbQuickSyncMs = 0;
         let lastFirestoreBgSyncMs = 0;
+        let unsubRtdbSyncVer = null;
+        let lastSeenRtdbSyncVer = { accounts: 0, orders: 0, menus: 0, topups: 0, config: 0 };
 
         function startRtdbLiveSyncLoop() {
+            if (!RTDB_DISABLED && !unsubRtdbSyncVer) {
+                unsubRtdbSyncVer = rtdbSubscribeNode('rtdb_sync_ver', (val) => {
+                    if (!val || typeof val !== 'object' || isLoggingOut) return;
+                    const prev = lastSeenRtdbSyncVer;
+                    const acc = Number(val.accounts || 0), ord = Number(val.orders || 0), mnu = Number(val.menus || 0), top = Number(val.topups || 0), cfg = Number(val.config || 0);
+                    const accChanged = acc > 0 && acc > prev.accounts;
+                    const ordChanged = ord > 0 && ord > prev.orders;
+                    const mnuChanged = mnu > 0 && mnu > prev.menus;
+                    const topChanged = top > 0 && top > prev.topups;
+                    const cfgChanged = cfg > 0 && cfg > prev.config;
+                    const isFirst = prev.accounts === 0 && prev.orders === 0 && prev.menus === 0 && prev.topups === 0 && prev.config === 0;
+                    lastSeenRtdbSyncVer = { accounts: Math.max(prev.accounts, acc), orders: Math.max(prev.orders, ord), menus: Math.max(prev.menus, mnu), topups: Math.max(prev.topups, top), config: Math.max(prev.config, cfg) };
+                    if (isFirst) return;
+                    if ((accChanged || ordChanged || topChanged || cfgChanged) && appState.role && appState.userData?.id) {
+                        void fastSyncStateFromFirebase(true);
+                    }
+                    if (mnuChanged || accChanged || cfgChanged) {
+                        const fm = document.getElementById('modal-food-home');
+                        if (fm && !fm.classList.contains('hidden') && typeof window.refreshFoodCatalog === 'function') {
+                            void window.refreshFoodCatalog(true);
+                        }
+                    }
+                }, { pollMs: 12000, timeoutMs: 3500 });
+            }
             if (rtdbLiveSyncTimer) return;
             rtdbLiveSyncTimer = setInterval(async () => {
                 if (isLoggingOut || document.visibilityState !== 'visible') return;
@@ -15811,15 +15852,15 @@
                         let firstPhoto = '';
                         let fullPhotos = null;
                         if (!RTDB_DISABLED) {
-                            const p0 = await rtdbFetchNode(`food_menus/${id}/photos/0`, 5000).catch(() => null);
-                            if (isSafeImageSrc(p0)) {
-                                firstPhoto = p0;
-                                fullPhotos = [p0];
+                            const pm0 = await rtdbFetchNode(`rtdb_food_menus/${id}/photos/0`, 4800).catch(() => null);
+                            if (isSafeImageSrc(pm0)) {
+                                firstPhoto = pm0;
+                                fullPhotos = [pm0];
                             } else {
-                                const pm0 = await rtdbFetchNode(`rtdb_food_menus/${id}/photos/0`, 4500).catch(() => null);
-                                if (isSafeImageSrc(pm0)) {
-                                    firstPhoto = pm0;
-                                    fullPhotos = [pm0];
+                                const p0 = await rtdbFetchNode(`food_menus/${id}/photos/0`, 4500).catch(() => null);
+                                if (isSafeImageSrc(p0)) {
+                                    firstPhoto = p0;
+                                    fullPhotos = [p0];
                                 }
                             }
                         }
@@ -15973,12 +16014,13 @@
             if (RTDB_DISABLED) return { cfg: null, mRows: null, menuRows: null };
             if (inFlightLightFoodCatalogPromise) return inFlightLightFoodCatalogPromise;
             inFlightLightFoodCatalogPromise = (async () => {
-                const [c1, c2, fastCat] = await Promise.all([
-                    rtdbFetchNode('app_config/food_config', 3500).catch(() => null),
+                const [c1, c2, fastCat, usersMerchMap] = await Promise.all([
                     rtdbFetchNode('rtdb_app_config/food_config', 3500).catch(() => null),
-                    rtdbFetchNode('rtdb_public_catalog', 3800).catch(() => null)
+                    rtdbFetchNode('app_config/food_config', 3500).catch(() => null),
+                    rtdbFetchNode('rtdb_public_catalog', 3500).catch(() => null),
+                    rtdbFetchNode('rtdb_users/merchants', 4500).catch(() => null)
                 ]);
-                const cfg = (c1 && c2) ? (Number(c2.updatedAt || 0) >= Number(c1.updatedAt || 0) ? c2 : c1) : (c1 || c2 || null);
+                const cfg = (c1 && c2) ? (Number(c1.updatedAt || 0) >= Number(c2.updatedAt || 0) ? c1 : c2) : (c1 || c2 || null);
                 const fastMerchMap = (fastCat && fastCat.merchants && typeof fastCat.merchants === 'object') ? fastCat.merchants : null;
                 const fastMenuMap = (fastCat && fastCat.menus && typeof fastCat.menus === 'object') ? fastCat.menus : null;
                 const isCatalogSeeded = Boolean(fastCat && Number(fastCat.seededVersion || 0) >= 1);
@@ -15987,33 +16029,44 @@
                     const menuRows = Object.entries(fastMenuMap).map(([k, v]) => (v && typeof v === 'object' ? { ...v, id: String(v.id || v.docId || k).trim() } : null)).filter(Boolean);
                     return { cfg, mRows, menuRows };
                 }
-                const [sm, sf] = await Promise.all([
-                    rtdbFetchShallow('merchants', 4500).catch(() => null),
+                // Canonical light merchants: rtdb_users/merchants (16 KB, all 18 accounts, no base64 photos)
+                let mRows = [];
+                if (usersMerchMap && typeof usersMerchMap === 'object') {
+                    mRows = Object.entries(usersMerchMap)
+                        .map(([k, v]) => (v && typeof v === 'object' ? { ...v, id: String(v.id || v.docId || k).trim() } : null))
+                        .filter((m) => m && (m.isOnline === true || m.isOnline === 'true'));
+                } else {
+                    const sm = await rtdbFetchShallow('merchants', 4500).catch(() => null);
+                    const mIds = sm && typeof sm === 'object' ? Object.keys(sm) : [];
+                    await rtdbRunPool(mIds, 6, async (id) => {
+                        const isOnline = await rtdbFetchNode(`merchants/${id}/isOnline`, 3200);
+                        if (isOnline !== true && isOnline !== 'true') return;
+                        const obj = { id, isOnline: true };
+                        await Promise.all(RTDB_MERCH_LIGHT_FIELDS.map(async (f) => {
+                            const v = await rtdbFetchNode(`merchants/${id}/${f}`, 3200);
+                            if (v !== null && v !== undefined) obj[f] = v;
+                        }));
+                        mRows.push(obj);
+                    });
+                }
+                const activeMerchIds = new Set(mRows.filter((m) => isMerchantActiveForFoodCatalog(m)).map((m) => m.id));
+                // Union shallow keys from rtdb_food_menus (52) & food_menus (41) so zero menus are ever missed
+                const [sf1, sf2] = await Promise.all([
+                    rtdbFetchShallow('rtdb_food_menus', 4500).catch(() => null),
                     rtdbFetchShallow('food_menus', 4500).catch(() => null)
                 ]);
-                const mIds = sm && typeof sm === 'object' ? Object.keys(sm) : [];
-                const fIds = sf && typeof sf === 'object' ? Object.keys(sf) : [];
-                if (!mIds.length && !fIds.length) return { cfg, mRows: null, menuRows: null };
-                const mRows = [];
-                await rtdbRunPool(mIds, 6, async (id) => {
-                    const isOnline = await rtdbFetchNode(`merchants/${id}/isOnline`, 3200);
-                    if (isOnline !== true && isOnline !== 'true') return;
-                    const obj = { id, isOnline: true };
-                    await Promise.all(RTDB_MERCH_LIGHT_FIELDS.map(async (f) => {
-                        const v = await rtdbFetchNode(`merchants/${id}/${f}`, 3200);
-                        if (v !== null && v !== undefined) obj[f] = v;
-                    }));
-                    mRows.push(obj);
-                });
-                const activeMerchIds = new Set(mRows.filter((m) => isMerchantActiveForFoodCatalog(m)).map((m) => m.id));
+                const fSet = new Set([...(sf1 && typeof sf1 === 'object' ? Object.keys(sf1) : []), ...(sf2 && typeof sf2 === 'object' ? Object.keys(sf2) : [])]);
+                const fIds = Array.from(fSet);
+                if (!mRows.length && !fIds.length && !(usersMerchMap && typeof usersMerchMap === 'object')) return { cfg, mRows: null, menuRows: null };
                 const menuRows = [];
                 if (activeMerchIds.size > 0 && fIds.length > 0) {
                     await rtdbRunPool(fIds, 8, async (id) => {
-                        const mid = await rtdbFetchNode(`food_menus/${id}/merchantId`, 3000);
+                        const baseNode = (sf1 && sf1[id]) ? 'rtdb_food_menus' : 'food_menus';
+                        const mid = await rtdbFetchNode(`${baseNode}/${id}/merchantId`, 3000);
                         if (!mid || !activeMerchIds.has(String(mid))) return;
-                        const obj = { id, merchantId: String(mid) };
+                        const obj = { id, docId: id, merchantId: String(mid) };
                         await Promise.all(RTDB_MENU_LIGHT_FIELDS.map(async (f) => {
-                            const v = await rtdbFetchNode(`food_menus/${id}/${f}`, 3000);
+                            const v = await rtdbFetchNode(`${baseNode}/${id}/${f}`, 3000);
                             if (v !== null && v !== undefined) obj[f] = v;
                         }));
                         menuRows.push(obj);

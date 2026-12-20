@@ -1,11 +1,11 @@
 {
-  "version": "2.2.2",
+  "version": "2.2.3",
   "minNativeVersionCode": 1,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.2.2 • Menu Food Super Ringan & Cepat",
-  "message": "Perbaikan total pemuatan menu Food dari RTDB: unduhan data dipangkas dari ~26 MB menjadi ~5 KB agar langsung tampil di jaringan lemah, foto dimuat bertahap, dan kuota RTDB jauh lebih hemat."
+  "title": "Gageh Surian v2.2.3 • Sinkron Realtime 1 Jalur RTDB",
+  "message": "Data aplikasi & panel admin disatukan ke jalur tunggal RTDB terbaru (tanpa bentrok data lama), katalog Food super ringan dengan seluruh gerai & menu aktif, serta sinyal sinkron instan rtdb_sync_ver."
 }
