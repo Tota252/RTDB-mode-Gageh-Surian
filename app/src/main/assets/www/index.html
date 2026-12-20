@@ -4082,7 +4082,7 @@
         const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
         const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
         const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
-        const OFFICIAL_OTA_MIN_VERSION = '2.2.1';
+        const OFFICIAL_OTA_MIN_VERSION = '2.2.2';
         const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
@@ -5697,6 +5697,43 @@
                 return null;
             }
         }
+        async function rtdbFetchShallow(path, timeoutMs = 4200) {
+            if (RTDB_DISABLED) return null;
+            const base = await resolveActiveRtdbBaseUrl(2600).catch(() => '');
+            if (!base) return null;
+            const cleanPath = String(path || '').replace(/^\/+|\/+$/g, '');
+            const idToken = getFastCachedFirebaseIdToken() || await getOptionalFirebaseIdToken().catch(() => '');
+            const exec = async (useAuth) => {
+                const ac = new AbortController();
+                const t = setTimeout(() => ac.abort(), timeoutMs);
+                try {
+                    const qs = (useAuth && idToken) ? `?auth=${encodeURIComponent(idToken)}&shallow=true` : '?shallow=true';
+                    const resp = await fetch(`${base}/${cleanPath}.json${qs}`, { method: 'GET', signal: ac.signal });
+                    if (!resp.ok) return { ok: false, status: resp.status, data: null };
+                    const json = await resp.json();
+                    return { ok: true, status: resp.status, data: json };
+                } catch (_) {
+                    return { ok: false, status: 0, data: null };
+                } finally {
+                    clearTimeout(t);
+                }
+            };
+            let res = await exec(Boolean(idToken));
+            if (!res.ok && (res.status === 401 || res.status === 403) && idToken) res = await exec(false);
+            return res.ok ? res.data : null;
+        }
+        async function rtdbRunPool(items, limit, fn) {
+            const arr = Array.isArray(items) ? items : [];
+            if (!arr.length) return;
+            let idx = 0;
+            const workers = Array.from({ length: Math.min(Math.max(1, limit), arr.length) }, async () => {
+                while (idx < arr.length) {
+                    const item = arr[idx++];
+                    try { await fn(item); } catch (_) {}
+                }
+            });
+            await Promise.all(workers);
+        }
 
         function rtdbMapToArray(rawMap, idKey = 'id') {
             if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return [];
@@ -5793,7 +5830,9 @@
                     delete cleanMerch.__allowRtdbBalanceWrite;
                     const [r1, r2] = await Promise.all([
                         rtdbRequest(`merchants/${id}`, 'PATCH', cleanMerch, 4500),
-                        rtdbRequest(`rtdb_users/merchants/${id}`, 'PATCH', cleanMerch, 4000)
+                        rtdbRequest(`rtdb_users/merchants/${id}`, 'PATCH', cleanMerch, 4000),
+                        rtdbRequest(`rtdb_public_catalog/merchants/${id}`, 'PATCH', cleanMerch, 4000).catch(() => null),
+                        rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: nowTs }, 3000).catch(() => null)
                     ]);
                     return Boolean(r1?.ok || r2?.ok);
                 }
@@ -5814,9 +5853,14 @@
                 }
                 if (col === 'food_menus') {
                     const cleanMenu = sanitizeObjForRtdb({ ...payloadObj, id, docId: id, updatedAt: payloadObj.updatedAt || nowTs });
+                    const lightMenu = { ...cleanMenu };
+                    delete lightMenu.photos;
+                    delete lightMenu.images;
                     const [r1, r2] = await Promise.all([
                         rtdbRequest(`food_menus/${id}`, 'PATCH', cleanMenu, 5500),
-                        rtdbRequest(`rtdb_food_menus/${id}`, 'PATCH', cleanMenu, 5500)
+                        rtdbRequest(`rtdb_food_menus/${id}`, 'PATCH', cleanMenu, 5500),
+                        rtdbRequest(`rtdb_public_catalog/menus/${id}`, 'PATCH', lightMenu, 4000).catch(() => null),
+                        rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: nowTs }, 3000).catch(() => null)
                     ]);
                     return Boolean(r1?.ok || r2?.ok);
                 }
@@ -6308,7 +6352,7 @@
                     const foodModal = document.getElementById('modal-food-home');
                     const isFoodOpen = Boolean(foodModal && !foodModal.classList.contains('hidden'));
                     if (isFoodOpen && typeof window.refreshFoodCatalog === 'function') {
-                        const refreshEvery = isFirestoreQuotaCoolingDown() ? 8000 : 25000;
+                        const refreshEvery = isFirestoreQuotaCoolingDown() ? 15000 : 25000;
                         const needsFood = !foodCatalogInitialized || getActiveSellableFoodItems().length === 0 || (now - Number(lastFoodCatalogRefreshMs || 0)) > refreshEvery;
                         if (needsFood && !isFoodCatalogLoading) {
                             void window.refreshFoodCatalog(isFirestoreQuotaCoolingDown());
@@ -15754,7 +15798,7 @@
             const missing = list.filter((it) => it && it.id && !getFoodItemPhotoSrc(it) && !foodPhotoFetchInFlight.has(String(it.id)));
             if (!missing.length) return;
             const myToken = ++activeFoodPhotoHydrationToken;
-            const concurrency = 3;
+            const concurrency = 2;
             let cursor = 0;
 
             const worker = async () => {
@@ -15764,14 +15808,35 @@
                     if (!id || foodPhotoFetchInFlight.has(id)) continue;
                     foodPhotoFetchInFlight.add(id);
                     try {
-                        const docData = await fetchFirestoreDocViaRestSafe('food_menus', id, 4500, ['photos']).catch(() => null);
-                        const firstPhoto = docData && Array.isArray(docData.photos) ? docData.photos.find((p) => isSafeImageSrc(p)) : '';
+                        let firstPhoto = '';
+                        let fullPhotos = null;
+                        if (!RTDB_DISABLED) {
+                            const p0 = await rtdbFetchNode(`food_menus/${id}/photos/0`, 5000).catch(() => null);
+                            if (isSafeImageSrc(p0)) {
+                                firstPhoto = p0;
+                                fullPhotos = [p0];
+                            } else {
+                                const pm0 = await rtdbFetchNode(`rtdb_food_menus/${id}/photos/0`, 4500).catch(() => null);
+                                if (isSafeImageSrc(pm0)) {
+                                    firstPhoto = pm0;
+                                    fullPhotos = [pm0];
+                                }
+                            }
+                        }
+                        if (!firstPhoto && !isFirestoreQuotaCoolingDown()) {
+                            const docData = await fetchFirestoreDocViaRestSafe('food_menus', id, 4500, ['photos']).catch(() => null);
+                            const fp = docData && Array.isArray(docData.photos) ? docData.photos.find((p) => isSafeImageSrc(p)) : '';
+                            if (fp) {
+                                firstPhoto = fp;
+                                fullPhotos = docData.photos;
+                            }
+                        }
                         if (firstPhoto) {
                             foodMenuPhotoCache.set(id, firstPhoto);
                             const ref = publicFoodMenusList.find((x) => x.id === id);
-                            if (ref) ref.photos = docData.photos;
+                            if (ref) ref.photos = fullPhotos || [firstPhoto];
                             if (activeFoodDetailItem && activeFoodDetailItem.id === id) {
-                                activeFoodDetailItem.photos = docData.photos;
+                                activeFoodDetailItem.photos = fullPhotos || [firstPhoto];
                             }
                             updateFoodPhotoSlotInDom(id, firstPhoto);
                         }
@@ -15898,45 +15963,83 @@
             }, isFirestoreQuotaCoolingDown() ? 15000 : 5000);
         }
 
+        let unsubRtdbCatalogTick = null;
+        let lastRtdbCatalogTickVal = 0;
+        let inFlightLightFoodCatalogPromise = null;
+        const RTDB_MERCH_LIGHT_FIELDS = ['merchantName', 'storeName', 'name', 'ownerName', 'wa', 'balance', 'activationStatus', 'isActivated', 'isSuspended', 'suspended', 'suspendedByAdmin', 'deletedByAdmin', 'status', 'landmark', 'kecamatan', 'lat', 'lng', 'server', 'updatedAt'];
+        const RTDB_MENU_LIGHT_FIELDS = ['merchantName', 'name', 'price', 'stock', 'category', 'description', 'approvalStatus', 'isAvailable', 'isActive', 'deletedByAdmin', 'status', 'variants', 'updatedAt', 'createdAt'];
+
+        async function fetchLightFoodCatalogFromRtdb() {
+            if (RTDB_DISABLED) return { cfg: null, mRows: null, menuRows: null };
+            if (inFlightLightFoodCatalogPromise) return inFlightLightFoodCatalogPromise;
+            inFlightLightFoodCatalogPromise = (async () => {
+                const [c1, c2, fastCat] = await Promise.all([
+                    rtdbFetchNode('app_config/food_config', 3500).catch(() => null),
+                    rtdbFetchNode('rtdb_app_config/food_config', 3500).catch(() => null),
+                    rtdbFetchNode('rtdb_public_catalog', 3800).catch(() => null)
+                ]);
+                const cfg = (c1 && c2) ? (Number(c2.updatedAt || 0) >= Number(c1.updatedAt || 0) ? c2 : c1) : (c1 || c2 || null);
+                const fastMerchMap = (fastCat && fastCat.merchants && typeof fastCat.merchants === 'object') ? fastCat.merchants : null;
+                const fastMenuMap = (fastCat && fastCat.menus && typeof fastCat.menus === 'object') ? fastCat.menus : null;
+                if (fastMerchMap && fastMenuMap && Object.keys(fastMerchMap).length > 0 && Object.keys(fastMenuMap).length > 0) {
+                    const mRows = Object.entries(fastMerchMap).map(([k, v]) => (v && typeof v === 'object' ? { ...v, id: String(v.id || v.docId || k).trim() } : null)).filter(Boolean);
+                    const menuRows = Object.entries(fastMenuMap).map(([k, v]) => (v && typeof v === 'object' ? { ...v, id: String(v.id || v.docId || k).trim() } : null)).filter(Boolean);
+                    return { cfg, mRows, menuRows };
+                }
+                const [sm, sf] = await Promise.all([
+                    rtdbFetchShallow('merchants', 4500).catch(() => null),
+                    rtdbFetchShallow('food_menus', 4500).catch(() => null)
+                ]);
+                const mIds = sm && typeof sm === 'object' ? Object.keys(sm) : [];
+                const fIds = sf && typeof sf === 'object' ? Object.keys(sf) : [];
+                if (!mIds.length && !fIds.length) return { cfg, mRows: null, menuRows: null };
+                const mRows = [];
+                await rtdbRunPool(mIds, 6, async (id) => {
+                    const isOnline = await rtdbFetchNode(`merchants/${id}/isOnline`, 3200);
+                    if (isOnline !== true && isOnline !== 'true') return;
+                    const obj = { id, isOnline: true };
+                    await Promise.all(RTDB_MERCH_LIGHT_FIELDS.map(async (f) => {
+                        const v = await rtdbFetchNode(`merchants/${id}/${f}`, 3200);
+                        if (v !== null && v !== undefined) obj[f] = v;
+                    }));
+                    mRows.push(obj);
+                });
+                const activeMerchIds = new Set(mRows.filter((m) => isMerchantActiveForFoodCatalog(m)).map((m) => m.id));
+                const menuRows = [];
+                if (activeMerchIds.size > 0 && fIds.length > 0) {
+                    await rtdbRunPool(fIds, 8, async (id) => {
+                        const mid = await rtdbFetchNode(`food_menus/${id}/merchantId`, 3000);
+                        if (!mid || !activeMerchIds.has(String(mid))) return;
+                        const obj = { id, merchantId: String(mid) };
+                        await Promise.all(RTDB_MENU_LIGHT_FIELDS.map(async (f) => {
+                            const v = await rtdbFetchNode(`food_menus/${id}/${f}`, 3000);
+                            if (v !== null && v !== undefined) obj[f] = v;
+                        }));
+                        menuRows.push(obj);
+                    });
+                }
+                return { cfg, mRows, menuRows };
+            })().finally(() => { inFlightLightFoodCatalogPromise = null; });
+            return inFlightLightFoodCatalogPromise;
+        }
+
         function startPublicFoodListeners() {
             startPublicFoodConfigListener();
-            const listenersWereIdle = !unsubRtdbPublicMerchants || !unsubRtdbPublicFoodMenus || !unsubPublicMerchants || !unsubPublicFoodMenus;
+            const listenersWereIdle = !unsubRtdbCatalogTick || !unsubPublicMerchants || !unsubPublicFoodMenus;
             if (listenersWereIdle) {
                 lastFoodListenersStartedMs = Date.now();
             }
 
-            if (!RTDB_DISABLED && !unsubRtdbPublicMerchants) {
-                unsubRtdbPublicMerchants = rtdbSubscribeNode('merchants', (rawMap) => {
-                    const nextMap = new Map();
-                    if (rawMap && typeof rawMap === 'object') {
-                        Object.entries(rawMap).forEach(([k, m]) => {
-                            if (!m || typeof m !== 'object') return;
-                            const id = String(m.id || m.docId || k || '').trim();
-                            if (id && isMerchantActiveForFoodCatalog(m)) nextMap.set(id, { ...m, id });
-                        });
+            if (!RTDB_DISABLED && !unsubRtdbCatalogTick) {
+                unsubRtdbCatalogTick = rtdbSubscribeNode('rtdb_public_catalog/updatedAt', (val) => {
+                    const ts = Number(val || 0);
+                    if (ts > 0 && ts !== lastRtdbCatalogTickVal) {
+                        lastRtdbCatalogTickVal = ts;
+                        if (typeof window.refreshFoodCatalog === 'function') {
+                            void window.refreshFoodCatalog(true);
+                        }
                     }
-                    publicMerchantsMap = nextMap;
-                    if (publicFoodMenusList.length > 0 || nextMap.size > 0) {
-                        foodCatalogInitialized = true;
-                        isFoodCatalogLoading = false;
-                        setFoodLoadingBannerState(false);
-                    }
-                    renderFoodCatalogLists();
-                }, { pollMs: 8000 });
-            }
-
-            if (!RTDB_DISABLED && !unsubRtdbPublicFoodMenus) {
-                unsubRtdbPublicFoodMenus = rtdbSubscribeNode('food_menus', (rawMap) => {
-                    rtdbFoodMenusRawMap = (rawMap && typeof rawMap === 'object') ? rawMap : {};
-                    applyMergedRtdbFoodMenus();
-                }, { pollMs: 8000 });
-            }
-
-            if (!RTDB_DISABLED && !unsubRtdbPublicFoodMenusMirror) {
-                unsubRtdbPublicFoodMenusMirror = rtdbSubscribeNode('rtdb_food_menus', (rawMap) => {
-                    rtdbFoodMenusMirrorRawMap = (rawMap && typeof rawMap === 'object') ? rawMap : {};
-                    applyMergedRtdbFoodMenus();
-                }, { pollMs: 12000 });
+                }, { pollMs: 15000, timeoutMs: 3500 });
             }
 
             if (!db || isFirestoreQuotaCoolingDown()) return;
@@ -16016,6 +16119,7 @@
             if (unsubRtdbPublicMerchants) { unsubRtdbPublicMerchants(); unsubRtdbPublicMerchants = null; }
             if (unsubRtdbPublicFoodMenus) { unsubRtdbPublicFoodMenus(); unsubRtdbPublicFoodMenus = null; }
             if (unsubRtdbPublicFoodMenusMirror) { unsubRtdbPublicFoodMenusMirror(); unsubRtdbPublicFoodMenusMirror = null; }
+            if (unsubRtdbCatalogTick) { unsubRtdbCatalogTick(); unsubRtdbCatalogTick = null; }
         }
 
         let activeFoodCategoryFilter = 'all';
@@ -16646,36 +16750,7 @@
             if (!hasSellable) renderFoodCatalogLists();
 
             try {
-                const fetchFoodFromRtdb = async () => {
-                    const [c1, c2, rawMerch, rawMenus, rawMenusMirror] = await Promise.all([
-                        rtdbFetchNode('app_config/food_config', 3500).catch(() => null),
-                        rtdbFetchNode('rtdb_app_config/food_config', 3500).catch(() => null),
-                        rtdbFetchNode('merchants', 5500).catch(() => null),
-                        rtdbFetchNode('food_menus', 5500).catch(() => null),
-                        rtdbFetchNode('rtdb_food_menus', 5500).catch(() => null)
-                    ]);
-                    const cfg = (c1 && c2) ? (Number(c2.updatedAt || 0) >= Number(c1.updatedAt || 0) ? c2 : c1) : (c1 || c2 || null);
-                    const mList = rawMerch && typeof rawMerch === 'object'
-                        ? Object.entries(rawMerch).map(([k, v]) => (v && typeof v === 'object' ? { ...v, id: String(v.id || v.docId || k).trim() } : null)).filter(Boolean)
-                        : null;
-                    const menuMerged = new Map();
-                    const ingest = (obj) => {
-                        if (!obj || typeof obj !== 'object') return;
-                        Object.entries(obj).forEach(([k, v]) => {
-                            if (!v || typeof v !== 'object') return;
-                            const id = String(v.id || v.docId || k || '').trim();
-                            if (!id) return;
-                            const prev = menuMerged.get(id);
-                            const nt = Number(v.updatedAt || v.createdAt || 0);
-                            const pt = prev ? Number(prev.updatedAt || prev.createdAt || 0) : -1;
-                            if (!prev || nt >= pt) menuMerged.set(id, { ...prev, ...v, id });
-                        });
-                    };
-                    ingest(rawMenus);
-                    ingest(rawMenusMirror);
-                    const mnList = (rawMenus || rawMenusMirror) ? Array.from(menuMerged.values()) : null;
-                    return { cfg, mRows: mList, menuRows: mnList };
-                };
+                const fetchFoodFromRtdb = fetchLightFoodCatalogFromRtdb;
 
                 const fetchMerchantsLight = async () => {
                     if (isFirestoreQuotaCoolingDown()) return null;
@@ -16848,6 +16923,18 @@
                 photosEl.innerHTML = photos.length
                     ? photos.map((src) => `<img src="${src}" onclick="openChatImageZoom(this.src)" alt="Foto Menu" class="w-full aspect-square rounded-2xl object-cover border border-slate-200 cursor-pointer bg-slate-100">`).join('')
                     : `<div class="col-span-3 h-28 rounded-2xl bg-orange-50 text-orange-500 flex items-center justify-center text-3xl border border-orange-100"><i class="fas fa-bowl-food"></i></div>`;
+                if (photos.length <= 1 && !RTDB_DISABLED && item.id) {
+                    rtdbFetchNode(`food_menus/${item.id}/photos`, 6000).then((arr) => {
+                        if (!Array.isArray(arr) || !activeFoodDetailItem || activeFoodDetailItem.id !== item.id) return;
+                        const safeArr = arr.filter((p) => isSafeImageSrc(p));
+                        if (safeArr.length > photos.length) {
+                            activeFoodDetailItem.photos = safeArr;
+                            const ref = publicFoodMenusList.find((x) => x.id === item.id);
+                            if (ref) ref.photos = safeArr;
+                            photosEl.innerHTML = safeArr.map((src) => `<img src="${src}" onclick="openChatImageZoom(this.src)" alt="Foto Menu" class="w-full aspect-square rounded-2xl object-cover border border-slate-200 cursor-pointer bg-slate-100">`).join('');
+                        }
+                    }).catch(() => {});
+                }
             }
 
             const varBox = document.getElementById('food-detail-variants-box');
@@ -18773,23 +18860,21 @@
                 }
             };
 
-            Promise.all([
-                rtdbFetchNode('food_menus', 4500).catch(() => null),
-                rtdbFetchNode('rtdb_food_menus', 4500).catch(() => null)
-            ]).then(([m1, m2]) => {
-                const merged = new Map();
-                const ingest = (obj) => {
-                    if (!obj || typeof obj !== 'object') return;
-                    Object.entries(obj).forEach(([k, v]) => {
-                        if (!v || typeof v !== 'object' || String(v.merchantId || '') !== String(merchId)) return;
-                        const id = String(v.id || v.docId || k || '').trim();
-                        if (!id) return;
-                        const prev = merged.get(id);
-                        if (!prev || Number(v.updatedAt || 0) >= Number(prev.updatedAt || 0)) merged.set(id, { ...prev, ...v, id });
-                    });
-                };
-                ingest(m1); ingest(m2);
-                if (merged.size > 0) applyMerchantRestRows(Array.from(merged.values()));
+            rtdbFetchShallow('food_menus', 4500).then(async (sf) => {
+                const ids = sf && typeof sf === 'object' ? Object.keys(sf) : [];
+                if (!ids.length) return;
+                const rows = [];
+                await rtdbRunPool(ids, 8, async (id) => {
+                    const mid = await rtdbFetchNode(`food_menus/${id}/merchantId`, 3000);
+                    if (String(mid || '') !== String(merchId)) return;
+                    const obj = { id, merchantId: String(mid) };
+                    await Promise.all(RTDB_MENU_LIGHT_FIELDS.map(async (f) => {
+                        const v = await rtdbFetchNode(`food_menus/${id}/${f}`, 3000);
+                        if (v !== null && v !== undefined) obj[f] = v;
+                    }));
+                    rows.push(obj);
+                });
+                if (rows.length > 0) applyMerchantRestRows(rows);
             }).catch(() => {});
 
             if (!isFirestoreQuotaCoolingDown()) {
@@ -19105,6 +19190,8 @@
                     if (db && !isFirestoreQuotaCoolingDown()) await getPublicDoc('food_menus', menuId).delete();
                     rtdbRequest(`food_menus/${menuId}`, 'DELETE', null, 4000).catch(() => {});
                     rtdbRequest(`rtdb_food_menus/${menuId}`, 'DELETE', null, 4000).catch(() => {});
+                    rtdbRequest(`rtdb_public_catalog/menus/${menuId}`, 'DELETE', null, 4000).catch(() => {});
+                    rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: Date.now() }, 3000).catch(() => {});
                     merchantMenusCache = merchantMenusCache.filter((m) => m.id !== menuId);
                     renderMerchantMenuList();
                 } catch (_) {

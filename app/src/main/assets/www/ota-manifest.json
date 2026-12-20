@@ -1,11 +1,11 @@
 {
-  "version": "2.2.1",
+  "version": "2.2.2",
   "minNativeVersionCode": 1,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.2.1 • Realtime RTDB & Proteksi Kuota",
-  "message": "Sinkronisasi real-time otomatis memakai Firebase Realtime Database saat kuota Firestore penuh (429), daftar menu Food langsung tampil, serta respons tombol admin & akun lebih cepat."
+  "title": "Gageh Surian v2.2.2 • Menu Food Super Ringan & Cepat",
+  "message": "Perbaikan total pemuatan menu Food dari RTDB: unduhan data dipangkas dari ~26 MB menjadi ~5 KB agar langsung tampil di jaringan lemah, foto dimuat bertahap, dan kuota RTDB jauh lebih hemat."
 }
