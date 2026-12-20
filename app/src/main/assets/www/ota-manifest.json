@@ -1,11 +1,11 @@
 {
-  "version": "2.1.10",
+  "version": "2.1.11",
   "minNativeVersionCode": 1,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.1.10 • Harga Total Varian Food",
-  "message": "Harga varian menu merchant kini dihitung sebagai harga total (bukan tambahan dari harga dasar) dan pembeli bisa memilih lebih dari satu varian ke keranjang."
+  "title": "Gageh Surian v2.1.11 • Perbaikan OTA & Order Driver",
+  "message": "Sinkronisasi OTA dikunci ke server resmi agar fitur Food tidak kembali ke versi lama, serta filter otomatis agar orderan lama tidak muncul kembali ke driver saat aplikasi dibuka ulang."
 }

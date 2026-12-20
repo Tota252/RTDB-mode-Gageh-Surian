@@ -1174,17 +1174,22 @@ object BackgroundFirestorePoller {
             }
             val activeSearchingTrxIds = mutableSetOf<String>()
             var searchingMatches = 0
+            val nowPollMs = System.currentTimeMillis()
+            val maxOfferAgeMs = 60_000L
             for (doc in searchingDocs) {
                 val fields = doc.optJSONObject("fields") ?: continue
                 val status = readString(fields, "status")
                 if (status != "searching") continue
                 val targetDriverId = readString(fields, "targetDriverId")
                 if (targetDriverId != session.userId) continue
+                val offerSentAt = readLong(fields, "offerSentAt", readLong(fields, "createdAt", 0L))
+                if (offerSentAt > 0L && (nowPollMs - offerSentAt) > maxOfferAgeMs) continue
+                val rejectedDrivers = readStringArray(fields, "rejectedDrivers")
+                if (rejectedDrivers.contains(session.userId)) continue
                 searchingMatches++
 
                 val trxId = readString(fields, "trxId").ifBlank { docNameId(doc) }
                 activeSearchingTrxIds.add(trxId)
-                val offerSentAt = readLong(fields, "offerSentAt", 0L)
                 val serviceType = readString(fields, "serviceType").uppercase().ifBlank { "BIKE" }
                 val fare = readLong(fields, "fare", 0L)
                 val pickup = readString(fields, "pickup")

@@ -4087,7 +4087,7 @@
         const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
         const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
         const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
-        const OFFICIAL_OTA_MIN_VERSION = '2.1.10';
+        const OFFICIAL_OTA_MIN_VERSION = '2.1.11';
         const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
@@ -4551,10 +4551,20 @@
             if (!hasSyncedOfficialOtaThisPass && hasNativeAndroidBridge() && typeof window.AndroidBridge.syncRemoteOtaConfig === 'function') {
                 const pinVal = `${OFFICIAL_OTA_REPO_SLUG}@${OFFICIAL_OTA_MIN_VERSION}`;
                 let alreadyPinned = false;
+                let nativeNeedsRepair = false;
                 try {
                     alreadyPinned = localStorage.getItem('gageh_ota_repo_pin_v2') === pinVal;
+                    if (typeof window.AndroidBridge.getActiveOtaVersionInfo === 'function') {
+                        const rawMeta = window.AndroidBridge.getActiveOtaVersionInfo();
+                        const parsedMeta = rawMeta ? JSON.parse(rawMeta) : null;
+                        const nativeHtmlUrl = String(parsedMeta?.remoteHtmlUrl || '');
+                        const nativeManifestUrl = String(parsedMeta?.remoteManifestUrl || '');
+                        if (OLD_OTA_REPO_REGEX.test(nativeHtmlUrl) || OLD_OTA_REPO_REGEX.test(nativeManifestUrl)) {
+                            nativeNeedsRepair = true;
+                        }
+                    }
                 } catch (_) {}
-                if (!alreadyPinned) {
+                if (!alreadyPinned || nativeNeedsRepair) {
                     try {
                         localStorage.setItem('gageh_ota_repo_pin_v2', pinVal);
                         window.AndroidBridge.syncRemoteOtaConfig(
@@ -4562,8 +4572,8 @@
                             OFFICIAL_OTA_MANIFEST_URL,
                             OFFICIAL_OTA_MIN_VERSION,
                             0,
-                            'Gageh Surian v2.1.10 • Harga Total Varian Food',
-                            'Harga varian kini dihitung sebagai harga total (bukan tambahan) dan pembeli bisa pilih/masukkan lebih dari satu varian ke keranjang.'
+                            'Gageh Surian v2.1.11 • Perbaikan OTA & Order Driver',
+                            'Sinkronisasi OTA dikunci ke server resmi agar fitur Food tetap tampil dan orderan lama tidak masuk kembali ke driver.'
                         );
                     } catch (_) {}
                 }
@@ -6148,7 +6158,7 @@
                         let incomingCandidate = null;
                         targetedOrdersSnap.forEach((docSnap) => {
                             const o = docSnap.data();
-                            if (o && o.status === 'searching' && o.targetDriverId === userId && !isOfferDismissedLocally(o)) {
+                            if (isIncomingOfferFreshAndEligible(o, userId, 60000)) {
                                 incomingCandidate = o;
                             }
                         });
@@ -7163,6 +7173,20 @@
             }
         }
 
+        function isIncomingOfferFreshAndEligible(order, driverId, maxAgeMs = 60000) {
+            if (!order || !order.trxId || order.status !== 'searching') return false;
+            if (order.cancelledBy || order.driverId) return false;
+            if (driverId && order.targetDriverId !== driverId) return false;
+            if (driverId && Array.isArray(order.rejectedDrivers) && order.rejectedDrivers.includes(driverId)) return false;
+            if (isOfferDismissedLocally(order)) return false;
+            const sentMs = Number(order.offerSentAt || order.createdAt || 0);
+            if (sentMs > 0 && (Date.now() - sentMs) > maxAgeMs) {
+                markOfferDismissedLocally(order);
+                return false;
+            }
+            return true;
+        }
+
         function markOfferDismissedLocally(order) {
             if (!order || !order.trxId) return;
             const key = getOfferDismissKey(order);
@@ -7172,7 +7196,7 @@
                 const next = Array.isArray(list) ? list : [];
                 if (!next.includes(key)) {
                     next.push(key);
-                    if (next.length > 40) next.splice(0, next.length - 40);
+                    if (next.length > 120) next.splice(0, next.length - 120);
                     localStorage.setItem(REJECTED_OFFERS_KEY, JSON.stringify(next));
                 }
             } catch (_) {}
@@ -8103,9 +8127,8 @@
             } else if (ui.chatDrawerOpen && appState.activeOrderId && appState.activeOrderData) {
                 openChatDrawer();
             }
-            if (appState.role === 'driver' && appState.incomingOrderData && appState.incomingOrderData.status === 'searching' && !appState.activeOrderId) {
-                const ageSec = Math.floor((Date.now() - (appState.incomingOrderData.offerSentAt || 0)) / 1000);
-                if (ageSec >= 0 && ageSec < OFFER_TIMEOUT_SECONDS && !isOfferDismissedLocally(appState.incomingOrderData)) {
+            if (appState.role === 'driver' && appState.incomingOrderData && !appState.activeOrderId) {
+                if (isIncomingOfferFreshAndEligible(appState.incomingOrderData, appState.userData?.id || '', 60000)) {
                     showIncomingOrderPopup(appState.incomingOrderData, true);
                 } else {
                     appState.incomingOrderData = null;
@@ -10897,7 +10920,7 @@
                         Boolean(appState.userData?.isBusy) ||
                         Boolean(appState.userData?.activeOrderId && appState.userData.activeOrderId !== order.trxId);
 
-                    if (order.status === 'searching' && order.targetDriverId === driverId && !isOfferDismissedLocally(order)) {
+                    if (isIncomingOfferFreshAndEligible(order, driverId, 60000)) {
                         if (assignedLoaded && driverHasOngoingOtherOrder && order.trxId !== appState.activeOrderId) {
                             markOfferDismissedLocally(order);
                             advanceOrderToNextDriver(order, { explicitDriverReject: true }).catch(() => {});
@@ -11066,6 +11089,16 @@
             activeOfferFirstSeenMs = firstSeen;
 
             const rawStart = Number(order.offerSentAt) || firstSeen;
+            const rawAgeMs = firstSeen - rawStart;
+            const staleHardCutoffMs = (OFFER_TIMEOUT_SECONDS + 15) * 1000;
+            if (!preservedStart && !fromNotifClick && rawStart > 0 && rawAgeMs > staleHardCutoffMs) {
+                markOfferDismissedLocally(order);
+                stopIncomingOfferCountdown();
+                appState.incomingOrderData = null;
+                closeModal('modal-incoming-order');
+                stopContinuousRing();
+                return;
+            }
             let offerStart = rawStart;
             if (preservedStart) {
                 offerStart = preservedStart;
@@ -11074,11 +11107,11 @@
                 offerStart = Math.min(firstSeen, Math.max(rawStart, minNotifWindowStart));
             } else if (rawStart > firstSeen) {
                 offerStart = firstSeen;
-            } else if ((firstSeen - rawStart) > 4000) {
-                offerStart = Math.max(rawStart, firstSeen - 1500);
+            } else if (rawAgeMs > 4000) {
+                offerStart = Math.max(rawStart, firstSeen - 4000);
             }
             activeOfferEffectiveStart = offerStart;
-            const minDisplayHoldMs = fromNotifClick ? 14000 : 17000;
+            const minDisplayHoldMs = fromNotifClick ? 14000 : Math.max(3000, (OFFER_TIMEOUT_SECONDS * 1000) - Math.max(0, Math.min(rawAgeMs, OFFER_TIMEOUT_SECONDS * 1000)));
             const badgeEl = document.getElementById('inc-countdown-badge');
             const tick = () => {
                 if (!appState.incomingOrderData || appState.incomingOrderData.trxId !== activeOfferTrxId) return stopIncomingOfferCountdown();

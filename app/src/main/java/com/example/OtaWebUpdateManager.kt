@@ -49,9 +49,10 @@ object OtaWebUpdateManager {
     private const val KEY_CUSTOM_MESSAGE = "remote_custom_message"
 
     private const val DEFAULT_GITHUB_HTML_URL =
-        "https://raw.githubusercontent.com/Tota252/Update-aplikasi-gageh/main/app/src/main/assets/www/index.html"
+        "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html"
     private const val DEFAULT_GITHUB_MANIFEST_URL =
-        "https://raw.githubusercontent.com/Tota252/Update-aplikasi-gageh/main/app/src/main/assets/www/ota-manifest.json"
+        "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json"
+    private val LEGACY_OTA_REPO_REGEX = Regex("(?:Gageh-Surian-Beta|Update-aplikasi-gageh)", RegexOption.IGNORE_CASE)
     private const val DEFAULT_CHECK_INTERVAL_MS = 3 * 60_000L
     private const val MIN_VALID_HTML_BYTES = 40_000
 
@@ -139,6 +140,8 @@ object OtaWebUpdateManager {
             put("installedAtMs", p.getLong(KEY_INSTALLED_AT_MS, 0L))
             put("pendingReload", p.getBoolean(KEY_PENDING_RELOAD, false))
             put("lastCheckedMs", p.getLong(KEY_LAST_CHECK_MS, 0L))
+            put("remoteHtmlUrl", p.getString(KEY_REMOTE_HTML_URL, DEFAULT_GITHUB_HTML_URL).orEmpty())
+            put("remoteManifestUrl", p.getString(KEY_REMOTE_MANIFEST_URL, DEFAULT_GITHUB_MANIFEST_URL).orEmpty())
         }.toString()
     }
 
@@ -197,18 +200,36 @@ object OtaWebUpdateManager {
         val p = prefs(appCtx)
         val prevVer = p.getString(KEY_REMOTE_CONFIG_VERSION, "").orEmpty()
         val prevUpd = p.getLong(KEY_REMOTE_CONFIG_UPDATED_AT, 0L)
-        val cleanHtmlUrl = htmlUrl.trim()
-        val cleanManifestUrl = manifestUrl.trim()
+        val rawHtmlUrl = htmlUrl.trim()
+        val rawManifestUrl = manifestUrl.trim()
+        val cleanHtmlUrl = if (rawHtmlUrl.isNotBlank() && LEGACY_OTA_REPO_REGEX.containsMatchIn(rawHtmlUrl)) {
+            DEFAULT_GITHUB_HTML_URL
+        } else {
+            rawHtmlUrl
+        }
+        val cleanManifestUrl = if (rawManifestUrl.isNotBlank() && LEGACY_OTA_REPO_REGEX.containsMatchIn(rawManifestUrl)) {
+            DEFAULT_GITHUB_MANIFEST_URL
+        } else {
+            rawManifestUrl
+        }
         val cleanVer = otaVersion.trim()
 
-        val changed = (cleanHtmlUrl.isNotBlank() && cleanHtmlUrl != p.getString(KEY_REMOTE_HTML_URL, "")) ||
-            (cleanManifestUrl.isNotBlank() && cleanManifestUrl != p.getString(KEY_REMOTE_MANIFEST_URL, "")) ||
+        val storedHtmlUrl = p.getString(KEY_REMOTE_HTML_URL, "").orEmpty()
+        val storedManifestUrl = p.getString(KEY_REMOTE_MANIFEST_URL, "").orEmpty()
+        val storedIsLegacy = LEGACY_OTA_REPO_REGEX.containsMatchIn(storedHtmlUrl) ||
+            LEGACY_OTA_REPO_REGEX.containsMatchIn(storedManifestUrl)
+
+        val changed = storedIsLegacy ||
+            (cleanHtmlUrl.isNotBlank() && cleanHtmlUrl != storedHtmlUrl) ||
+            (cleanManifestUrl.isNotBlank() && cleanManifestUrl != storedManifestUrl) ||
             (cleanVer.isNotBlank() && cleanVer != prevVer) ||
             (otaUpdatedAt > 0L && otaUpdatedAt != prevUpd)
 
         p.edit().apply {
             if (cleanHtmlUrl.isNotBlank()) putString(KEY_REMOTE_HTML_URL, cleanHtmlUrl)
+            else if (storedIsLegacy) putString(KEY_REMOTE_HTML_URL, DEFAULT_GITHUB_HTML_URL)
             if (cleanManifestUrl.isNotBlank()) putString(KEY_REMOTE_MANIFEST_URL, cleanManifestUrl)
+            else if (storedIsLegacy) putString(KEY_REMOTE_MANIFEST_URL, DEFAULT_GITHUB_MANIFEST_URL)
             if (cleanVer.isNotBlank()) putString(KEY_REMOTE_CONFIG_VERSION, cleanVer)
             if (otaUpdatedAt > 0L) putLong(KEY_REMOTE_CONFIG_UPDATED_AT, otaUpdatedAt)
             if (customTitle.isNotBlank()) putString(KEY_CUSTOM_TITLE, customTitle.trim())
@@ -246,8 +267,18 @@ object OtaWebUpdateManager {
 
             var htmlUrl = p.getString(KEY_REMOTE_HTML_URL, DEFAULT_GITHUB_HTML_URL)
                 ?.trim().orEmpty().ifBlank { DEFAULT_GITHUB_HTML_URL }
-            val manifestUrl = p.getString(KEY_REMOTE_MANIFEST_URL, DEFAULT_GITHUB_MANIFEST_URL)
+            var manifestUrl = p.getString(KEY_REMOTE_MANIFEST_URL, DEFAULT_GITHUB_MANIFEST_URL)
                 ?.trim().orEmpty().ifBlank { DEFAULT_GITHUB_MANIFEST_URL }
+            if (LEGACY_OTA_REPO_REGEX.containsMatchIn(htmlUrl) || LEGACY_OTA_REPO_REGEX.containsMatchIn(manifestUrl)) {
+                htmlUrl = DEFAULT_GITHUB_HTML_URL
+                manifestUrl = DEFAULT_GITHUB_MANIFEST_URL
+                p.edit()
+                    .putString(KEY_REMOTE_HTML_URL, DEFAULT_GITHUB_HTML_URL)
+                    .putString(KEY_REMOTE_MANIFEST_URL, DEFAULT_GITHUB_MANIFEST_URL)
+                    .remove(KEY_ETAG)
+                    .remove(KEY_LAST_MODIFIED)
+                    .apply()
+            }
             var versionLabel = p.getString(KEY_REMOTE_CONFIG_VERSION, "").orEmpty().trim()
             var customTitle = p.getString(KEY_CUSTOM_TITLE, "").orEmpty().trim()
             var customMessage = p.getString(KEY_CUSTOM_MESSAGE, "").orEmpty().trim()
@@ -281,10 +312,25 @@ object OtaWebUpdateManager {
                     return@withLock false
                 }
                 val manifestHtml = manifestJson.optString("htmlUrl").trim()
-                if (manifestHtml.startsWith("https://")) {
+                if (manifestHtml.startsWith("https://") && !LEGACY_OTA_REPO_REGEX.containsMatchIn(manifestHtml)) {
                     htmlUrl = manifestHtml
                 }
                 val manifestVer = manifestJson.optString("version").trim()
+                val installedVer = if (isLiveBundleReady(appCtx)) {
+                    p.getString(KEY_INSTALLED_VERSION, "").orEmpty().trim()
+                } else {
+                    ""
+                }
+                if (manifestVer.isNotBlank() && installedVer.isNotBlank() && compareOtaVersion(manifestVer, installedVer) < 0) {
+                    if (force) {
+                        emitProgress(
+                            onProgress, 100, "up_to_date",
+                            "Sistem sudah berada di versi terbaru ($installedVer).",
+                            done = true, updated = false, newVersion = installedVer
+                        )
+                    }
+                    return@withLock false
+                }
                 if (manifestVer.isNotBlank()) {
                     versionLabel = manifestVer
                 }
@@ -581,11 +627,10 @@ object OtaWebUpdateManager {
             precomputedBundledSha = if (bundledBytes != null) sha256Hex(bundledBytes) else ""
         }
 
-        if (savedCode != BuildConfig.VERSION_CODE ||
-            (pkgUpdateTime > 0L && savedTime != pkgUpdateTime) ||
-            savedBundledSha.isBlank() ||
-            (precomputedBundledSha.isNotBlank() && precomputedBundledSha != savedBundledSha)
-        ) {
+        val apkChanged = savedCode != BuildConfig.VERSION_CODE ||
+            (pkgUpdateTime > 0L && savedTime > 0L && savedTime != pkgUpdateTime)
+        val metaMissing = savedBundledSha.isBlank() || (pkgUpdateTime > 0L && savedTime <= 0L)
+        if (apkChanged || (metaMissing && !isLiveBundleReady(appCtx))) {
             val newBundledSha = precomputedBundledSha.ifBlank {
                 val bundledBytes = runCatching {
                     appCtx.assets.open("www/index.html").use { it.readBytes() }
@@ -607,7 +652,30 @@ object OtaWebUpdateManager {
                 .remove(KEY_LAST_MODIFIED)
                 .putBoolean(KEY_PENDING_RELOAD, false)
                 .apply()
+        } else if (metaMissing) {
+            val newBundledSha = precomputedBundledSha.ifBlank { savedBundledSha }
+            p.edit()
+                .putInt(KEY_BASE_VERSION_CODE, BuildConfig.VERSION_CODE)
+                .putLong(KEY_BASE_UPDATE_TIME, pkgUpdateTime)
+                .apply {
+                    if (newBundledSha.isNotBlank()) putString(KEY_BUNDLED_SHA, newBundledSha)
+                }
+                .apply()
         }
+    }
+
+    private fun compareOtaVersion(a: String, b: String): Int {
+        val pa = a.trim().removePrefix("v").removePrefix("V").split(".")
+            .map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+        val pb = b.trim().removePrefix("v").removePrefix("V").split(".")
+            .map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+        val len = maxOf(pa.size, pb.size)
+        for (i in 0 until len) {
+            val va = pa.getOrElse(i) { 0 }
+            val vb = pb.getOrElse(i) { 0 }
+            if (va != vb) return va.compareTo(vb)
+        }
+        return 0
     }
 
     private fun getAppLastUpdateTime(context: Context): Long {
