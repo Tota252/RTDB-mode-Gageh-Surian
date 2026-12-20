@@ -15981,7 +15981,8 @@
                 const cfg = (c1 && c2) ? (Number(c2.updatedAt || 0) >= Number(c1.updatedAt || 0) ? c2 : c1) : (c1 || c2 || null);
                 const fastMerchMap = (fastCat && fastCat.merchants && typeof fastCat.merchants === 'object') ? fastCat.merchants : null;
                 const fastMenuMap = (fastCat && fastCat.menus && typeof fastCat.menus === 'object') ? fastCat.menus : null;
-                if (fastMerchMap && fastMenuMap && Object.keys(fastMerchMap).length > 0 && Object.keys(fastMenuMap).length > 0) {
+                const isCatalogSeeded = Boolean(fastCat && Number(fastCat.seededVersion || 0) >= 1);
+                if (isCatalogSeeded && fastMerchMap && fastMenuMap && Object.keys(fastMerchMap).length > 0 && Object.keys(fastMenuMap).length > 0) {
                     const mRows = Object.entries(fastMerchMap).map(([k, v]) => (v && typeof v === 'object' ? { ...v, id: String(v.id || v.docId || k).trim() } : null)).filter(Boolean);
                     const menuRows = Object.entries(fastMenuMap).map(([k, v]) => (v && typeof v === 'object' ? { ...v, id: String(v.id || v.docId || k).trim() } : null)).filter(Boolean);
                     return { cfg, mRows, menuRows };
@@ -16924,16 +16925,18 @@
                     ? photos.map((src) => `<img src="${src}" onclick="openChatImageZoom(this.src)" alt="Foto Menu" class="w-full aspect-square rounded-2xl object-cover border border-slate-200 cursor-pointer bg-slate-100">`).join('')
                     : `<div class="col-span-3 h-28 rounded-2xl bg-orange-50 text-orange-500 flex items-center justify-center text-3xl border border-orange-100"><i class="fas fa-bowl-food"></i></div>`;
                 if (photos.length <= 1 && !RTDB_DISABLED && item.id) {
-                    rtdbFetchNode(`food_menus/${item.id}/photos`, 6000).then((arr) => {
-                        if (!Array.isArray(arr) || !activeFoodDetailItem || activeFoodDetailItem.id !== item.id) return;
-                        const safeArr = arr.filter((p) => isSafeImageSrc(p));
-                        if (safeArr.length > photos.length) {
-                            activeFoodDetailItem.photos = safeArr;
-                            const ref = publicFoodMenusList.find((x) => x.id === item.id);
-                            if (ref) ref.photos = safeArr;
-                            photosEl.innerHTML = safeArr.map((src) => `<img src="${src}" onclick="openChatImageZoom(this.src)" alt="Foto Menu" class="w-full aspect-square rounded-2xl object-cover border border-slate-200 cursor-pointer bg-slate-100">`).join('');
-                        }
-                    }).catch(() => {});
+                    rtdbFetchNode(`food_menus/${item.id}/photos`, 6000)
+                        .then((arr) => (Array.isArray(arr) && arr.length ? arr : rtdbFetchNode(`rtdb_food_menus/${item.id}/photos`, 5000)))
+                        .then((arr) => {
+                            if (!Array.isArray(arr) || !activeFoodDetailItem || activeFoodDetailItem.id !== item.id) return;
+                            const safeArr = arr.filter((p) => isSafeImageSrc(p));
+                            if (safeArr.length > photos.length) {
+                                activeFoodDetailItem.photos = safeArr;
+                                const ref = publicFoodMenusList.find((x) => x.id === item.id);
+                                if (ref) ref.photos = safeArr;
+                                photosEl.innerHTML = safeArr.map((src) => `<img src="${src}" onclick="openChatImageZoom(this.src)" alt="Foto Menu" class="w-full aspect-square rounded-2xl object-cover border border-slate-200 cursor-pointer bg-slate-100">`).join('');
+                            }
+                        }).catch(() => {});
                 }
             }
 

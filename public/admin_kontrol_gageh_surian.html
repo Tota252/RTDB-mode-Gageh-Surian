@@ -2083,11 +2083,14 @@ function DK(){try{const e=new URLSearchParams(window.location.search),t=e.get("t
       if (!obj || typeof obj !== 'object') return null;
       return b.mapToRows ? b.mapToRows(obj, sortBy) : Object.entries(obj).map(([k, v]) => (v && typeof v === 'object' ? { ...v, docId: v.docId || v.id || k, id: v.id || k } : null)).filter(Boolean);
     };
+    const seededVerPromise = b.rtdbReq ? b.rtdbReq('rtdb_public_catalog/seededVersion', 'GET', null, 3000).then(v => Number(v || 0) >= 1).catch(() => false) : Promise.resolve(false);
     const pullMerchFast = async () => {
       if (b.rtdbReq) {
-        const fast = await b.rtdbReq('rtdb_public_catalog/merchants', 'GET', null, 4500).catch(() => null);
-        const fRows = rtdbMapRows(fast, 'acc');
-        if (Array.isArray(fRows) && fRows.length > 0) return { rows: fRows, src: 'Live RTDB' };
+        if (await seededVerPromise) {
+          const fast = await b.rtdbReq('rtdb_public_catalog/merchants', 'GET', null, 4500).catch(() => null);
+          const fRows = rtdbMapRows(fast, 'acc');
+          if (Array.isArray(fRows) && fRows.length > 0) return { rows: fRows, src: 'Live RTDB' };
+        }
         const raw = await b.rtdbReq('merchants', 'GET', null, 12000).catch(() => null);
         const rows = rtdbMapRows(raw, 'acc');
         if (Array.isArray(rows) && rows.length > 0) return { rows, src: 'Live RTDB' };
@@ -2098,9 +2101,11 @@ function DK(){try{const e=new URLSearchParams(window.location.search),t=e.get("t
     };
     const pullMenuFast = async () => {
       if (b.rtdbReq) {
-        const fast = await b.rtdbReq('rtdb_public_catalog/menus', 'GET', null, 4500).catch(() => null);
-        const fRows = rtdbMapRows(fast, 'menu');
-        if (Array.isArray(fRows) && fRows.length > 0) return { rows: fRows, src: 'Live RTDB' };
+        if (await seededVerPromise) {
+          const fast = await b.rtdbReq('rtdb_public_catalog/menus', 'GET', null, 4500).catch(() => null);
+          const fRows = rtdbMapRows(fast, 'menu');
+          if (Array.isArray(fRows) && fRows.length > 0) return { rows: fRows, src: 'Live RTDB' };
+        }
         const raw1 = await b.rtdbReq('food_menus', 'GET', null, 12000).catch(() => null);
         const r1 = rtdbMapRows(raw1, 'menu') || [];
         if (r1.length > 0) return { rows: r1, src: 'Live RTDB' };
