@@ -1,11 +1,11 @@
 {
-  "version": "2.1.12",
+  "version": "2.2.0",
   "minNativeVersionCode": 1,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.1.12 • Sinkronisasi Real-Time & Food",
-  "message": "Perbaikan sinkronisasi status aktif/online ke Admin Kontrol secara real-time, pemuatan katalog menu Food super cepat dari server, serta login Google Mitra Merchant yang lebih stabil."
+  "title": "Gageh Surian v2.2.0 • Sinkron Langsung Firestore & Aksi Cepat",
+  "message": "Sinkronisasi data langsung dari server Firestore tanpa pembacaan cache perangkat agar tetap cepat di jaringan lemah, serta pembaruan penuh responsivitas tombol Panel Admin."
 }

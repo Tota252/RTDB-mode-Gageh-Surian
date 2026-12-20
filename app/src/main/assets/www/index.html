@@ -3002,11 +3002,6 @@
                 } catch (_) {
                     try { db.settings({ experimentalForceLongPolling: true }); } catch (__) {}
                 }
-                try {
-                    if (typeof db.enablePersistence === 'function') {
-                        db.enablePersistence({ synchronizeTabs: false }).catch(() => {});
-                    }
-                } catch (_) {}
             }
         } catch (err) {
             console.error("Firebase Init Error:", err);
@@ -4087,7 +4082,7 @@
         const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
         const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
         const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
-        const OFFICIAL_OTA_MIN_VERSION = '2.1.12';
+        const OFFICIAL_OTA_MIN_VERSION = '2.2.0';
         const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
@@ -4699,13 +4694,7 @@
         }
 
         function loadBroadcastCache() {
-            try {
-                const raw = localStorage.getItem(BROADCAST_CACHE_KEY);
-                const parsed = raw ? JSON.parse(raw) : [];
-                return Array.isArray(parsed) ? parsed : [];
-            } catch (_) {
-                return [];
-            }
+            return [];
         }
 
         function renderBroadcastCarousel() {
@@ -4909,11 +4898,6 @@
 
         async function refreshAndShowBroadcastsOnOpen(resetIndex = true) {
             if (window.__openedFromNotifClick) return;
-
-            const cached = loadBroadcastCache();
-            if (cached.length > 0 && activeBroadcastList.length === 0) {
-                activeBroadcastList = cached;
-            }
             if (activeBroadcastList.length > 0 && canShowBroadcastNow()) {
                 openBroadcastModalWithTimer(resetIndex);
             }
@@ -5910,8 +5894,8 @@
                     const role = appState.role;
                     const col = role === 'driver' ? 'drivers' : (role === 'merchant' ? 'merchants' : 'passengers');
 
-                    const canUseLightDriver = role === 'driver' && (hasDriverFormalPhoto(appState.userData) || Boolean(getLocalDriverApprovalState(userId)?.hasPhoto));
-                    const canUseLightMerchant = role === 'merchant' && (Boolean(appState.userData?.storeFrontPhoto || appState.userData?.ownerPhoto) || Boolean(getLocalMerchantApprovalState(userId)?.approved));
+                    const canUseLightDriver = role === 'driver' && (hasDriverFormalPhoto(appState.userData) || Boolean(appState.userData?.hasFormalPhotoCached));
+                    const canUseLightMerchant = role === 'merchant';
                     const profileFieldsMask = canUseLightDriver ? LIGHT_DRIVER_SYNC_FIELDS : (canUseLightMerchant ? LIGHT_MERCHANT_SYNC_FIELDS : null);
                     const ownerOrderField = role === 'driver' ? 'driverId' : (role === 'merchant' ? 'merchantId' : 'paxId');
                     const orderLimit = role === 'merchant' ? 40 : 20;
@@ -5923,7 +5907,7 @@
                     const fetchBoundedOrders = async (field, limitCount) => {
                         if (isFirestoreQuotaCoolingDown()) return null;
                         const rows = await raceServerFirestoreQuery(
-                            () => runFirestoreQueryViaRest('orders', field, 'EQUAL', encodeFirestoreRestValue(userId), limitCount, 4500),
+                            () => runFirestoreQueryViaRest('orders', field, 'EQUAL', encodeFirestoreRestValue(userId), limitCount, 4500, LIGHT_ORDER_SYNC_FIELDS),
                             () => db ? getPublicCol('orders').where(field, '==', userId).limit(limitCount).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
                             4800
                         ).catch(() => null);
@@ -5975,13 +5959,6 @@
                         } else {
                             clearAccountSuspendedLock(true);
                             const nextServer = d.server ? String(d.server).trim() : (appState.userData.server || DEFAULT_ACCOUNT_SERVER);
-                            const localAct = role === 'driver'
-                                ? getLocalDriverApprovalState(d.id)
-                                : (role === 'merchant' ? getLocalMerchantApprovalState(d.id || userId) : null);
-                            const keepCachedApproval = !isLiveServerProfile && (
-                                (role === 'driver' && (isDriverActivatedByAdmin(appState.userData) || Boolean(localAct?.approved))) ||
-                                (role === 'merchant' && (isMerchantActivatedByAdmin(appState.userData) || Boolean(localAct?.approved)))
-                            );
                             const resolvedMerchOnline = role === 'merchant'
                                 ? resolveMerchantOnlineState(d, d.id || userId, { isLiveServer: Boolean(serverDriverObj) })
                                 : null;
@@ -5992,8 +5969,7 @@
                                 ...(resolvedMerchOnline !== null ? {
                                     isOnline: resolvedMerchOnline.isOnline,
                                     isOnlineUpdatedAt: resolvedMerchOnline.updatedAt
-                                } : {}),
-                                ...(keepCachedApproval ? { activationStatus: 'approved', isActivated: true } : {})
+                                } : {})
                             };
                             if (role === 'driver') {
                                 if (isSafeImageSrc(d.formalPhoto)) {
@@ -6002,7 +5978,7 @@
                                 } else if (d.formalPhoto === '' && Boolean(serverDriverObj)) {
                                     driverPhotoCache.delete(d.id);
                                     mergedProf.hasFormalPhotoCached = false;
-                                } else if (appState.userData?.hasFormalPhotoCached || localAct?.hasPhoto) {
+                                } else if (d.hasFormalPhotoCached || appState.userData?.hasFormalPhotoCached) {
                                     mergedProf.hasFormalPhotoCached = true;
                                 }
                             }
@@ -7585,7 +7561,7 @@
                     window.onAndroidAppReopened();
                 } else {
                     reconcileWithNativeSyncedSession();
-                    fastSyncStateFromFirebase(false);
+                    fastSyncStateFromFirebase(true);
                 }
             }
         });
@@ -8066,13 +8042,32 @@
             }, () => {}, { enableHighAccuracy: true, maximumAge: 0, timeout: 12000 });
         }
 
+        let fsAnonCooldownUntil = 0;
         async function ensureFirebaseAuth() {
-            if (currentUserAuth) return currentUserAuth;
+            if (currentUserAuth && !String(currentUserAuth.uid || '').startsWith('guest-')) return currentUserAuth;
             if (!auth) { currentUserAuth = { uid: 'guest-' + Date.now() }; return currentUserAuth; }
             if (auth.currentUser) { currentUserAuth = auth.currentUser; return currentUserAuth; }
+            if (Date.now() < fsAnonCooldownUntil) {
+                currentUserAuth = currentUserAuth || { uid: 'guest-' + Date.now() };
+                return currentUserAuth;
+            }
             return new Promise((resolve) => {
-                const timer = setTimeout(() => { currentUserAuth = { uid: 'guest-' + Date.now() }; resolve(currentUserAuth); }, 3000);
-                auth.signInAnonymously().then((cred) => { clearTimeout(timer); currentUserAuth = cred.user; resolve(currentUserAuth); }).catch(() => { clearTimeout(timer); currentUserAuth = { uid: 'guest-' + Date.now() }; resolve(currentUserAuth); });
+                const timer = setTimeout(() => {
+                    fsAnonCooldownUntil = Date.now() + 60000;
+                    currentUserAuth = { uid: 'guest-' + Date.now() };
+                    resolve(currentUserAuth);
+                }, 900);
+                auth.signInAnonymously().then((cred) => {
+                    clearTimeout(timer);
+                    currentUserAuth = cred.user;
+                    resolve(currentUserAuth);
+                }).catch((err) => {
+                    clearTimeout(timer);
+                    const msg = String(err?.code || err?.message || '').toLowerCase();
+                    fsAnonCooldownUntil = Date.now() + (msg.includes('restricted') || msg.includes('operation-not-allowed') ? 300000 : 30000);
+                    currentUserAuth = { uid: 'guest-' + Date.now() };
+                    resolve(currentUserAuth);
+                });
             });
         }
 
@@ -8235,7 +8230,7 @@
             }).catch(() => {});
 
             const fastBootSyncPromise = (appState.role && appState.userData?.id)
-                ? fastSyncStateFromFirebase(false).catch(() => {})
+                ? fastSyncStateFromFirebase(true).catch(() => {})
                 : Promise.resolve();
 
             Promise.race([
@@ -8448,8 +8443,7 @@
             if (typeof renderFoodConfigUiState === 'function') renderFoodConfigUiState();
             if (typeof startUserIncomingCallWatcher === 'function') startUserIncomingCallWatcher();
             if (typeof startRtdbLiveSyncLoop === 'function') startRtdbLiveSyncLoop();
-            const recentlySaved = fromCacheRestore && appState.lastSavedAt && (Date.now() - appState.lastSavedAt) < 90000;
-            if (!recentlySaved) syncAccountTelemetryToAdmin(true);
+            syncAccountTelemetryToAdmin(true);
             if (appState.activeOrderId && appState.activeOrderData) {
                 const actOrd = appState.activeOrderData;
                 const isFinishedFoodOnOpen = isFoodOrderService(actOrd) && (
@@ -8486,7 +8480,7 @@
                 (typeof window.AndroidBridge.hasLocationPermission === 'function' && window.AndroidBridge.hasLocationPermission());
             if (showLocationAlert) refreshLocation(true);
             else if (hasLocPerm) {
-                if (!recentlySaved) refreshLocation(false);
+                refreshLocation(false);
                 startLocationWatch();
             }
             listenPassengerDocDeletion();
@@ -9354,16 +9348,8 @@
             return '';
         }
 
-        function getLocalDriverApprovalState(driverId) {
-            const id = String(driverId || '').trim();
-            if (!id) return null;
-            try {
-                const raw = localStorage.getItem(`gageh_drv_act_cache_v1_${id}`);
-                if (!raw) return null;
-                return JSON.parse(raw);
-            } catch (_) {
-                return null;
-            }
+        function getLocalDriverApprovalState() {
+            return null;
         }
 
         function setLocalDriverApprovalState(driverId, approved, hasPhoto) {
@@ -10566,12 +10552,11 @@
             evaluateDriverActivationLock(appState.userData, false);
             evaluateAdminUpdateState();
             schedulePostStartFcmSync();
-            const recentlySaved = fromCacheRestore && appState.lastSavedAt && (Date.now() - appState.lastSavedAt) < 90000;
-            if (!recentlySaved) syncAccountTelemetryToAdmin(true);
+            syncAccountTelemetryToAdmin(true);
             if (appState.userData?.id && getPersistentDriverBalance(appState.userData.id, null) === null) {
                 setPersistentDriverBalance(appState.userData.id, Number(appState.userData.balance) || 0);
             }
-            if (!recentlySaved && appState.userData && appState.userData.isOnline && appState.userData.balance >= 1500 && !isAccountSuspendedData(appState.userData) && hasDriverFormalPhoto(appState.userData) && isDriverActivatedByAdmin(appState.userData)) {
+            if (appState.userData && appState.userData.isOnline && appState.userData.balance >= 1500 && !isAccountSuspendedData(appState.userData) && hasDriverFormalPhoto(appState.userData) && isDriverActivatedByAdmin(appState.userData)) {
                 const onlineLocPatch = {
                     isOnline: true, isOnlineUpdatedAt: Date.now(), lat: appState.location.lat, lng: appState.location.lng,
                     kecamatan: getCurrentLocationLabel(), currentLocation: getCurrentLocationLabel(), server: getActiveAccountServer(), lastSeen: Date.now()
@@ -10588,7 +10573,7 @@
                 (typeof window.AndroidBridge.hasLocationPermission === 'function' && window.AndroidBridge.hasLocationPermission());
             if (showLocationAlert) refreshLocation(true);
             else if (hasLocPerm) {
-                if (!recentlySaved) refreshLocation(false);
+                refreshLocation(false);
                 startLocationWatch();
             }
             if (unsubDriverDoc) unsubDriverDoc();
@@ -17415,35 +17400,12 @@
             } catch (_) {}
         }
 
-        function findLocalCachedMerchantProfile(fieldPath, value) {
-            const target = String(value || '').trim();
-            if (!target) return null;
-            try {
-                const raw = localStorage.getItem(MERCH_PROFILE_CACHE_KEY);
-                if (!raw) return null;
-                const map = JSON.parse(raw);
-                if (!map || typeof map !== 'object') return null;
-                const targetLower = target.toLowerCase();
-                const items = Object.values(map);
-                for (const item of items) {
-                    if (!isMatchableMerchantDoc(item)) continue;
-                    if (fieldPath === 'googleUid' && String(item.googleUid || '').trim() === target) {
-                        return { ...item, __fromOfflineCache: true };
-                    }
-                    if (fieldPath === 'email' && String(item.email || '').trim().toLowerCase() === targetLower) {
-                        return { ...item, __fromOfflineCache: true };
-                    }
-                    if (fieldPath === 'id' && String(item.id || '').trim() === target) {
-                        return { ...item, __fromOfflineCache: true };
-                    }
-                }
-            } catch (_) {}
+        function findLocalCachedMerchantProfile() {
             return null;
         }
 
-        async function queryMerchantLocalCacheOnly(fieldPath, value) {
-            if (!value) return null;
-            return findLocalCachedMerchantProfile(fieldPath, value);
+        async function queryMerchantLocalCacheOnly() {
+            return null;
         }
 
         const MERCHANT_LOGIN_LIGHT_FIELDS = [
@@ -17481,8 +17443,6 @@
             } catch (err) {
                 remoteErr = err;
             }
-            const cached = findLocalCachedMerchantProfile(fieldPath, cleanVal);
-            if (cached) return cached;
             if (throwOnErr && remoteErr) throw remoteErr;
             return null;
         }
@@ -17502,8 +17462,8 @@
                 const byEmail = emailRes.status === 'fulfilled' ? emailRes.value : null;
                 if (uidRes.status === 'rejected') firstErr = uidRes.reason;
                 if (!firstErr && emailRes.status === 'rejected') firstErr = emailRes.reason;
-                if (byUid && !byUid.__fromOfflineCache) return byUid;
-                if (byEmail && !byEmail.__fromOfflineCache) return byEmail;
+                if (byUid) return byUid;
+                if (byEmail) return byEmail;
 
                 // Fallback ringan bila email di Firestore berbeda huruf besar/spasi atau googleUid belum tertaut
                 if (cleanUid || cleanEmail) {
@@ -17522,16 +17482,9 @@
                         firstErr = null;
                     }
                 }
-                if (byUid) return byUid;
-                if (byEmail) return byEmail;
             } catch (err) {
                 if (!firstErr) firstErr = err;
             }
-
-            const cachedByEmail = cleanEmail ? await queryMerchantLocalCacheOnly('email', cleanEmail) : null;
-            if (cachedByEmail) return cachedByEmail;
-            const cachedByUid = cleanUid ? await queryMerchantLocalCacheOnly('googleUid', cleanUid) : null;
-            if (cachedByUid) return cachedByUid;
 
             if (firstErr) throw firstErr;
             return null;
@@ -17834,15 +17787,8 @@
             }, { fallbackId: 'btn-register-merchant', loadingText: 'Mengirim...' });
         };
 
-        function getLocalMerchantApprovalState(merchantId) {
-            const id = String(merchantId || '').trim();
-            if (!id) return null;
-            try {
-                const raw = localStorage.getItem(`gageh_merch_act_cache_v1_${id}`);
-                return raw ? JSON.parse(raw) : null;
-            } catch (_) {
-                return null;
-            }
+        function getLocalMerchantApprovalState() {
+            return null;
         }
 
         function setLocalMerchantApprovalState(merchantId, approved) {
@@ -17861,7 +17807,8 @@
             if (!id) return null;
             try {
                 const raw = localStorage.getItem(`gageh_merch_online_pref_v1_${id}`);
-                return raw ? JSON.parse(raw) : null;
+                const parsed = raw ? JSON.parse(raw) : null;
+                return (parsed && parsed.synced === false) ? parsed : null;
             } catch (_) {
                 return null;
             }
@@ -18060,25 +18007,9 @@
             document.getElementById('view-passenger')?.classList.add('hidden');
             document.getElementById('view-driver')?.classList.add('hidden');
             document.getElementById('view-merchant')?.classList.remove('hidden');
-            if (appState.userData?.id) {
-                const initAct = getLocalMerchantApprovalState(appState.userData.id);
-                if (!isMerchantActivatedByAdmin(appState.userData) && initAct?.approved && !isAccountSuspendedData(appState.userData)) {
-                    appState.userData = { ...appState.userData, activationStatus: 'approved', isActivated: true };
-                }
-                const initPref = getLocalMerchantOnlinePref(appState.userData.id);
-                if (
-                    initPref &&
-                    typeof initPref.isOnline === 'boolean' &&
-                    !isAccountSuspendedData(appState.userData) &&
-                    (!initPref.isOnline || Number(appState.userData.balance || 0) >= 1500) &&
-                    (!initPref.synced || Number(initPref.updatedAt || 0) >= Number(appState.userData.isOnlineUpdatedAt || 0))
-                ) {
-                    appState.userData.isOnline = initPref.isOnline;
-                    appState.userData.isOnlineUpdatedAt = Number(initPref.updatedAt || Date.now());
-                }
-            }
             window.__appUserDataForCs = appState.userData;
             updateMerchantUI(appState.userData);
+            if (appState.userData?.id) syncAccountTelemetryToAdmin(true);
             if (isAccountSuspendedData(appState.userData)) {
                 showAccountSuspendedLock(appState.userData);
             } else {
