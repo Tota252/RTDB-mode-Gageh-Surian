@@ -1,11 +1,11 @@
 {
-  "version": "2.2.0",
+  "version": "2.2.1",
   "minNativeVersionCode": 1,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.2.0 • Sinkron Langsung Firestore & Aksi Cepat",
-  "message": "Sinkronisasi data langsung dari server Firestore tanpa pembacaan cache perangkat agar tetap cepat di jaringan lemah, serta pembaruan penuh responsivitas tombol Panel Admin."
+  "title": "Gageh Surian v2.2.1 • Realtime RTDB & Proteksi Kuota",
+  "message": "Sinkronisasi real-time otomatis memakai Firebase Realtime Database saat kuota Firestore penuh (429), daftar menu Food langsung tampil, serta respons tombol admin & akun lebih cepat."
 }
