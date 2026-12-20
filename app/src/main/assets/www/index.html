@@ -4082,7 +4082,7 @@
         const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
         const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
         const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
-        const OFFICIAL_OTA_MIN_VERSION = '2.2.6';
+        const OFFICIAL_OTA_MIN_VERSION = '2.2.7';
         const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
@@ -5915,10 +5915,17 @@
                     if (!cleanMerch.__allowRtdbBalanceWrite) delete cleanMerch.balance;
                     delete cleanMerch.__allowRtdbBalanceWrite;
                     if (!(await writeCanon(`rtdb_users/merchants/${id}`, cleanMerch, 6000))) return false;
+                    // Hanya tulis record LENGKAP ke rtdb_public_catalog/merchants agar tidak membuat stub parsial kosong
+                    const baseMerchMem = (appState.role === 'merchant' && String(appState.userData?.id || '') === id) ? appState.userData : (typeof publicMerchantsMap !== 'undefined' ? publicMerchantsMap.get(id) : null);
+                    const fullPubMerch = sanitizeObjForRtdb({ ...(baseMerchMem && typeof baseMerchMem === 'object' ? baseMerchMem : {}), ...cleanMerch, id });
+                    delete fullPubMerch.ownerPhoto; delete fullPubMerch.frontPhoto; delete fullPubMerch.sidePhoto; delete fullPubMerch.storeFrontPhoto; delete fullPubMerch.storeSidePhoto;
+                    const pubMerchComplete = Boolean((fullPubMerch.merchantName || fullPubMerch.storeName || fullPubMerch.name) && (fullPubMerch.activationStatus || fullPubMerch.isActivated !== undefined));
                     await Promise.allSettled([
                         rtdbRequest(`merchants/${id}`, 'PATCH', cleanMerch, 4500),
-                        rtdbRequest(`rtdb_public_catalog/merchants/${id}`, 'PATCH', cleanMerch, 4000),
-                        rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: nowTs }, 3000),
+                        ...(pubMerchComplete ? [
+                            rtdbRequest(`rtdb_public_catalog/merchants/${id}`, 'PATCH', fullPubMerch, 4000),
+                            rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: nowTs }, 3000)
+                        ] : []),
                         rtdbBumpSyncVer('accounts'),
                         rtdbBumpSyncVer('menus')
                     ]);
@@ -5942,14 +5949,18 @@
                 }
                 if (col === 'food_menus') {
                     const cleanMenu = sanitizeObjForRtdb({ ...payloadObj, id, docId: id, updatedAt: payloadObj.updatedAt || nowTs });
-                    const lightMenu = { ...cleanMenu };
-                    delete lightMenu.photos;
-                    delete lightMenu.images;
+                    const baseMenuMem = Array.isArray(merchantMenusCache) ? merchantMenusCache.find((x) => String(x?.id || '') === id) : null;
+                    const fullPubMenu = sanitizeObjForRtdb({ ...(baseMenuMem && typeof baseMenuMem === 'object' ? baseMenuMem : {}), ...cleanMenu, id, docId: id });
+                    delete fullPubMenu.photos;
+                    delete fullPubMenu.images;
+                    const pubMenuComplete = Boolean(fullPubMenu.name && fullPubMenu.merchantId && fullPubMenu.price !== undefined && fullPubMenu.price !== null);
                     if (!(await writeCanon(`rtdb_food_menus/${id}`, cleanMenu, 7000))) return false;
                     await Promise.allSettled([
                         rtdbRequest(`food_menus/${id}`, 'PATCH', cleanMenu, 5500),
-                        rtdbRequest(`rtdb_public_catalog/menus/${id}`, 'PATCH', lightMenu, 4000),
-                        rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: nowTs }, 3000),
+                        ...(pubMenuComplete ? [
+                            rtdbRequest(`rtdb_public_catalog/menus/${id}`, 'PATCH', fullPubMenu, 4000),
+                            rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: nowTs }, 3000)
+                        ] : []),
                         rtdbBumpSyncVer('menus')
                     ]);
                     return true;
@@ -16233,118 +16244,138 @@
         const RTDB_MERCH_LIGHT_FIELDS = ['merchantName', 'storeName', 'name', 'ownerName', 'wa', 'balance', 'activationStatus', 'isActivated', 'isSuspended', 'suspended', 'suspendedByAdmin', 'deletedByAdmin', 'status', 'landmark', 'kecamatan', 'lat', 'lng', 'server', 'updatedAt'];
         const RTDB_MENU_LIGHT_FIELDS = ['merchantName', 'name', 'price', 'stock', 'category', 'description', 'approvalStatus', 'isAvailable', 'isActive', 'deletedByAdmin', 'status', 'variants', 'updatedAt', 'createdAt'];
 
+        function isCompleteCatalogMerchant(m) {
+            return Boolean(m && typeof m === 'object' && (m.merchantName || m.storeName || m.name) && (m.activationStatus || m.isActivated !== undefined));
+        }
+
+        function isCompleteCatalogMenu(item) {
+            return Boolean(item && typeof item === 'object' && item.merchantId && item.name && item.price !== undefined && item.price !== null);
+        }
+
         async function fetchLightFoodCatalogFromRtdb() {
             if (RTDB_DISABLED) return { cfg: null, mRows: null, menuRows: null };
             if (inFlightLightFoodCatalogPromise) return inFlightLightFoodCatalogPromise;
             inFlightLightFoodCatalogPromise = (async () => {
-                const [c1, c2, fastCat, usersMerchMap, canonMenuShallow] = await Promise.all([
-                    rtdbFetchNode('rtdb_app_config/food_config', 2600).catch(() => null),
-                    rtdbFetchNode('app_config/food_config', 2600).catch(() => null),
-                    rtdbFetchNode('rtdb_public_catalog', 3200).catch(() => null),
-                    rtdbFetchNode('rtdb_users/merchants', 3200).catch(() => null),
-                    rtdbFetchShallow('rtdb_food_menus', 2800).catch(() => null)
+                const [c1, c2, fastMenusRaw, usersMerchMap, canonMenuShallow] = await Promise.all([
+                    rtdbFetchNode('rtdb_app_config/food_config', 2800).catch(() => null),
+                    rtdbFetchNode('app_config/food_config', 2800).catch(() => null),
+                    rtdbFetchNode('rtdb_public_catalog/menus', 3200).catch(() => null),
+                    rtdbFetchNode('rtdb_users/merchants', 3800).catch(() => null),
+                    rtdbFetchShallow('rtdb_food_menus', 3200).catch(() => null)
                 ]);
                 const cfg = gsPickNewerRecord(c1, c2, true);
-                const fastMerchMap = (fastCat && fastCat.merchants && typeof fastCat.merchants === 'object') ? fastCat.merchants : null;
-                const fastMenuMap = (fastCat && fastCat.menus && typeof fastCat.menus === 'object') ? fastCat.menus : null;
+                const fastMenuMap = (fastMenusRaw && typeof fastMenusRaw === 'object') ? fastMenusRaw : {};
                 const hasUsersMerch = Boolean(usersMerchMap && typeof usersMerchMap === 'object' && Object.keys(usersMerchMap).length > 0);
-                const hasCanonShallow = Boolean(canonMenuShallow && typeof canonMenuShallow === 'object');
+                const hasCanonShallow = Boolean(canonMenuShallow && typeof canonMenuShallow === 'object' && Object.keys(canonMenuShallow).length > 0);
 
-                // Node kanonik rtdb_users/merchants selalu menjadi patokan utama agar status buka/hapus/ACC tidak berkedip data lama
+                // Node kanonik rtdb_users/merchants (hanya ~15 KB) selalu jadi satu-satunya patokan merchant agar tidak ada stub parsial
                 const mMergedMap = new Map();
-                const addMerchMap = (obj, onlyExistingOrNoCanon = false) => {
-                    if (!obj || typeof obj !== 'object') return;
-                    Object.entries(obj).forEach(([k, v]) => {
-                        if (!v || typeof v !== 'object') return;
-                        const id = String(v.id || v.docId || k).trim();
-                        if (!id) return;
-                        const prev = mMergedMap.get(id);
-                        if (onlyExistingOrNoCanon && hasUsersMerch && !prev) return;
-                        mMergedMap.set(id, prev ? gsPickNewerRecord(prev, { ...v, id }, true) : { ...v, id });
-                    });
-                };
                 if (hasUsersMerch) {
-                    addMerchMap(usersMerchMap, false);
-                    addMerchMap(fastMerchMap, true);
-                } else {
-                    addMerchMap(fastMerchMap, false);
-                }
-
-                // Jalur cepat: pakai rtdb_public_catalog/menus yang terverifikasi masih ada di node kanonik rtdb_food_menus
-                if (fastMenuMap && Object.keys(fastMenuMap).length > 0 && mMergedMap.size > 0) {
-                    const mRows = Array.from(mMergedMap.values());
-                    const menuRows = [];
-                    Object.entries(fastMenuMap).forEach(([k, v]) => {
+                    Object.entries(usersMerchMap).forEach(([k, v]) => {
                         if (!v || typeof v !== 'object') return;
                         const id = String(v.id || v.docId || k).trim();
-                        if (!id) return;
-                        if (hasCanonShallow && !canonMenuShallow[id]) return;
-                        menuRows.push({ ...v, id });
+                        if (id) mMergedMap.set(id, { ...v, id });
                     });
-                    // Cek apakah ada menu baru di node kanonik yang belum masuk mirror katalog (biasanya 0-3 item)
-                    if (hasCanonShallow) {
-                        const missingCanonIds = Object.keys(canonMenuShallow).filter((id) => !fastMenuMap[id]).slice(0, 12);
-                        if (missingCanonIds.length > 0) {
-                            const activeMerchIdsFast = new Set(mRows.filter((m) => isMerchantActiveForFoodCatalog(m)).map((m) => m.id));
-                            await rtdbRunPool(missingCanonIds, 6, async (id) => {
-                                const mid = await rtdbFetchNode(`rtdb_food_menus/${id}/merchantId`, 2000).catch(() => null);
-                                if (!mid || !activeMerchIdsFast.has(String(mid))) return;
-                                const obj = { id, docId: id, merchantId: String(mid) };
-                                await Promise.all(RTDB_MENU_LIGHT_FIELDS.map(async (f) => {
-                                    const val = await rtdbFetchNode(`rtdb_food_menus/${id}/${f}`, 2000).catch(() => null);
-                                    if (val !== null && val !== undefined) obj[f] = val;
-                                }));
-                                if (obj.name) menuRows.push(obj);
-                            });
-                        }
+                } else {
+                    const fastMerchFallback = await rtdbFetchNode('rtdb_public_catalog/merchants', 3000).catch(() => null);
+                    if (fastMerchFallback && typeof fastMerchFallback === 'object') {
+                        Object.entries(fastMerchFallback).forEach(([k, v]) => {
+                            if (!isCompleteCatalogMerchant(v)) return;
+                            const id = String(v.id || v.docId || k).trim();
+                            if (id) mMergedMap.set(id, { ...v, id });
+                        });
                     }
-                    return { cfg, mRows, menuRows };
+                    if (mMergedMap.size === 0) {
+                        const sm = await rtdbFetchShallow('merchants', 3000).catch(() => null);
+                        const mIds = sm && typeof sm === 'object' ? Object.keys(sm) : [];
+                        await rtdbRunPool(mIds, 10, async (id) => {
+                            const isOnline = await rtdbFetchNode(`merchants/${id}/isOnline`, 2400);
+                            if (isOnline !== true && isOnline !== 'true') return;
+                            const obj = { id, isOnline: true };
+                            await Promise.all(RTDB_MERCH_LIGHT_FIELDS.map(async (f) => {
+                                const val = await rtdbFetchNode(`merchants/${id}/${f}`, 2400);
+                                if (val !== null && val !== undefined) obj[f] = val;
+                            }));
+                            if (isCompleteCatalogMerchant(obj)) mMergedMap.set(id, obj);
+                        });
+                    }
                 }
 
-                let mRows = Array.from(mMergedMap.values()).filter((m) => m && (m.isOnline === true || m.isOnline === 'true'));
-                if (!mRows.length && !(usersMerchMap && typeof usersMerchMap === 'object')) {
-                    const sm = await rtdbFetchShallow('merchants', 3000).catch(() => null);
-                    const mIds = sm && typeof sm === 'object' ? Object.keys(sm) : [];
-                    await rtdbRunPool(mIds, 8, async (id) => {
-                        const isOnline = await rtdbFetchNode(`merchants/${id}/isOnline`, 2200);
-                        if (isOnline !== true && isOnline !== 'true') return;
-                        const obj = { id, isOnline: true };
-                        await Promise.all(RTDB_MERCH_LIGHT_FIELDS.map(async (f) => {
-                            const v = await rtdbFetchNode(`merchants/${id}/${f}`, 2200);
-                            if (v !== null && v !== undefined) obj[f] = v;
-                        }));
-                        mRows.push(obj);
-                    });
-                }
+                const mRows = Array.from(mMergedMap.values());
                 const activeMerchIds = new Set(mRows.filter((m) => isMerchantActiveForFoodCatalog(m)).map((m) => m.id));
-                const [sf1, sf2] = await Promise.all([
-                    rtdbFetchShallow('rtdb_food_menus', 3200).catch(() => null),
-                    rtdbFetchShallow('food_menus', 3200).catch(() => null)
-                ]);
-                const fSet = new Set([...(sf1 && typeof sf1 === 'object' ? Object.keys(sf1) : []), ...(sf2 && typeof sf2 === 'object' ? Object.keys(sf2) : [])]);
-                const fIds = Array.from(fSet);
-                if (!mRows.length && !fIds.length && !(usersMerchMap && typeof usersMerchMap === 'object')) return { cfg, mRows: null, menuRows: null };
-                const menuRows = [];
-                if (activeMerchIds.size > 0 && fIds.length > 0) {
-                    await rtdbRunPool(fIds, 12, async (id) => {
-                        let baseNode = (sf1 && sf1[id]) ? 'rtdb_food_menus' : 'food_menus';
-                        if (sf1 && sf1[id] && sf2 && sf2[id]) {
-                            const [u1, u2] = await Promise.all([
-                                rtdbFetchNode(`rtdb_food_menus/${id}/updatedAt`, 2000).catch(() => 0),
-                                rtdbFetchNode(`food_menus/${id}/updatedAt`, 2000).catch(() => 0)
-                            ]);
-                            if (Number(u2 || 0) > Number(u1 || 0)) baseNode = 'food_menus';
+                if (!mRows.length && !hasCanonShallow && !Object.keys(fastMenuMap).length) {
+                    return { cfg, mRows: null, menuRows: null };
+                }
+
+                // Ambil dari rtdb_public_catalog/menus HANYA record yang LENGKAP (punya name, merchantId, price) dan masih ada di kanonik
+                const menuById = new Map();
+                const otherMerchFastIds = new Set();
+                Object.entries(fastMenuMap).forEach(([k, v]) => {
+                    if (!v || typeof v !== 'object') return;
+                    const id = String(v.id || v.docId || k).trim();
+                    if (!id) return;
+                    if (hasCanonShallow && !canonMenuShallow[id]) return;
+                    if (!isCompleteCatalogMenu(v)) return;
+                    const mid = String(v.merchantId || '');
+                    if (!activeMerchIds.has(mid)) {
+                        otherMerchFastIds.add(id);
+                        return;
+                    }
+                    menuById.set(id, { ...v, id, docId: id, merchantId: mid });
+                });
+
+                // Untuk SEMUA menu di node kanonik rtdb_food_menus yang BELUM lengkap / masih stub parsial di katalog: tarik 2-fase tenang + retry (TANPA slice limit!)
+                const fetchCatFieldRetry = async (path, tmo = 3600) => {
+                    let val = await rtdbFetchNode(path, tmo).catch(() => null);
+                    if (val === null) {
+                        await new Promise((r) => setTimeout(r, 120));
+                        val = await rtdbFetchNode(path, tmo + 400).catch(() => null);
+                    }
+                    return val;
+                };
+                if (activeMerchIds.size > 0 && hasCanonShallow) {
+                    const needFetchIds = Object.keys(canonMenuShallow).filter((id) => !menuById.has(id) && !otherMerchFastIds.has(id));
+                    if (needFetchIds.length > 0) {
+                        // Fase 1: cocokkan merchantId (pool 8, super ringan)
+                        const matchedActive = [];
+                        await rtdbRunPool(needFetchIds, 8, async (id) => {
+                            const mid = await fetchCatFieldRetry(`rtdb_food_menus/${id}/merchantId`, 3400);
+                            if (mid && activeMerchIds.has(String(mid))) {
+                                matchedActive.push({ id, merchantId: String(mid) });
+                            }
+                        });
+                        // Fase 2: ambil detail teks menu untuk merchant aktif saja (pool 4 agar koneksi tidak timeout & tidak ada menu hilang!)
+                        await rtdbRunPool(matchedActive, 4, async ({ id, merchantId }) => {
+                            const obj = { id, docId: id, merchantId };
+                            await Promise.all(RTDB_MENU_LIGHT_FIELDS.map(async (f) => {
+                                const val = await fetchCatFieldRetry(`rtdb_food_menus/${id}/${f}`, 3600);
+                                if (val !== null && val !== undefined) obj[f] = val;
+                            }));
+                            if (isCompleteCatalogMenu(obj)) menuById.set(id, obj);
+                        });
+                    }
+                } else if (activeMerchIds.size > 0 && !hasCanonShallow && menuById.size === 0) {
+                    // Fallback terakhir jika shallow rtdb_food_menus gagal sesaat
+                    const sf2 = await rtdbFetchShallow('food_menus', 3200).catch(() => null);
+                    const fIds = sf2 && typeof sf2 === 'object' ? Object.keys(sf2) : [];
+                    const matchedFallback = [];
+                    await rtdbRunPool(fIds, 8, async (id) => {
+                        const mid = await fetchCatFieldRetry(`food_menus/${id}/merchantId`, 3200);
+                        if (mid && activeMerchIds.has(String(mid))) {
+                            matchedFallback.push({ id, merchantId: String(mid) });
                         }
-                        const mid = await rtdbFetchNode(`${baseNode}/${id}/merchantId`, 2200);
-                        if (!mid || !activeMerchIds.has(String(mid))) return;
-                        const obj = { id, docId: id, merchantId: String(mid) };
+                    });
+                    await rtdbRunPool(matchedFallback, 4, async ({ id, merchantId }) => {
+                        const obj = { id, docId: id, merchantId };
                         await Promise.all(RTDB_MENU_LIGHT_FIELDS.map(async (f) => {
-                            const v = await rtdbFetchNode(`${baseNode}/${id}/${f}`, 2200);
-                            if (v !== null && v !== undefined) obj[f] = v;
+                            const val = await fetchCatFieldRetry(`food_menus/${id}/${f}`, 3400);
+                            if (val !== null && val !== undefined) obj[f] = val;
                         }));
-                        menuRows.push(obj);
+                        if (isCompleteCatalogMenu(obj)) menuById.set(id, obj);
                     });
                 }
+
+                const menuRows = Array.from(menuById.values()).sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
                 return { cfg, mRows, menuRows };
             })().finally(() => { inFlightLightFoodCatalogPromise = null; });
             return inFlightLightFoodCatalogPromise;
@@ -19450,36 +19481,49 @@
                                     otherMerchIds.add(id);
                                     return;
                                 }
-                                if (mid === merchId && (!hasCanon || sfCanon[id])) {
+                                if (mid === merchId && isCompleteCatalogMenu(v) && (!hasCanon || sfCanon[id])) {
                                     fastById.set(id, { ...v, id, merchantId: merchId });
                                 }
                             });
                         }
 
-                        // Ambil semua ID milik merchant dari node kanonik rtdb_food_menus (prioritas utama!) + mirror food_menus jika lebih baru
+                        // Ambil semua ID milik merchant dari node kanonik rtdb_food_menus (prioritas utama!) + mirror food_menus hanya jika lebih baru / tidak ada di kanonik
                         const candidateIds = Array.from(new Set([
                             ...(hasCanon ? Object.keys(sfCanon) : []),
                             ...(hasMirror ? Object.keys(sfMirror) : [])
                         ])).filter((id) => !window.__localDeletedMenuIds.has(id) && (!otherMerchIds.has(id) || (hasCanon && sfCanon[id] && !hasFast)));
 
                         const exactRows = [];
-                        await rtdbRunPool(candidateIds, 10, async (id) => {
+                        const fetchMerchFieldRetry = async (path, tmo = 3600) => {
+                            let val = await rtdbFetchNode(path, tmo).catch(() => null);
+                            if (val === null) {
+                                await new Promise((r) => setTimeout(r, 120));
+                                val = await rtdbFetchNode(path, tmo + 400).catch(() => null);
+                            }
+                            return val;
+                        };
+                        // Fase 1: cocokkan merchantId (pool 8, super ringan)
+                        const matchedMerchMenus = [];
+                        await rtdbRunPool(candidateIds, 8, async (id) => {
                             let baseNode = (hasCanon && sfCanon[id]) ? 'rtdb_food_menus' : 'food_menus';
                             if (hasCanon && sfCanon[id] && hasMirror && sfMirror[id]) {
                                 const [u1, u2] = await Promise.all([
-                                    rtdbFetchNode(`rtdb_food_menus/${id}/updatedAt`, 2200).catch(() => 0),
-                                    rtdbFetchNode(`food_menus/${id}/updatedAt`, 2200).catch(() => 0)
+                                    rtdbFetchNode(`rtdb_food_menus/${id}/updatedAt`, 2600).catch(() => 0),
+                                    rtdbFetchNode(`food_menus/${id}/updatedAt`, 2600).catch(() => 0)
                                 ]);
                                 if (Number(u2 || 0) > Number(u1 || 0)) baseNode = 'food_menus';
                             }
-                            const mid = await rtdbFetchNode(`${baseNode}/${id}/merchantId`, 2500).catch(() => null);
-                            if (String(mid || '') !== merchId) return;
+                            const mid = await fetchMerchFieldRetry(`${baseNode}/${id}/merchantId`, 3500);
+                            if (String(mid || '') === merchId) matchedMerchMenus.push({ id, baseNode });
+                        });
+                        // Fase 2: ambil detail teks menu milik merchant ini (pool 4 agar koneksi tidak timeout!)
+                        await rtdbRunPool(matchedMerchMenus, 4, async ({ id, baseNode }) => {
                             const obj = { ...(fastById.get(id) || {}), id, docId: id, merchantId: merchId };
                             await Promise.all(MERCH_MENU_RTDB_FIELDS.map(async (f) => {
-                                const v = await rtdbFetchNode(`${baseNode}/${id}/${f}`, 2500).catch(() => null);
+                                const v = await fetchMerchFieldRetry(`${baseNode}/${id}/${f}`, 3600);
                                 if (v !== null && v !== undefined) obj[f] = v;
                             }));
-                            if (obj.name || obj.price !== undefined) exactRows.push(obj);
+                            if (isCompleteCatalogMenu(obj) || obj.name) exactRows.push(obj);
                         });
 
                         // Jika fetch detail kanonik berhasil, pakai hasil kanonik (jangan biarkan item lama dari mirror muncul lagi!)
