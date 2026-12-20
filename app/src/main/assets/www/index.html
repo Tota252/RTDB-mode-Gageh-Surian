@@ -4082,7 +4082,7 @@
         const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
         const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
         const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
-        const OFFICIAL_OTA_MIN_VERSION = '2.2.3';
+        const OFFICIAL_OTA_MIN_VERSION = '2.2.4';
         const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
@@ -5819,14 +5819,22 @@
                 const id = String(docId || '').trim();
                 if (!col || !id || !payloadObj || typeof payloadObj !== 'object') return false;
                 const nowTs = Date.now();
+                const writeCanon = async (path, body, tmo = 6500) => {
+                    let res = await rtdbRequest(path, 'PATCH', body, tmo);
+                    if (!res?.ok) {
+                        await new Promise((r) => setTimeout(r, 250));
+                        res = await rtdbRequest(path, 'PATCH', body, Math.max(tmo, 7500));
+                    }
+                    return Boolean(res?.ok);
+                };
                 if (col === 'passengers') {
                     const cleanPax = sanitizeObjForRtdb({ ...payloadObj, id, updatedAt: payloadObj.updatedAt || nowTs });
-                    const [r1, r2] = await Promise.all([
-                        rtdbRequest(`rtdb_users/passengers/${id}`, 'PATCH', cleanPax, 4000),
-                        rtdbRequest(`passengers/${id}`, 'PATCH', cleanPax, 4500)
+                    if (!(await writeCanon(`rtdb_users/passengers/${id}`, cleanPax, 6000))) return false;
+                    await Promise.allSettled([
+                        rtdbRequest(`passengers/${id}`, 'PATCH', cleanPax, 4500),
+                        rtdbBumpSyncVer('accounts')
                     ]);
-                    rtdbBumpSyncVer('accounts');
-                    return Boolean(r1?.ok || r2?.ok);
+                    return true;
                 }
                 if (col === 'merchants') {
                     const cleanMerch = sanitizeObjForRtdb({ ...payloadObj, id, updatedAt: payloadObj.updatedAt || nowTs });
@@ -5837,15 +5845,15 @@
                     delete cleanMerch.storeSidePhoto;
                     if (!cleanMerch.__allowRtdbBalanceWrite) delete cleanMerch.balance;
                     delete cleanMerch.__allowRtdbBalanceWrite;
-                    const [r1, r2] = await Promise.all([
-                        rtdbRequest(`rtdb_users/merchants/${id}`, 'PATCH', cleanMerch, 4000),
+                    if (!(await writeCanon(`rtdb_users/merchants/${id}`, cleanMerch, 6000))) return false;
+                    await Promise.allSettled([
                         rtdbRequest(`merchants/${id}`, 'PATCH', cleanMerch, 4500),
-                        rtdbRequest(`rtdb_public_catalog/merchants/${id}`, 'PATCH', cleanMerch, 4000).catch(() => null),
-                        rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: nowTs }, 3000).catch(() => null)
+                        rtdbRequest(`rtdb_public_catalog/merchants/${id}`, 'PATCH', cleanMerch, 4000),
+                        rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: nowTs }, 3000),
+                        rtdbBumpSyncVer('accounts'),
+                        rtdbBumpSyncVer('menus')
                     ]);
-                    rtdbBumpSyncVer('accounts');
-                    rtdbBumpSyncVer('menus');
-                    return Boolean(r1?.ok || r2?.ok);
+                    return true;
                 }
                 if (col === 'drivers') {
                     const cleanDrv = sanitizeObjForRtdb({ ...payloadObj, id, updatedAt: payloadObj.updatedAt || nowTs });
@@ -5856,50 +5864,47 @@
                     delete cleanDrv.formalPhoto;
                     if (!cleanDrv.__allowRtdbBalanceWrite) delete cleanDrv.balance;
                     delete cleanDrv.__allowRtdbBalanceWrite;
-                    const [r1, r2] = await Promise.all([
-                        rtdbRequest(`rtdb_users/drivers/${id}`, 'PATCH', cleanDrv, 4000),
-                        rtdbRequest(`drivers/${id}`, 'PATCH', cleanDrv, 4500)
+                    if (!(await writeCanon(`rtdb_users/drivers/${id}`, cleanDrv, 6000))) return false;
+                    await Promise.allSettled([
+                        rtdbRequest(`drivers/${id}`, 'PATCH', cleanDrv, 4500),
+                        rtdbBumpSyncVer('accounts')
                     ]);
-                    rtdbBumpSyncVer('accounts');
-                    return Boolean(r1?.ok || r2?.ok);
+                    return true;
                 }
                 if (col === 'food_menus') {
                     const cleanMenu = sanitizeObjForRtdb({ ...payloadObj, id, docId: id, updatedAt: payloadObj.updatedAt || nowTs });
                     const lightMenu = { ...cleanMenu };
                     delete lightMenu.photos;
                     delete lightMenu.images;
-                    const [r1, r2] = await Promise.all([
-                        rtdbRequest(`rtdb_food_menus/${id}`, 'PATCH', cleanMenu, 5500),
+                    if (!(await writeCanon(`rtdb_food_menus/${id}`, cleanMenu, 7000))) return false;
+                    await Promise.allSettled([
                         rtdbRequest(`food_menus/${id}`, 'PATCH', cleanMenu, 5500),
-                        rtdbRequest(`rtdb_public_catalog/menus/${id}`, 'PATCH', lightMenu, 4000).catch(() => null),
-                        rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: nowTs }, 3000).catch(() => null)
+                        rtdbRequest(`rtdb_public_catalog/menus/${id}`, 'PATCH', lightMenu, 4000),
+                        rtdbRequest('rtdb_public_catalog', 'PATCH', { updatedAt: nowTs }, 3000),
+                        rtdbBumpSyncVer('menus')
                     ]);
-                    rtdbBumpSyncVer('menus');
-                    return Boolean(r1?.ok || r2?.ok);
+                    return true;
                 }
                 if (col === 'orders') {
                     const cleanOrd = sanitizeObjForRtdb({ ...payloadObj, trxId: payloadObj.trxId || id, id, updatedAt: payloadObj.updatedAt || nowTs });
-                    const tasks = [
-                        rtdbRequest(`rtdb_orders/${id}`, 'PATCH', cleanOrd, 5000),
-                        rtdbRequest(`orders/${id}`, 'PATCH', cleanOrd, 5000)
-                    ];
+                    if (!(await writeCanon(`rtdb_orders/${id}`, cleanOrd, 6500))) return false;
+                    const tasks = [rtdbRequest(`orders/${id}`, 'PATCH', cleanOrd, 5000)];
                     if (cleanOrd.paxId) tasks.push(rtdbRequest(`rtdb_orders_by_pax/${toRtdbSafeKey(cleanOrd.paxId)}/${id}`, 'PATCH', cleanOrd, 4200));
                     if (cleanOrd.driverId) tasks.push(rtdbRequest(`rtdb_orders_by_driver/${toRtdbSafeKey(cleanOrd.driverId)}/${id}`, 'PATCH', cleanOrd, 4200));
                     if (cleanOrd.merchantId) tasks.push(rtdbRequest(`rtdb_orders_by_merchant/${toRtdbSafeKey(cleanOrd.merchantId)}/${id}`, 'PATCH', cleanOrd, 4200));
                     if (cleanOrd.targetDriverId) tasks.push(rtdbRequest(`rtdb_orders_by_target/${toRtdbSafeKey(cleanOrd.targetDriverId)}/${id}`, 'PATCH', cleanOrd, 4200));
-                    const results = await Promise.all(tasks);
-                    rtdbBumpSyncVer('orders');
-                    return results.some((r) => Boolean(r?.ok));
+                    tasks.push(rtdbBumpSyncVer('orders'));
+                    await Promise.allSettled(tasks);
+                    return true;
                 }
                 if (['topups', 'cs_reports', 'account_locations', 'device_locations', 'app_config', 'server_configs', 'broadcasts', 'status_notifications'].includes(col)) {
                     const cleanDoc = sanitizeObjForRtdb({ ...payloadObj, id, updatedAt: payloadObj.updatedAt || nowTs });
-                    const [r1, r2] = await Promise.all([
-                        rtdbRequest(`rtdb_${col}/${id}`, 'PATCH', cleanDoc, 4200),
-                        rtdbRequest(`${col}/${id}`, 'PATCH', cleanDoc, 4500)
-                    ]);
-                    if (col === 'topups') rtdbBumpSyncVer('topups');
-                    else if (col === 'app_config' || col === 'server_configs') rtdbBumpSyncVer('config');
-                    return Boolean(r1?.ok || r2?.ok);
+                    if (!(await writeCanon(`rtdb_${col}/${id}`, cleanDoc, 6000))) return false;
+                    const side = [rtdbRequest(`${col}/${id}`, 'PATCH', cleanDoc, 4500)];
+                    if (col === 'topups') side.push(rtdbBumpSyncVer('topups'));
+                    else if (col === 'app_config' || col === 'server_configs') side.push(rtdbBumpSyncVer('config'));
+                    await Promise.allSettled(side);
+                    return true;
                 }
                 return false;
             } catch (_) {
@@ -16061,7 +16066,14 @@
                 const menuRows = [];
                 if (activeMerchIds.size > 0 && fIds.length > 0) {
                     await rtdbRunPool(fIds, 8, async (id) => {
-                        const baseNode = (sf1 && sf1[id]) ? 'rtdb_food_menus' : 'food_menus';
+                        let baseNode = (sf1 && sf1[id]) ? 'rtdb_food_menus' : 'food_menus';
+                        if (sf1 && sf1[id] && sf2 && sf2[id]) {
+                            const [u1, u2] = await Promise.all([
+                                rtdbFetchNode(`rtdb_food_menus/${id}/updatedAt`, 2500).catch(() => 0),
+                                rtdbFetchNode(`food_menus/${id}/updatedAt`, 2500).catch(() => 0)
+                            ]);
+                            if (Number(u2 || 0) > Number(u1 || 0)) baseNode = 'food_menus';
+                        }
                         const mid = await rtdbFetchNode(`${baseNode}/${id}/merchantId`, 3000);
                         if (!mid || !activeMerchIds.has(String(mid))) return;
                         const obj = { id, docId: id, merchantId: String(mid) };
