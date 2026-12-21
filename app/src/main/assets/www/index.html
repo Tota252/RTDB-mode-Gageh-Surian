@@ -3747,6 +3747,8 @@
         };
 
         let peerConnection = null, localAudioStream = null, remoteAudioStream = null, callDurationTimer = null, callSeconds = 0, isMicMuted = false, isSpeakerLoud = true, currentCallRole = null, remoteOfferApplied = false, remoteAnswerApplied = false, pendingIceCandidates = [], activeCallSessionId = null, iceReconnectTimer = null, audioPlaybackRetryTimer = null, isAnsweringVoiceCall = false, lastHandledOfferUpdatedAt = 0;
+        let currentCallId = null, currentCallStatus = null, lastCallStatusTs = 0;
+        const callStateById = new Map();
 
         function generateRandomCode(length) {
             const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
@@ -3773,26 +3775,42 @@
             return text.replace(/(\+62|62|0)[\s-]?8[1-9][0-9\s-]{6,13}|\b\d{9,15}\b/g, '[Nomor Disembunyikan]');
         }
 
-        function compressImageToDataUrl(file, maxSide = 820, quality = 0.72) {
+        function compressImageToDataUrl(file, maxWidth = 1280, quality = 0.75) {
             return new Promise((resolve, reject) => {
+                if (!file) return reject(new Error('File foto tidak ditemukan.'));
                 const reader = new FileReader();
                 reader.onload = (e) => {
                     const img = new Image();
                     img.onload = () => {
-                        let w = img.width, h = img.height;
-                        if (w > maxSide || h > maxSide) {
-                            if (w > h) { h = Math.round((h * maxSide) / w); w = maxSide; }
-                            else { w = Math.round((w * maxSide) / h); h = maxSide; }
+                        try {
+                            let w = img.naturalWidth || img.width || 0;
+                            let h = img.naturalHeight || img.height || 0;
+                            if (!w || !h) return reject(new Error('Dimensi gambar tidak valid (0x0).'));
+                            if (w > maxWidth || h > maxWidth) {
+                                if (w >= h) { h = Math.max(1, Math.round((h * maxWidth) / w)); w = maxWidth; }
+                                else { w = Math.max(1, Math.round((w * maxWidth) / h)); h = maxWidth; }
+                            }
+                            const canvas = document.createElement('canvas');
+                            canvas.width = w;
+                            canvas.height = h;
+                            const ctx = canvas.getContext('2d');
+                            if (!ctx) return reject(new Error('Canvas tidak didukung di perangkat ini.'));
+                            ctx.fillStyle = '#ffffff';
+                            ctx.fillRect(0, 0, w, h);
+                            ctx.drawImage(img, 0, 0, w, h);
+                            const out = canvas.toDataURL('image/jpeg', quality);
+                            if (!out || !out.startsWith('data:image/')) {
+                                return reject(new Error('Gagal mengonversi foto ke JPEG.'));
+                            }
+                            resolve(out);
+                        } catch (convErr) {
+                            reject(new Error(convErr?.message || 'Gagal memproses kompresi foto.'));
                         }
-                        const canvas = document.createElement('canvas');
-                        canvas.width = w; canvas.height = h;
-                        canvas.getContext('2d').drawImage(img, 0, 0, w, h);
-                        resolve(canvas.toDataURL('image/jpeg', quality));
                     };
-                    img.onerror = reject;
-                    img.src = e.target.result;
+                    img.onerror = () => reject(new Error('Format gambar tidak dapat didekode oleh WebView.'));
+                    img.src = e.target?.result;
                 };
-                reader.onerror = reject;
+                reader.onerror = () => reject(new Error(reader.error?.message || 'Gagal membaca file dari penyimpanan perangkat.'));
                 reader.readAsDataURL(file);
             });
         }
@@ -5842,7 +5860,7 @@
                 const updates = {};
                 updates[`rtdb_calls/${callId}`] = { ...clean, trxId: callId, updatedAt: Date.now() };
                 if (clean.receiverId) {
-                    if (clean.status === 'ended' || clean.status === 'connected') {
+                    if (clean.status === 'ended' || clean.status === 'connected' || clean.status === 'answered') {
                         updates[`rtdb_calls_by_user/${clean.receiverId}/${callId}`] = null;
                     } else {
                         updates[`rtdb_calls_by_user/${clean.receiverId}/${callId}`] = {
@@ -6369,8 +6387,9 @@
                     if (role !== 'merchant' && ownedOrdersSnap) {
                         ownedOrdersSnap.forEach((docSnap) => {
                             const o = docSnap.data();
+                            if (!o || !o.trxId || !recordAndCheckOrderFreshness(o)) return;
                             const finishedFood = role === 'passenger' && isFoodOrderService(o) && Boolean(o.foodBuyerConfirmedAt);
-                            if (o && ['searching', 'accepted', 'arrived'].includes(o.status) && !finishedFood) {
+                            if (['searching', 'accepted', 'arrived'].includes(o.status) && !finishedFood) {
                                 const ts = Number(o.reactivatedByAdminAt || o.offerSentAt || o.createdAt || 0);
                                 const bestTs = liveActiveOrder ? Number(liveActiveOrder.reactivatedByAdminAt || liveActiveOrder.offerSentAt || liveActiveOrder.createdAt || 0) : -1;
                                 if (!liveActiveOrder || ts >= bestTs) {
@@ -6384,7 +6403,7 @@
                         const merchOrders = [];
                         ownedOrdersSnap.forEach((docSnap) => {
                             const o = docSnap.data();
-                            if (o && o.trxId) merchOrders.push(o);
+                            if (o && o.trxId && recordAndCheckOrderFreshness(o)) merchOrders.push(o);
                         });
                         if (typeof handleMerchantOrdersUpdate === 'function') {
                             handleMerchantOrdersUpdate(merchOrders);
@@ -6435,7 +6454,7 @@
                             }
                         });
                         const forceUpdOpen = !document.getElementById('modal-force-update')?.classList.contains('hidden');
-                        if (incomingCandidate && !forceUpdOpen && !isOfferDismissedLocally(incomingCandidate)) {
+                        if (incomingCandidate && !forceUpdOpen && recordAndCheckOrderFreshness(incomingCandidate) && !isOfferDismissedLocally(incomingCandidate) && !hasOrderEventHandled(incomingCandidate.trxId, incomingCandidate.status || 'searching') && !hasOrderEventHandled(incomingCandidate.trxId, 'accepted') && !hasOrderEventHandled(incomingCandidate.trxId, 'rejected')) {
                             const prevInc = appState.incomingOrderData;
                             const isSameOffer = prevInc &&
                                 prevInc.trxId === incomingCandidate.trxId &&
@@ -6451,7 +6470,7 @@
                     // Cek panggilan suara masuk via RTDB untuk SEMUA role
                     if (rtdbUserCallsMap && typeof rtdbUserCallsMap === 'object' && typeof handleIncomingCallSnapshotData === 'function') {
                         const ringEntry = rtdbMapToArray(rtdbUserCallsMap, 'trxId').find((c) => c && c.status === 'ringing' && c.receiverId === userId);
-                        if (ringEntry) {
+                        if (ringEntry && canTransitionCallState(ringEntry.trxId, 'ringing', Number(ringEntry.updatedAt || ringEntry.offerUpdatedAt || ringEntry.createdAt || 0))) {
                             const fullCall = await rtdbFetchNode(`rtdb_calls/${ringEntry.trxId}`, 3000).catch(() => null);
                             await handleIncomingCallSnapshotData(ringEntry.trxId, fullCall || ringEntry);
                         }
@@ -7613,8 +7632,88 @@
         const ACTIVE_ORDER_STATUSES = new Set(['searching', 'accepted', 'arrived']);
         const PROCESSED_ORDERS_STORAGE_KEY = 'gageh_processed_order_ids_v1';
         const DISMISSED_ORDERS_STORAGE_KEY = 'gageh_dismissed_order_ids_v1';
+        const HANDLED_ORDER_EVENTS_STORAGE_KEY = 'gageh_handled_order_events_v1';
         const processedOrderIdsMem = new Map();
         const dismissedOrderIdsMem = new Map();
+        const handledOrderEvents = new Set();
+        const orderLatestUpdatedAtMem = new Map();
+        let handledOrderEventsHydrated = false;
+
+        function hydrateHandledOrderEvents() {
+            if (handledOrderEventsHydrated) return;
+            handledOrderEventsHydrated = true;
+            try {
+                const raw = localStorage.getItem(HANDLED_ORDER_EVENTS_STORAGE_KEY);
+                const arr = raw ? JSON.parse(raw) : [];
+                if (Array.isArray(arr)) {
+                    arr.forEach((k) => { if (typeof k === 'string' && k) handledOrderEvents.add(k); });
+                }
+            } catch (_) {}
+        }
+        function buildOrderEventKey(trxId, status) {
+            const oid = String(trxId || '').trim();
+            const st = normalizeOrderStatus(status);
+            return (oid && st) ? `${oid}:${st}` : '';
+        }
+        function hasOrderEventHandled(trxId, status) {
+            hydrateHandledOrderEvents();
+            const k = buildOrderEventKey(trxId, status);
+            return k ? handledOrderEvents.has(k) : false;
+        }
+        function markOrderEventHandled(trxId, status) {
+            hydrateHandledOrderEvents();
+            const k = buildOrderEventKey(trxId, status);
+            if (!k) return;
+            if (handledOrderEvents.has(k)) handledOrderEvents.delete(k);
+            handledOrderEvents.add(k);
+            while (handledOrderEvents.size > 160) {
+                const oldest = handledOrderEvents.values().next().value;
+                if (oldest === undefined) break;
+                handledOrderEvents.delete(oldest);
+            }
+            try {
+                localStorage.setItem(HANDLED_ORDER_EVENTS_STORAGE_KEY, JSON.stringify(Array.from(handledOrderEvents)));
+            } catch (_) {}
+        }
+        function getOrderEffectiveTimestamp(order) {
+            if (!order || typeof order !== 'object') return 0;
+            return Math.max(
+                Number(order.updatedAt || 0),
+                Number(order.completedAt || 0),
+                Number(order.cancelledAt || 0),
+                Number(order.foodBuyerConfirmedAt || 0),
+                Number(order.merchantHandedOverAt || 0),
+                Number(order.merchantPreparedAt || 0),
+                Number(order.foodArrivedAt || 0),
+                Number(order.adminVerifiedAt || 0),
+                Number(order.foodPaymentSubmittedAt || 0),
+                Number(order.foodDriverFoundAt || 0),
+                Number(order.reactivatedByAdminAt || 0),
+                Number(order.offerSentAt || 0),
+                Number(order.createdAt || 0)
+            );
+        }
+        function recordAndCheckOrderFreshness(order) {
+            if (!order || typeof order !== 'object') return false;
+            const oid = String(order.trxId || order.id || '').trim();
+            if (!oid) return true;
+            const incomingTs = getOrderEffectiveTimestamp(order);
+            const prev = orderLatestUpdatedAtMem.get(oid);
+            if (prev && incomingTs > 0 && prev.ts > 0 && incomingTs < prev.ts) {
+                if (isTerminalOrderStatus(order.status) && !isTerminalOrderStatus(prev.status)) {
+                    orderLatestUpdatedAtMem.set(oid, { ts: prev.ts, status: order.status });
+                    return true;
+                }
+                return false;
+            }
+            const nextTs = prev ? Math.max(prev.ts, incomingTs) : incomingTs;
+            orderLatestUpdatedAtMem.set(oid, { ts: nextTs, status: order.status || prev?.status || '' });
+            if (orderLatestUpdatedAtMem.size > 200) {
+                const oldest = orderLatestUpdatedAtMem.keys().next().value;
+                if (oldest !== undefined) orderLatestUpdatedAtMem.delete(oldest);
+            }
+            return true;
+        }
 
         function normalizeOrderStatus(status) {
             return String(status || '').trim().toLowerCase();
@@ -9601,6 +9700,7 @@
                     let liveOrder = null;
                     snap.forEach((docSnap) => {
                         const o = { ...(docSnap.data() || {}), trxId: docSnap.data()?.trxId || docSnap.id };
+                        if (!recordAndCheckOrderFreshness(o)) return;
                         const st = normalizeOrderStatus(o.status);
                         const fs = normalizeOrderStatus(o.foodStatus);
                         const procAt = getProcessedOrderTimestamp(o.trxId);
@@ -9671,6 +9771,7 @@
                 }
                 const orderData = snap.data() || {};
                 const order = { ...orderData, trxId: orderData.trxId || snap.id || watchedOrderId };
+                if (!recordAndCheckOrderFreshness(order)) return;
                 const prevData = appState.activeOrderData;
                 const prevStatus = prevData?.status;
                 const roundTag = order.offerRound ? `-r${order.offerRound}` : '';
@@ -10579,7 +10680,7 @@
                 return showDialog('Format Tidak Valid', 'Harap pilih file foto formal (gambar) dari galeri Anda.', 'error');
             }
             try {
-                const compressed = await compressImageToDataUrl(file, 640, 0.78);
+                const compressed = await compressImageToDataUrl(file, 1280, 0.75);
                 pendingDriverFormalPhotoDataUrl = compressed;
                 pendingDriverFormalPhotoFileName = file.name || 'foto-formal-driver.jpg';
                 const prevImg = document.getElementById('reg-drv-formal-preview-img');
@@ -10588,10 +10689,10 @@
                 if (fileNameEl) fileNameEl.innerText = pendingDriverFormalPhotoFileName;
                 document.getElementById('reg-drv-formal-placeholder')?.classList.add('hidden');
                 document.getElementById('reg-drv-formal-preview-box')?.classList.remove('hidden');
-            } catch (_) {
-                showDialog('Gagal Memuat Foto', 'Foto tidak dapat diproses. Silakan pilih foto lain dari galeri.', 'error');
+            } catch (err) {
+                showDialog('Gagal Memuat Foto', `Foto tidak dapat diproses: ${err?.message || 'Silakan pilih foto lain dari galeri.'}`, 'error');
             } finally {
-                inputEl.value = '';
+                if (inputEl) inputEl.value = '';
             }
         };
 
@@ -10603,7 +10704,7 @@
                 return showDialog('Format Tidak Valid', 'Harap pilih file foto formal (gambar) dari galeri Anda.', 'error');
             }
             try {
-                const compressed = await compressImageToDataUrl(file, 640, 0.78);
+                const compressed = await compressImageToDataUrl(file, 1280, 0.75);
                 pendingMissingDriverFormalPhotoDataUrl = compressed;
                 pendingMissingDriverFormalPhotoFileName = file.name || 'foto-formal-driver.jpg';
                 const prevImg = document.getElementById('drv-req-formal-preview-img');
@@ -10617,10 +10718,10 @@
                     saveBtn.disabled = false;
                     saveBtn.className = 'w-full mt-4 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold py-3.5 rounded-xl text-xs shadow-lg transition cursor-pointer';
                 }
-            } catch (_) {
-                showDialog('Gagal Memuat Foto', 'Foto tidak dapat diproses. Silakan pilih foto lain dari galeri.', 'error');
+            } catch (err) {
+                showDialog('Gagal Memuat Foto', `Foto tidak dapat diproses: ${err?.message || 'Silakan pilih foto lain dari galeri.'}`, 'error');
             } finally {
-                inputEl.value = '';
+                if (inputEl) inputEl.value = '';
             }
         };
 
@@ -11574,7 +11675,7 @@
                         Boolean(appState.userData?.isBusy) ||
                         Boolean(appState.userData?.activeOrderId && appState.userData.activeOrderId !== order.trxId);
 
-                    if (isIncomingOfferFreshAndEligible(order, driverId, 60000)) {
+                    if (isIncomingOfferFreshAndEligible(order, driverId, 60000) && !hasOrderEventHandled(order.trxId, order.status || 'searching') && !hasOrderEventHandled(order.trxId, 'accepted') && !hasOrderEventHandled(order.trxId, 'rejected')) {
                         if (assignedLoaded && driverHasOngoingOtherOrder && order.trxId !== appState.activeOrderId && !isAcceptingIncomingOrder) {
                             markOfferDismissedLocally(order);
                             advanceOrderToNextDriver(order, { explicitDriverReject: true }).catch(() => {});
@@ -11652,7 +11753,7 @@
                     assignedFromCache = Boolean(snap.metadata?.fromCache);
                     assignedDocs.clear();
                     const d = snap.exists ? { ...(snap.data() || {}), trxId: snap.data()?.trxId || snap.id } : null;
-                    if (d) {
+                    if (d && recordAndCheckOrderFreshness(d)) {
                         assignedDocs.set(targetOrderId, d);
                     }
                     processDriverOrderMaps();
@@ -11672,7 +11773,7 @@
                     targetedDocs.clear();
                     snap.forEach((docSnap) => {
                         const ord = { ...(docSnap.data() || {}), trxId: docSnap.data()?.trxId || docSnap.id };
-                        if (ord && ord.trxId) targetedDocs.set(ord.trxId, ord);
+                        if (ord && ord.trxId && recordAndCheckOrderFreshness(ord)) targetedDocs.set(ord.trxId, ord);
                     });
                     processDriverOrderMaps();
                 }, (err) => console.warn('Driver target orders listener warning:', err?.message || err));
@@ -11872,8 +11973,14 @@
 
         function showIncomingOrderPopup(order, skipSystemNotif = false, fromNotifClick = false) {
             if (!order || !order.trxId) return;
-            const incSt = normalizeOrderStatus(order.status);
-            if (isTerminalOrderStatus(incSt) || (incSt && incSt !== 'searching') || isOrderDismissedLocally(order.trxId, 'incoming_offer')) {
+            const incSt = normalizeOrderStatus(order.status) || 'searching';
+            if (isTerminalOrderStatus(incSt) || incSt !== 'searching' || isOrderDismissedLocally(order.trxId, 'incoming_offer')) {
+                return;
+            }
+            if (hasOrderEventHandled(order.trxId, incSt) || hasOrderEventHandled(order.trxId, 'accepted') || hasOrderEventHandled(order.trxId, 'rejected')) {
+                return;
+            }
+            if (!recordAndCheckOrderFreshness(order)) {
                 return;
             }
             if (isAcceptingIncomingOrder || isOfferDismissedLocally(order) || appState.activeOrderId === order.trxId) {
@@ -11928,15 +12035,22 @@
                 window.__notifIncomingTrxId = null;
                 stopIncomingOfferCountdown(); stopContinuousRing();
                 appState.incomingOrderData = null;
+                saveSessionState();
                 closeModal('modal-incoming-order');
                 return showDialog('Masih Ada Transaksi Aktif', 'Anda sedang menjalankan orderan aktif. Selesaikan terlebih dahulu sebelum menerima orderan baru.', 'error');
             }
+            isAcceptingIncomingOrder = true;
+            window.__notifIncomingTrxId = null;
+            stopIncomingOfferCountdown(); stopContinuousRing();
+            if (typeof clearNativeOrderNotificationSafe === 'function') clearNativeOrderNotificationSafe(order.trxId);
+            markOrderEventHandled(order.trxId, 'accepted');
+            markOrderEventHandled(order.trxId, order.status || 'searching');
+            markOfferDismissedLocally(order);
+            markOrderDismissedLocally(order.trxId, 'incoming_offer');
+            appState.incomingOrderData = null;
+            saveSessionState();
+            closeModal('modal-incoming-order');
             await window.withFirebaseButtonLoading(btnEl, async () => {
-                isAcceptingIncomingOrder = true;
-                window.__notifIncomingTrxId = null;
-                stopIncomingOfferCountdown(); stopContinuousRing();
-                if (typeof clearNativeOrderNotificationSafe === 'function') clearNativeOrderNotificationSafe(order.trxId);
-                markOfferDismissedLocally(order);
                 const drvLat = Number(appState.location.lat) || order.paxLat || -1.1167;
                 const drvLng = Number(appState.location.lng) || order.paxLng || 100.7833;
                 try {
@@ -12050,8 +12164,13 @@
             stopIncomingOfferCountdown(); stopContinuousRing();
             const order = appState.incomingOrderData;
             if (typeof clearNativeOrderNotificationSafe === 'function') clearNativeOrderNotificationSafe(order.trxId);
+            markOrderEventHandled(order.trxId, 'rejected');
+            markOrderEventHandled(order.trxId, order.status || 'searching');
             markOfferDismissedLocally(order);
             markOrderDismissedLocally(order.trxId, 'incoming_offer');
+            appState.incomingOrderData = null;
+            saveSessionState();
+            closeModal('modal-incoming-order');
             const advanceOpts = btnEl
                 ? { explicitDriverReject: true, observedAt: capturedObservedAt }
                 : { explicitDriverReject: false, observedAt: capturedObservedAt };
@@ -12109,21 +12228,23 @@
         };
 
         window.handleTopupProofSelect = async (inputEl) => {
-            const file = inputEl.files && inputEl.files[0];
+            const file = inputEl && inputEl.files && inputEl.files[0];
             if (!file) return;
             if (file.type && !file.type.startsWith('image/')) {
                 inputEl.value = '';
                 return showDialog('Format Tidak Valid', 'Harap pilih file gambar bukti transfer dari galeri Anda.', 'error');
             }
             try {
-                const compressedDataUrl = await compressImageToDataUrl(file, 760, 0.72);
+                const compressedDataUrl = await compressImageToDataUrl(file, 1280, 0.75);
                 appState.topupProofDataUrl = compressedDataUrl; appState.topupProofFileName = file.name || 'bukti-transfer.jpg';
                 document.getElementById('topup-preview-img').src = compressedDataUrl;
                 document.getElementById('topup-file-name').innerText = appState.topupProofFileName;
                 document.getElementById('topup-upload-placeholder').classList.add('hidden');
                 document.getElementById('topup-preview-box').classList.remove('hidden');
             } catch (e) {
-                showDialog('Gagal Memuat Gambar', 'Terjadi kesalahan saat membaca gambar dari galeri. Silakan pilih gambar lain.', 'error');
+                showDialog('Gagal Memuat Gambar', `Terjadi kesalahan saat membaca gambar: ${e?.message || 'Silakan pilih gambar lain.'}`, 'error');
+            } finally {
+                if (inputEl) inputEl.value = '';
             }
         };
 
@@ -13722,7 +13843,7 @@
             }
             const reqCount = Math.max(2, getRequiredProofPhotoCount(deliveryProofOrderRef) || 3);
             try {
-                const compressedUrl = await compressImageToDataUrl(file, 720, 0.7);
+                const compressedUrl = await compressImageToDataUrl(file, 1280, 0.75);
                 const photoObj = { dataUrl: compressedUrl, name: file.name || 'bukti.jpg' };
                 if (deliveryProofTargetSlot >= 0 && deliveryProofTargetSlot < deliveryProofPhotos.length) {
                     deliveryProofPhotos[deliveryProofTargetSlot] = photoObj;
@@ -13741,7 +13862,7 @@
             } catch (err) {
                 showDialog('Gagal Memproses Foto', `Foto tidak dapat dibaca: ${err?.message || 'Coba pilih foto lain.'}`, 'error');
             } finally {
-                inputEl.value = '';
+                if (inputEl) inputEl.value = '';
                 deliveryProofTargetSlot = -1;
             }
         };
@@ -13995,14 +14116,14 @@
         };
 
         window.handleChatImageUpload = async (inputEl) => {
-            const file = inputEl.files && inputEl.files[0];
+            const file = inputEl && inputEl.files && inputEl.files[0];
             if (!file || !appState.activeOrderId) return;
             if (file.type && !file.type.startsWith('image/')) { inputEl.value = ''; return showDialog('Format Tidak Valid', 'Harap pilih file foto/gambar dari galeri Anda.', 'error'); }
             const btn = document.getElementById('btn-chat-gallery');
             if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-circle-notch fa-spin text-sm"></i>'; }
             try {
                 await ensureFirebaseAuth();
-                const imageDataUrl = await compressImageToDataUrl(file, 720, 0.7);
+                const imageDataUrl = await compressImageToDataUrl(file, 1280, 0.75);
                 const msgRef = getPublicDoc('orders', appState.activeOrderId).collection('messages').doc();
                 const chatImgMsg = {
                     id: msgRef.id, senderId: appState.userData.id, senderName: appState.userData.name, text: '', imageData: imageDataUrl, timestamp: Date.now()
@@ -14023,9 +14144,9 @@
                     });
                 }
             } catch (err) {
-                showDialog('Gagal Mengirim Foto', `Terjadi kendala saat mengirim gambar: ${err.message}`, 'error');
+                showDialog('Gagal Mengirim Foto', `Terjadi kendala saat mengirim gambar: ${err?.message || 'Periksa koneksi atau izin unggah.'}`, 'error');
             } finally {
-                inputEl.value = '';
+                if (inputEl) inputEl.value = '';
                 if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-image text-base"></i>'; }
             }
         };
@@ -14354,14 +14475,108 @@
             }
         }
 
+        const CALL_LIFECYCLE_RANK = { ringing: 1, answered: 2, ended: 3 };
+        let callIceFlushTimer = null;
+        let seenRemoteCallIceKeys = new Set();
+
+        function normalizeCallLifecycleStatus(rawStatus) {
+            const s = String(rawStatus || '').trim().toLowerCase();
+            if (s === 'connected' || s === 'answered') return 'answered';
+            if (s === 'ringing' || s === 'ended') return s;
+            return '';
+        }
+
+        function getCallEventTimestamp(call) {
+            if (!call || typeof call !== 'object') return 0;
+            return Math.max(
+                Number(call.updatedAt || 0),
+                Number(call.answerUpdatedAt || 0),
+                Number(call.offerUpdatedAt || 0),
+                Number(call.createdAt || 0)
+            );
+        }
+
+        function canTransitionCallState(callId, nextRawStatus, eventTs = 0, sessionId = '') {
+            const cid = String(callId || '').trim();
+            const nextStatus = normalizeCallLifecycleStatus(nextRawStatus);
+            if (!cid || !nextStatus) return false;
+            if (currentCallId && (currentCallStatus === 'ringing' || currentCallStatus === 'answered') && cid !== currentCallId) {
+                return false;
+            }
+            const prev = callStateById.get(cid) || (cid === currentCallId && currentCallStatus ? { status: currentCallStatus, ts: lastCallStatusTs, sessionId: activeCallSessionId || '' } : null);
+            if (!prev) return true;
+            if (prev.status === 'ended') {
+                if (nextStatus === 'ringing' && sessionId && prev.sessionId && sessionId !== prev.sessionId && (eventTs === 0 || eventTs > prev.ts)) {
+                    return true;
+                }
+                return false;
+            }
+            const nextRank = CALL_LIFECYCLE_RANK[nextStatus] || 0;
+            const prevRank = CALL_LIFECYCLE_RANK[prev.status] || 0;
+            if (nextRank < prevRank) return false;
+            if (eventTs > 0 && prev.ts > 0 && eventTs < prev.ts) return false;
+            return true;
+        }
+
+        function setCallLifecycleState(callId, rawStatus, eventTs = Date.now(), sessionId = '') {
+            const cid = String(callId || '').trim();
+            const norm = normalizeCallLifecycleStatus(rawStatus);
+            if (!cid || !norm) return;
+            const prev = callStateById.get(cid);
+            const nextTs = Math.max(Number(eventTs || 0), Number(prev?.ts || 0), Date.now());
+            const nextSess = sessionId || prev?.sessionId || activeCallSessionId || '';
+            callStateById.set(cid, { status: norm, ts: nextTs, sessionId: nextSess });
+            if (callStateById.size > 60) {
+                const oldest = callStateById.keys().next().value;
+                if (oldest !== undefined) callStateById.delete(oldest);
+            }
+            if (norm === 'ended') {
+                if (!currentCallId || currentCallId === cid) {
+                    currentCallStatus = 'ended';
+                    lastCallStatusTs = Math.max(lastCallStatusTs, nextTs);
+                    currentCallId = null;
+                }
+            } else {
+                currentCallId = cid;
+                currentCallStatus = norm;
+                lastCallStatusTs = Math.max(lastCallStatusTs, nextTs);
+            }
+        }
+
+        async function ingestRemoteCallIceCandidates(pc, call, role, currentSess) {
+            if (!pc || pc.signalingState === 'closed' || !call || typeof call !== 'object') return;
+            const arr = role === 'caller' ? call.calleeIceCandidates : call.callerIceCandidates;
+            if (!Array.isArray(arr) || !arr.length) return;
+            for (const candData of arr) {
+                if (!candData || typeof candData !== 'object' || !candData.candidate) continue;
+                if (currentSess && candData.sessionId && candData.sessionId !== currentSess) continue;
+                const dedupKey = `${candData.sessionId || ''}|${candData.sdpMid || ''}|${candData.sdpMLineIndex ?? ''}|${candData.candidate}`;
+                if (seenRemoteCallIceKeys.has(dedupKey)) continue;
+                seenRemoteCallIceKeys.add(dedupKey);
+                const cleanCand = {
+                    candidate: candData.candidate,
+                    sdpMid: candData.sdpMid ?? null,
+                    sdpMLineIndex: candData.sdpMLineIndex ?? null,
+                    ...(candData.usernameFragment ? { usernameFragment: candData.usernameFragment } : {})
+                };
+                if (pc.remoteDescription && pc.remoteDescription.type) {
+                    try { await pc.addIceCandidate(new RTCIceCandidate(cleanCand)); } catch (_) {}
+                } else {
+                    pendingIceCandidates.push(cleanCand);
+                }
+            }
+        }
+
         function cleanupWebRTC() {
             stopCallDurationTimer();
             if (iceReconnectTimer) { clearTimeout(iceReconnectTimer); iceReconnectTimer = null; }
+            if (callIceFlushTimer) { clearTimeout(callIceFlushTimer); callIceFlushTimer = null; }
             if (audioPlaybackRetryTimer) { clearInterval(audioPlaybackRetryTimer); audioPlaybackRetryTimer = null; }
             if (unsubCallerCandidates) { unsubCallerCandidates(); unsubCallerCandidates = null; }
             if (unsubCalleeCandidates) { unsubCalleeCandidates(); unsubCalleeCandidates = null; }
             if (localAudioStream) { localAudioStream.getTracks().forEach(t => t.stop()); localAudioStream = null; }
             if (peerConnection) { try { peerConnection.close(); } catch (e) {} peerConnection = null; }
+            seenRemoteCallIceKeys.clear();
             remoteAudioStream = null; currentCallRole = null; remoteOfferApplied = false; remoteAnswerApplied = false; pendingIceCandidates = []; isMicMuted = false; activeCallSessionId = null; isAnsweringVoiceCall = false; lastHandledOfferUpdatedAt = 0;
             const remoteAudioEl = document.getElementById('remote-voice-audio');
             if (remoteAudioEl) { remoteAudioEl.pause(); remoteAudioEl.srcObject = null; }
@@ -14425,6 +14640,22 @@
             const currentSess = sessionId || activeCallSessionId || '';
             let parentCallReady = options.parentCallReady !== false;
             const bufferedLocalCands = [];
+            const localCallIceBatch = [];
+            const callsIceField = role === 'caller' ? 'callerIceCandidates' : 'calleeIceCandidates';
+
+            const scheduleFlushIceToCallsTable = () => {
+                if (!db || !parentCallReady || !localCallIceBatch.length) return;
+                if (callIceFlushTimer) clearTimeout(callIceFlushTimer);
+                callIceFlushTimer = setTimeout(() => {
+                    callIceFlushTimer = null;
+                    if (!peerConnection || peerConnection !== pc || pc.signalingState === 'closed') return;
+                    const payload = {};
+                    payload[callsIceField] = localCallIceBatch.slice(-30);
+                    getPublicDoc('calls', trxId).update(payload).catch((err) => {
+                        console.warn('[VoiceCall ICE calls update error]', err?.message || err);
+                    });
+                }, 120);
+            };
 
             remoteAudioStream = new MediaStream();
             const remoteAudioEl = document.getElementById('remote-voice-audio');
@@ -14461,6 +14692,14 @@
             };
             const candidateColName = role === 'caller' ? 'callerCandidates' : 'calleeCandidates';
             const persistIceCandidate = (candKey, candPayload) => {
+                localCallIceBatch.push({
+                    candidate: candPayload.candidate,
+                    sdpMid: candPayload.sdpMid ?? null,
+                    sdpMLineIndex: candPayload.sdpMLineIndex ?? null,
+                    ...(candPayload.usernameFragment ? { usernameFragment: candPayload.usernameFragment } : {}),
+                    ...(currentSess ? { sessionId: currentSess } : {})
+                });
+                scheduleFlushIceToCallsTable();
                 if (db) {
                     const candRef = getPublicDoc('calls', trxId).collection(candidateColName).doc(candKey);
                     if (!trackedCallCandidateRefs.has(trxId)) trackedCallCandidateRefs.set(trxId, []);
@@ -14480,6 +14719,7 @@
                     const item = bufferedLocalCands.shift();
                     persistIceCandidate(item.candKey, item.candPayload);
                 }
+                scheduleFlushIceToCallsTable();
             };
             pc.onicecandidate = (event) => {
                 if (event.candidate) {
@@ -14535,6 +14775,9 @@
                     if (currentSess && candData.sessionId && candData.sessionId !== currentSess) return;
                     const { sessionId: _ignored, candidateRole: _ignoredRole, candidateBucket: _ignoredBucket, id: _ignoredId, callId: _ignoredCallId, senderId: _ignoredSender, createdAt: _ignoredCreated, updatedAt: _ignoredUpdated, ...cleanCand } = candData;
                     if (!cleanCand.candidate) return;
+                    const dedupKey = `${currentSess || ''}|${cleanCand.sdpMid || ''}|${cleanCand.sdpMLineIndex ?? ''}|${cleanCand.candidate}`;
+                    if (seenRemoteCallIceKeys.has(dedupKey)) return;
+                    seenRemoteCallIceKeys.add(dedupKey);
                     if (pc.remoteDescription && pc.remoteDescription.type) {
                         try { await pc.addIceCandidate(new RTCIceCandidate(cleanCand)); } catch (e) {}
                     } else {
@@ -14639,10 +14882,12 @@
             await window.withFirebaseButtonLoading(btnEl, async () => {
                 cleanupWebRTC();
                 unlockRemoteAudioElement();
+                const callNow = Date.now();
                 currentCallRole = 'caller';
                 activeCallDocId = callDocId;
-                const callSessionId = `${Date.now().toString(36)}_${generateRandomCode(6)}`;
+                const callSessionId = `${callNow.toString(36)}_${generateRandomCode(6)}`;
                 activeCallSessionId = callSessionId;
+                setCallLifecycleState(callDocId, 'ringing', callNow, callSessionId);
 
                 document.getElementById('call-status-label').innerText = 'Memeriksa Mikrofon...';
                 document.getElementById('call-partner-name').innerText = partnerName;
@@ -14656,6 +14901,7 @@
                 } catch (micErr) {
                     const msg = formatMicrophoneErrorMessage(micErr);
                     const needsSettings = hasNativeAndroidBridge() && !window.AndroidBridge.hasMicrophonePermission();
+                    setCallLifecycleState(callDocId, 'ended', Date.now(), callSessionId);
                     cleanupWebRTC();
                     activeCallDocId = null;
                     closeModal('modal-voice-call');
@@ -14697,8 +14943,11 @@
                         status: 'ringing',
                         offer: { type: peerConnection.localDescription.type, sdp: peerConnection.localDescription.sdp },
                         answer: null,
-                        offerUpdatedAt: Date.now(),
-                        createdAt: Date.now()
+                        callerIceCandidates: [],
+                        calleeIceCandidates: [],
+                        offerUpdatedAt: callNow,
+                        updatedAt: callNow,
+                        createdAt: callNow
                     };
                     await getPublicDoc('calls', callDocId).set(callPayload);
                     if (typeof peerConnection?.__markParentCallReady === 'function') {
@@ -14718,6 +14967,7 @@
                     });
                 } catch (netErr) {
                     console.error("WebRTC Signaling Error:", netErr);
+                    setCallLifecycleState(callDocId, 'ended', Date.now(), callSessionId);
                     cleanupWebRTC();
                     activeCallDocId = null;
                     closeModal('modal-voice-call');
@@ -14742,10 +14992,16 @@
             const targetCallId = String(docId || call?.trxId || '').trim();
             if (!targetCallId) return;
             if (!call) {
-                if (currentCallRole && activeCallDocId === targetCallId) {
+                const isProtectedState = currentCallId === targetCallId && (
+                    currentCallStatus === 'answered' ||
+                    isAnsweringVoiceCall ||
+                    (Date.now() - lastCallStatusTs) < 8000
+                );
+                if (!isProtectedState && currentCallRole && activeCallDocId === targetCallId) {
                     lastNotifiedCallKeyGlobal = null;
                     stopContinuousRing();
                     cancelNativeCallNotifsSafe(targetCallId);
+                    setCallLifecycleState(targetCallId, 'ended', Date.now(), activeCallSessionId || '');
                     cleanupWebRTC();
                     activeCallDocId = null;
                     closeModal('modal-voice-call');
@@ -14753,19 +15009,31 @@
                 return;
             }
             const sessKey = getCallSessionKey(targetCallId, call);
-            if (call.status === 'ringing' && appState.userData && call.receiverId === appState.userData.id) {
+            const normStatus = normalizeCallLifecycleStatus(call.status);
+            const eventTs = getCallEventTimestamp(call);
+            const callSessId = String(call.callSessionId || '').trim();
+
+            if (!canTransitionCallState(targetCallId, normStatus, eventTs, callSessId)) {
+                if (normStatus === 'answered' && currentCallId === targetCallId && peerConnection) {
+                    await ingestRemoteCallIceCandidates(peerConnection, call, currentCallRole || 'callee', activeCallSessionId || callSessId);
+                }
+                return;
+            }
+
+            if (normStatus === 'ringing' && appState.userData && call.receiverId === appState.userData.id) {
                 if (currentCallRole === 'caller' && call.callerId === appState.userData.id) return;
                 if (dismissedCallSessionKeys.has(sessKey)) return;
-                if (isAnsweringVoiceCall) return;
+                if (isAnsweringVoiceCall || (currentCallId === targetCallId && currentCallStatus === 'answered')) return;
                 if (hasValidSdpOffer(call.offer)) {
                     cachedIncomingCallDataMap.set(targetCallId, { ...call, trxId: targetCallId });
                 }
+                setCallLifecycleState(targetCallId, 'ringing', eventTs || Date.now(), callSessId);
                 if (activeCallDocId !== targetCallId || currentWatchedCallTrxId !== targetCallId) {
                     activeCallDocId = targetCallId;
                     listenIncomingCalls(targetCallId);
                 }
                 currentCallRole = 'callee';
-                if (call.callSessionId) activeCallSessionId = call.callSessionId;
+                if (callSessId) activeCallSessionId = callSessId;
                 document.getElementById('call-status-label').innerText = 'Panggilan Suara Masuk';
                 document.getElementById('call-partner-name').innerText = call.callerName || 'Partner';
                 document.getElementById('call-timer').innerText = 'Berdering...';
@@ -14785,31 +15053,36 @@
                         call
                     );
                 }
-            } else if (call.status === 'connected') {
-                if (activeCallDocId && activeCallDocId !== targetCallId) return;
-                if (isAnsweringVoiceCall && currentCallRole === 'callee') return;
+            } else if (normStatus === 'answered') {
+                if ((currentCallId && currentCallId !== targetCallId) || (activeCallDocId && activeCallDocId !== targetCallId)) return;
+                setCallLifecycleState(targetCallId, 'answered', eventTs || Date.now(), callSessId);
                 stopContinuousRing();
                 cancelNativeCallNotifsSafe(targetCallId);
                 document.getElementById('btn-answer-call').classList.add('hidden');
                 document.getElementById('in-call-controls').classList.remove('hidden');
-                if (currentCallRole === 'caller' && call.answer && peerConnection && peerConnection.signalingState !== 'closed' && (!call.callSessionId || !activeCallSessionId || call.callSessionId === activeCallSessionId)) {
+                if (isAnsweringVoiceCall && currentCallRole === 'callee') return;
+                if (currentCallRole === 'caller' && call.answer && peerConnection && peerConnection.signalingState !== 'closed' && (!callSessId || !activeCallSessionId || callSessId === activeCallSessionId)) {
                     const answerSdpChanged = call.answerUpdatedAt && call.answerUpdatedAt > (peerConnection.__lastAnswerUpdatedAt || 0);
                     if ((!remoteAnswerApplied || answerSdpChanged) && peerConnection.signalingState === 'have-local-offer') {
                         remoteAnswerApplied = true;
                         if (call.answerUpdatedAt) peerConnection.__lastAnswerUpdatedAt = call.answerUpdatedAt;
                         try {
                             await peerConnection.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: call.answer.sdp }));
+                            await ingestRemoteCallIceCandidates(peerConnection, call, 'caller', activeCallSessionId || callSessId);
                             await flushPendingIceCandidates();
                             attachAndPlayRemoteAudio(null, false);
                             document.getElementById('call-status-label').innerText = 'Terhubung (Suara Aktif)';
                             document.getElementById('call-audio-hint').innerText = 'Mikrofon aktif • Bicara langsung sekarang';
                             if (!callDurationTimer) startCallDurationTimer();
                         } catch (e) { console.error("Set Remote Answer Error:", e); }
+                    } else {
+                        await ingestRemoteCallIceCandidates(peerConnection, call, 'caller', activeCallSessionId || callSessId);
                     }
-                } else if (currentCallRole === 'callee' && !isAnsweringVoiceCall && peerConnection && peerConnection.signalingState === 'stable' && hasValidSdpOffer(call.offer) && call.offerUpdatedAt && call.offerUpdatedAt > lastHandledOfferUpdatedAt && (!call.callSessionId || !activeCallSessionId || call.callSessionId === activeCallSessionId)) {
+                } else if (currentCallRole === 'callee' && !isAnsweringVoiceCall && peerConnection && peerConnection.signalingState === 'stable' && hasValidSdpOffer(call.offer) && call.offerUpdatedAt && call.offerUpdatedAt > lastHandledOfferUpdatedAt && (!callSessId || !activeCallSessionId || callSessId === activeCallSessionId)) {
                     lastHandledOfferUpdatedAt = call.offerUpdatedAt;
                     try {
                         await peerConnection.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: call.offer.sdp }));
+                        await ingestRemoteCallIceCandidates(peerConnection, call, 'callee', activeCallSessionId || callSessId);
                         await flushPendingIceCandidates();
                         if (peerConnection.signalingState !== 'have-remote-offer' && peerConnection.signalingState !== 'have-local-pranswer') {
                             return;
@@ -14829,8 +15102,11 @@
                         await getPublicDoc('calls', targetCallId).update(updAns).catch(() => {});
                         rtdbMirrorCall({ ...call, ...updAns, trxId: targetCallId }).catch(() => {});
                     } catch (e) { console.warn("Callee ICE renegotiation failed:", e); }
+                } else if (peerConnection) {
+                    await ingestRemoteCallIceCandidates(peerConnection, call, currentCallRole || 'callee', activeCallSessionId || callSessId);
                 }
-            } else if (call.status === 'ended') {
+            } else if (normStatus === 'ended') {
+                setCallLifecycleState(targetCallId, 'ended', eventTs || Date.now(), callSessId);
                 dismissedCallSessionKeys.add(sessKey);
                 cachedIncomingCallDataMap.delete(targetCallId);
                 if (activeCallDocId === targetCallId || currentWatchedCallTrxId === targetCallId || (call.receiverId === appState.userData?.id && !document.getElementById('modal-voice-call')?.classList.contains('hidden'))) {
@@ -14863,9 +15139,9 @@
                     if (!call || typeof call !== 'object') return;
                     const docId = String(call.trxId || docSnap.id || '').trim();
                     if (!docId) return;
-                    if (call.status === 'ringing') {
-                        handleIncomingCallSnapshotData(docId, call);
-                    } else if (call.status === 'ended' && activeCallDocId === docId) {
+                    const st = normalizeCallLifecycleStatus(call.status);
+                    const evTs = getCallEventTimestamp(call);
+                    if ((st === 'ringing' || (st === 'ended' && (activeCallDocId === docId || currentCallId === docId))) && canTransitionCallState(docId, st, evTs, call.callSessionId || '')) {
                         handleIncomingCallSnapshotData(docId, call);
                     }
                 });
@@ -14894,14 +15170,18 @@
         }
 
         window.answerVoiceCall = async (btnEl = null) => {
-            const targetCallId = String(activeCallDocId || currentWatchedCallTrxId || appState.activeOrderId || '').trim();
+            const targetCallId = String(activeCallDocId || currentCallId || currentWatchedCallTrxId || appState.activeOrderId || '').trim();
             if (!targetCallId || isAnsweringVoiceCall) return;
             isAnsweringVoiceCall = true;
+            const answerLockTs = Date.now();
+            setCallLifecycleState(targetCallId, 'answered', answerLockTs, activeCallSessionId || '');
+            stopContinuousRing();
+            cancelNativeCallNotifsSafe(targetCallId);
+            document.getElementById('btn-answer-call').classList.add('hidden');
+            document.getElementById('in-call-controls').classList.remove('hidden');
+            document.getElementById('call-status-label').innerText = 'Menghubungkan Suara...';
             await window.withFirebaseButtonLoading(btnEl, async () => {
-                stopContinuousRing();
-                cancelNativeCallNotifsSafe(targetCallId);
                 unlockRemoteAudioElement();
-                document.getElementById('call-status-label').innerText = 'Memeriksa Mikrofon...';
                 document.getElementById('call-timer').innerText = 'Menyiapkan saluran audio...';
 
                 try {
@@ -14909,10 +15189,11 @@
                 } catch (micErr) {
                     const msg = formatMicrophoneErrorMessage(micErr);
                     const needsSettings = hasNativeAndroidBridge() && !window.AndroidBridge.hasMicrophonePermission();
+                    setCallLifecycleState(targetCallId, 'ended', Date.now(), activeCallSessionId || '');
                     cleanupWebRTC();
                     activeCallDocId = null;
                     closeModal('modal-voice-call');
-                    if (db) await getPublicDoc('calls', targetCallId).update({ status: 'ended' }).catch(() => {});
+                    if (db) await getPublicDoc('calls', targetCallId).update({ status: 'ended', updatedAt: Date.now() }).catch(() => {});
                     rtdbClearCallIndex(targetCallId, appState.userData?.id || '', '').catch(() => {});
                     if (needsSettings) {
                         return showDialog('Izin Mikrofon Diperlukan', msg, 'confirm', () => window.AndroidBridge.openAppSettings(), 'Buka Pengaturan');
@@ -14943,6 +15224,7 @@
                         }
                     }
                     if (!callData || callData.status === 'ended') {
+                        setCallLifecycleState(targetCallId, 'ended', Date.now(), activeCallSessionId || '');
                         cleanupWebRTC();
                         activeCallDocId = null;
                         cachedIncomingCallDataMap.delete(targetCallId);
@@ -14959,6 +15241,7 @@
                     currentCallRole = 'callee';
                     activeCallDocId = targetCallId;
                     activeCallSessionId = callData.callSessionId || activeCallSessionId || '';
+                    setCallLifecycleState(targetCallId, 'answered', Math.max(answerLockTs, Date.now()), activeCallSessionId);
                     lastHandledOfferUpdatedAt = Number(callData.offerUpdatedAt || callData.createdAt || Date.now());
                     pendingIceCandidates = [];
                     listenIncomingCalls(targetCallId);
@@ -14973,6 +15256,7 @@
                             }
                         });
                     } catch (_) {}
+                    await ingestRemoteCallIceCandidates(peerConnection, callData, 'callee', activeCallSessionId);
                     await flushPendingIceCandidates();
                     if (!peerConnection || (peerConnection.signalingState !== 'have-remote-offer' && peerConnection.signalingState !== 'have-local-pranswer')) {
                         throw new Error('Sinyal panggilan berubah saat menjawab. Silakan coba lagi.');
@@ -14985,10 +15269,12 @@
                         await peerConnection.setLocalDescription(rawAnswer);
                     }
                     await applySenderWeakNetworkTuning(peerConnection);
+                    const ansNow = Date.now();
                     const ansPayload = {
-                        status: 'connected',
+                        status: 'answered',
                         answer: { type: peerConnection.localDescription.type, sdp: peerConnection.localDescription.sdp },
-                        answerUpdatedAt: Date.now()
+                        answerUpdatedAt: ansNow,
+                        updatedAt: ansNow
                     };
                     await getPublicDoc('calls', targetCallId).update(ansPayload);
                     rtdbMirrorCall({ ...callData, ...ansPayload, trxId: targetCallId }).catch(() => {});
@@ -15001,6 +15287,7 @@
                     startCallDurationTimer();
                 } catch (err) {
                     console.error("Answer Call Error:", err);
+                    setCallLifecycleState(targetCallId, 'ended', Date.now(), activeCallSessionId || '');
                     cleanupWebRTC();
                     activeCallDocId = null;
                     cachedIncomingCallDataMap.delete(targetCallId);
@@ -15015,20 +15302,21 @@
         window.endVoiceCall = async (btnEl = null) => {
             await window.withFirebaseButtonLoading(btnEl, async () => {
                 stopContinuousRing();
-                const endingCallId = String(activeCallDocId || currentWatchedCallTrxId || appState.activeOrderId || '').trim();
+                const endingCallId = String(activeCallDocId || currentCallId || currentWatchedCallTrxId || appState.activeOrderId || '').trim();
                 const baseOrderId = endingCallId ? endingCallId.split('_merch_')[0] : '';
                 const merchOrderMatch = (appState.role === 'merchant' && baseOrderId && Array.isArray(merchantActiveOrdersCache))
                     ? merchantActiveOrdersCache.find((x) => x.trxId === baseOrderId)
                     : null;
                 const endingOrder = appState.activeOrderData || merchOrderMatch || null;
                 if (endingCallId) {
+                    setCallLifecycleState(endingCallId, 'ended', Date.now(), activeCallSessionId || '');
                     if (activeCallSessionId) {
                         dismissedCallSessionKeys.add(`${endingCallId}_${activeCallSessionId}`);
                     }
                     cachedIncomingCallDataMap.delete(endingCallId);
                     cancelNativeCallNotifsSafe(endingCallId);
                     await Promise.race([
-                        ensureFirebaseAuth().then(() => getPublicDoc('calls', endingCallId).update({ status: 'ended' })),
+                        ensureFirebaseAuth().then(() => getPublicDoc('calls', endingCallId).update({ status: 'ended', updatedAt: Date.now() })),
                         new Promise(r => setTimeout(r, 2500))
                     ]).catch(() => {});
                     rtdbClearCallIndex(endingCallId, appState.userData?.id || '', endingOrder?.paxId || '').catch(() => {});
@@ -18178,16 +18466,22 @@
         window.handleFoodQrisProofSelect = async (inputEl) => {
             const file = inputEl?.files?.[0];
             if (!file) return;
+            if (file.type && !file.type.startsWith('image/')) {
+                inputEl.value = '';
+                return showDialog('Format Tidak Valid', 'Harap pilih file gambar bukti pembayaran dari galeri Anda.', 'error');
+            }
             try {
-                const dataUrl = await compressImageToDataUrl(file, 900, 0.78);
+                const dataUrl = await compressImageToDataUrl(file, 1280, 0.75);
                 pendingFoodQrisProofDataUrl = dataUrl;
                 pendingFoodQrisProofFileName = file.name || 'bukti-qris.jpg';
                 document.getElementById('food-qris-preview-img').src = dataUrl;
                 document.getElementById('food-qris-file-name').innerText = pendingFoodQrisProofFileName;
                 document.getElementById('food-qris-upload-placeholder').classList.add('hidden');
                 document.getElementById('food-qris-preview-box').classList.remove('hidden');
-            } catch (_) {
-                showDialog('Gagal Memproses Foto', 'Pilih foto bukti transfer yang valid dari galeri.', 'error');
+            } catch (err) {
+                showDialog('Gagal Memproses Foto', `Foto bukti transfer gagal dimuat: ${err?.message || 'Pilih foto bukti transfer yang valid dari galeri.'}`, 'error');
+            } finally {
+                if (inputEl) inputEl.value = '';
             }
         };
 
@@ -18761,17 +19055,17 @@
                 side: 'Sesuaikan Foto Gerai Samping (1:1)'
             };
             try {
-                const dataUrl = await pickSquareCroppedImageDataUrl(file, titleMap[type] || 'Sesuaikan Foto Merchant (1:1)', 720, 0.76);
-                if (inputEl) inputEl.value = '';
+                const dataUrl = await pickSquareCroppedImageDataUrl(file, titleMap[type] || 'Sesuaikan Foto Merchant (1:1)', 1280, 0.75);
                 if (!dataUrl) return;
                 pendingMerchantRegPhotos[type] = dataUrl;
                 const img = document.getElementById(`reg-merch-${type}-preview`);
                 const ph = document.getElementById(`reg-merch-${type}-ph`);
                 if (img) { img.src = dataUrl; img.classList.remove('hidden'); }
                 if (ph) ph.classList.add('hidden');
-            } catch (_) {
+            } catch (err) {
+                showDialog('Foto Tidak Valid', `Gagal memuat foto gerai: ${err?.message || 'Pilih file foto yang valid dari galeri.'}`, 'error');
+            } finally {
                 if (inputEl) inputEl.value = '';
-                showDialog('Foto Tidak Valid', 'Pilih file foto yang valid dari galeri.', 'error');
             }
         };
 
@@ -19653,8 +19947,7 @@
             const file = inputEl?.files?.[0];
             if (!file) return;
             try {
-                const dataUrl = await pickSquareCroppedImageDataUrl(file, 'Sesuaikan Foto Makanan (1:1)', 720, 0.76);
-                if (inputEl) inputEl.value = '';
+                const dataUrl = await pickSquareCroppedImageDataUrl(file, 'Sesuaikan Foto Makanan (1:1)', 1280, 0.75);
                 if (!dataUrl) return;
                 if (merchantActiveMenuPhotoSlot >= 0 && merchantActiveMenuPhotoSlot < 3) {
                     editingMerchantMenuPhotos[merchantActiveMenuPhotoSlot] = dataUrl;
@@ -19663,9 +19956,10 @@
                 }
                 editingMerchantMenuPhotos = editingMerchantMenuPhotos.filter(Boolean).slice(0, 3);
                 renderMerchantMenuPhotosGrid();
-            } catch (_) {
+            } catch (err) {
+                showDialog('Foto Tidak Valid', `Gagal memuat foto menu: ${err?.message || 'Pilih file foto makanan/minuman yang valid.'}`, 'error');
+            } finally {
                 if (inputEl) inputEl.value = '';
-                showDialog('Foto Tidak Valid', 'Pilih file foto makanan/minuman yang valid.', 'error');
             }
         };
 
@@ -20090,7 +20384,9 @@
         };
 
         window.openMerchantOrderPopup = (order, fromNotif = false, skipRing = false) => {
-            if (!order) return;
+            if (!order || !order.trxId) return;
+            const mSt = normalizeOrderStatus(order.foodStatus || order.status || 'admin_approved_preparing');
+            if (!fromNotif && (hasOrderEventHandled(order.trxId, mSt) || hasOrderEventHandled(order.trxId, 'courier_delivering') || hasOrderEventHandled(order.trxId, 'accepted'))) return;
             activeMerchantPopupOrder = order;
             const prepared = Boolean(order.merchantPreparedAt);
             document.getElementById('merch-popup-title').innerText = `Pesanan dari ${order.paxName || 'Pembeli'}`;
@@ -20232,6 +20528,13 @@
             stopContinuousRing();
             clearNativeOrderNotificationSafe(trxKey);
             const isStage2 = Boolean(order.merchantPreparedAt);
+            markOrderEventHandled(trxKey, isStage2 ? 'courier_delivering' : 'merchant_prepared');
+            markOrderEventHandled(trxKey, order.foodStatus || 'admin_approved_preparing');
+            if (isStage2) {
+                markOrderDismissedLocally(trxKey, 'merchant_popup');
+                closeModal('modal-merchant-order-popup');
+                activeMerchantPopupOrder = null;
+            }
             let swipeSucceeded = false;
             try {
                 if (!isStage2) {
@@ -20407,7 +20710,7 @@
                 if (fs === 'admin_approved_preparing' && !isTerminalOrderStatus(st) && !isTerminalOrderStatus(fs) && !sanitized.merchantPreparedAt) {
                     const key = `${tid}_${sanitized.adminVerifiedAt || 0}_${sanitized.reactivatedByAdminAt || 0}_${sanitized.offerRound || 0}`;
                     const persistMerchKey = `merch-popup-${key}`;
-                    if (!seenMerchantVerifiedTrx.has(key) && !hasPersistentSeenEvent(persistMerchKey) && !isOrderDismissedLocally(tid, 'merchant_popup')) {
+                    if (!seenMerchantVerifiedTrx.has(key) && !hasPersistentSeenEvent(persistMerchKey) && !isOrderDismissedLocally(tid, 'merchant_popup') && !hasOrderEventHandled(tid, 'admin_approved_preparing') && !hasOrderEventHandled(tid, 'courier_delivering')) {
                         seenMerchantVerifiedTrx.add(key);
                         markPersistentSeenEvent(persistMerchKey);
                         const popupHidden = document.getElementById('modal-merchant-order-popup')?.classList.contains('hidden') !== false;

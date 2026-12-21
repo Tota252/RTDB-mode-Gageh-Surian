@@ -852,17 +852,25 @@ create policy "gageh_public_read" on storage.objects for select
   using (bucket_id = 'gageh-public');
 
 drop policy if exists "gageh_public_insert" on storage.objects;
-create policy "gageh_public_insert" on storage.objects for insert to authenticated
+create policy "gageh_public_insert" on storage.objects for insert to anon, authenticated
   with check (
     bucket_id = 'gageh-public'
-    and (public.is_admin() or (storage.foldername(name))[1] = auth.uid()::text)
+    and (
+      public.is_admin()
+      or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
+      or (storage.foldername(name))[1] in ('anon', 'pax')
+    )
   );
 
 drop policy if exists "gageh_public_update" on storage.objects;
-create policy "gageh_public_update" on storage.objects for update to authenticated
+create policy "gageh_public_update" on storage.objects for update to anon, authenticated
   using (
     bucket_id = 'gageh-public'
-    and (public.is_admin() or (storage.foldername(name))[1] = auth.uid()::text)
+    and (
+      public.is_admin()
+      or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
+      or (storage.foldername(name))[1] in ('anon', 'pax')
+    )
   );
 
 drop policy if exists "gageh_public_delete" on storage.objects;
@@ -873,24 +881,40 @@ create policy "gageh_public_delete" on storage.objects for delete to authenticat
   );
 
 drop policy if exists "gageh_private_select" on storage.objects;
-create policy "gageh_private_select" on storage.objects for select to authenticated
+create policy "gageh_private_select" on storage.objects for select to anon, authenticated
   using (
     bucket_id = 'gageh-private'
-    and (public.is_admin() or (storage.foldername(name))[1] = auth.uid()::text)
+    and (
+      public.is_admin()
+      or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
+      or (storage.foldername(name))[1] = 'pax'
+      or (storage.foldername(name))[2] in ('order_messages', 'orders')
+    )
   );
 
 drop policy if exists "gageh_private_insert" on storage.objects;
 create policy "gageh_private_insert" on storage.objects for insert to authenticated
   with check (
     bucket_id = 'gageh-private'
-    and (public.is_admin() or (storage.foldername(name))[1] = auth.uid()::text)
+    and (public.is_admin() or (storage.foldername(name))[1] = auth.uid()::text or (storage.foldername(name))[1] = 'pax')
   );
 
 drop policy if exists "gageh_private_pax_insert" on storage.objects;
 create policy "gageh_private_pax_insert" on storage.objects for insert to anon
   with check (
     bucket_id = 'gageh-private'
-    and (storage.foldername(name))[1] = 'pax'
+    and (storage.foldername(name))[1] in ('pax', 'anon')
+  );
+
+drop policy if exists "gageh_private_update" on storage.objects;
+create policy "gageh_private_update" on storage.objects for update to anon, authenticated
+  using (
+    bucket_id = 'gageh-private'
+    and (
+      public.is_admin()
+      or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
+      or (storage.foldername(name))[1] in ('pax', 'anon')
+    )
   );
 
 drop policy if exists "gageh_private_delete" on storage.objects;

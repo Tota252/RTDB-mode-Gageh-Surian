@@ -40,7 +40,7 @@
   ]);
 
   const PRIVATE_FIELD_RE = /ktp|sim|stnk|proof|bukti|verif|forwardedpayment/i;
-  const PRIVATE_PATH_PREFIXES = ['migrated/', 'admin/'];
+  const PRIVATE_PATH_PREFIXES = ['migrated/', 'admin/', 'pax/'];
 
   const isUuidPrefix = (s) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\//i.test(s);
 
@@ -476,32 +476,75 @@
 
   async function uploadDataUrl(dataUrl, bucket, objectPath) {
     const parsed = dataUrlToBlob(dataUrl);
-    if (!parsed) return dataUrl;
+    if (!parsed) throw new Error('Format data gambar tidak valid untuk diunggah.');
     const cfg = getConfig();
-    if (!cfg.url || !cfg.publishableKey) return dataUrl;
-    const tok = await getValidAccessToken();
+    if (!cfg.url || !cfg.publishableKey) {
+      throw new Error('Konfigurasi server penyimpanan (Supabase URL / Key) belum lengkap.');
+    }
     const cleanPath = String(objectPath || '').replace(/^\/+/, '');
     const fullPath = cleanPath.endsWith(`.${parsed.ext}`) ? cleanPath : `${cleanPath}.${parsed.ext}`;
-    const hdr = {
-      'apikey': cfg.publishableKey,
-      'Authorization': `Bearer ${tok || cfg.publishableKey}`,
-      'Content-Type': parsed.mime,
-      'x-upsert': 'true',
-      'cache-control': bucket === PUBLIC_BUCKET ? '31536000' : '3600',
-    };
-    const resp = await fetch(`${cfg.url}/storage/v1/object/${bucket}/${fullPath}`, {
-      method: 'POST',
-      headers: hdr,
-      body: parsed.blob,
-    });
-    if (!resp.ok) {
-      const txt = await resp.text().catch(() => '');
-      throw new Error(`Upload foto gagal (${resp.status}): ${txt.slice(0, 120)}`);
+    let refreshedOnce = false;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const tok = await getValidAccessToken();
+      const hdr = {
+        'apikey': cfg.publishableKey,
+        'Authorization': `Bearer ${tok || cfg.publishableKey}`,
+        'Content-Type': parsed.mime,
+        'x-upsert': 'true',
+        'cache-control': bucket === PUBLIC_BUCKET ? '31536000' : '3600',
+      };
+      const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const tid = ac ? setTimeout(() => { try { ac.abort(); } catch (_) {} }, 25000) : null;
+      try {
+        const resp = await fetch(`${cfg.url}/storage/v1/object/${bucket}/${fullPath}`, {
+          method: 'POST',
+          headers: hdr,
+          body: parsed.blob,
+          signal: ac ? ac.signal : undefined,
+        });
+        if (!resp.ok) {
+          const txt = await resp.text().catch(() => '');
+          let errMsg = txt;
+          try {
+            const j = txt ? JSON.parse(txt) : null;
+            if (j && (j.message || j.error)) errMsg = j.message || j.error;
+          } catch (_) {}
+          if (resp.status === 401 && !refreshedOnce && loadSession()?.refreshToken) {
+            refreshedOnce = true;
+            const renewed = await refreshAccessToken().catch(() => null);
+            if (renewed?.accessToken) continue;
+          }
+          const detail = String(errMsg || resp.statusText || 'Unknown error').slice(0, 140);
+          throw new Error(`Upload foto gagal [HTTP ${resp.status}] (${bucket}/${fullPath}): ${detail}`);
+        }
+        const rawText = await resp.text().catch(() => '');
+        if (rawText) {
+          try {
+            const resJson = JSON.parse(rawText);
+            if (resJson && resJson.error) {
+              throw new Error(`Upload foto ditolak (${bucket}): ${resJson.message || resJson.error}`);
+            }
+          } catch (parseErr) {
+            if (parseErr?.message?.startsWith('Upload foto ditolak')) throw parseErr;
+          }
+        }
+        if (bucket === PUBLIC_BUCKET) {
+          return `${cfg.url}/storage/v1/object/public/${PUBLIC_BUCKET}/${fullPath}`;
+        }
+        return fullPath;
+      } catch (err) {
+        if (err?.name === 'AbortError') {
+          throw new Error('Upload foto timeout (koneksi lambat). Silakan coba lagi.');
+        }
+        if (err instanceof TypeError && /failed to fetch|network/i.test(String(err.message || ''))) {
+          throw new Error('Upload foto gagal karena jaringan/CORS terblokir. Periksa koneksi internet Anda.');
+        }
+        throw err;
+      } finally {
+        if (tid) clearTimeout(tid);
+      }
     }
-    if (bucket === PUBLIC_BUCKET) {
-      return `${cfg.url}/storage/v1/object/public/${PUBLIC_BUCKET}/${fullPath}`;
-    }
-    return fullPath;
   }
 
   async function signPrivatePath(objectPath, expiresIn = 3600) {
@@ -511,20 +554,26 @@
     const cached = signedUrlCache.get(cleanPath);
     if (cached && cached.expMs > Date.now() + 60000) return cached.url;
     const cfg = getConfig();
+    if (!cfg.url || !cfg.publishableKey) return '';
     const tok = await getValidAccessToken();
-    if (!cfg.url || !cfg.publishableKey || !tok) return '';
+    const authBearer = tok || cfg.publishableKey;
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const tid = ac ? setTimeout(() => { try { ac.abort(); } catch (_) {} }, 8000) : null;
     try {
       const resp = await fetch(`${cfg.url}/storage/v1/object/sign/${PRIVATE_BUCKET}/${cleanPath}`, {
         method: 'POST',
         headers: {
           'apikey': cfg.publishableKey,
-          'Authorization': `Bearer ${tok}`,
+          'Authorization': `Bearer ${authBearer}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ expiresIn }),
+        signal: ac ? ac.signal : undefined,
       });
       if (!resp.ok) return '';
-      const json = await resp.json();
+      const rawText = await resp.text().catch(() => '');
+      if (!rawText) return '';
+      const json = JSON.parse(rawText);
       const signedPath = String(json?.signedURL || json?.signedUrl || '');
       if (!signedPath) return '';
       const fullUrl = signedPath.startsWith('http')
@@ -534,6 +583,8 @@
       return fullUrl;
     } catch (_) {
       return '';
+    } finally {
+      if (tid) clearTimeout(tid);
     }
   }
 
@@ -543,7 +594,7 @@
     if (!s || s.startsWith('http://') || s.startsWith('https://') || s.startsWith('data:') || s.startsWith('blob:')) return false;
     if (s.startsWith('sb-private://')) return true;
     if (PRIVATE_PATH_PREFIXES.some(p => s.startsWith(p)) || isUuidPrefix(s)) {
-      if (PRIVATE_FIELD_RE.test(fieldName) || s.includes('/orders/') || s.includes('/topups/') || s.includes('/proof') || s.includes('/messages/')) {
+      if (PRIVATE_FIELD_RE.test(fieldName) || s.includes('/orders/') || s.includes('/topups/') || s.includes('/proof') || s.includes('/messages/') || s.includes('/order_messages/')) {
         return true;
       }
     }
@@ -568,12 +619,7 @@
         const bucket = sensitive ? PRIVATE_BUCKET : PUBLIC_BUCKET;
         const cleanField = sanitizeStorageSegment(prefix || 'img');
         const path = `${folder}/${sanitizeStorageSegment(table)}/${sanitizeStorageSegment(docId)}/${cleanField}_${Date.now()}`;
-        try {
-          return await uploadDataUrl(obj, bucket, path);
-        } catch (err) {
-          console.warn('Supabase image upload fallback:', err?.message || err);
-          return obj;
-        }
+        return await uploadDataUrl(obj, bucket, path);
       }
       return obj;
     }
@@ -599,7 +645,7 @@
     const targets = [];
     if (table === 'topups') targets.push('proofImage', 'proof_path', 'proofUrl');
     if (table === 'orders') targets.push('buyerPaymentProofUrl', 'adminToMerchantProofUrl', 'forwardedPaymentProofUrl', 'buyer_payment_proof_path', 'admin_to_merchant_proof_path');
-    if (table === 'order_messages') targets.push('image', 'imageUrl', 'photo', 'photoUrl', 'mediaUrl', 'image_path');
+    if (table === 'order_messages') targets.push('image', 'imageData', 'imageUrl', 'photo', 'photoUrl', 'mediaUrl', 'image_path');
     if (table === 'drivers' || table === 'merchants') targets.push('ktpPhoto', 'simPhoto', 'stnkPhoto');
     await Promise.all(targets.map(async (f) => {
       if (looksLikePrivateStoragePath(doc[f], f)) {
@@ -823,7 +869,10 @@
       if (row.sender_id && !d.senderId) d.senderId = row.sender_id;
       if (row.sender_role && !d.senderRole) d.senderRole = row.sender_role;
       if (row.text !== undefined && !d.text) d.text = row.text;
-      if (row.image_path && !d.image && !d.imageUrl) d.image = row.image_path;
+      if (row.image_path) {
+        if (!d.image && !d.imageUrl) d.image = row.image_path;
+        if (!d.imageData) d.imageData = row.image_path;
+      }
     } else if (table === 'topups') {
       d.trxId = d.trxId || row.id;
       if (row.account_role) d.accountRole = row.account_role;
@@ -977,7 +1026,7 @@
         sender_id: d.senderId || d.fromId || null,
         sender_role: d.senderRole || d.role || null,
         text: String(d.text || d.message || ''),
-        image_path: d.__raw_image || (typeof d.image === 'string' && !d.image.includes('/sign/') ? d.image : null),
+        image_path: d.__raw_imageData || d.__raw_image || (typeof d.imageData === 'string' && !d.imageData.includes('/sign/') ? d.imageData : (typeof d.image === 'string' && !d.image.includes('/sign/') ? d.image : null)),
         data: d,
         created_at: toIso(d.createdAt || d.timestamp || nowIso),
       };
@@ -1656,8 +1705,9 @@
         });
         const onReconnect = () => { if (active) push(); };
         reconnectListeners.add(onReconnect);
-        const priorityTable = info.table === 'orders' || info.table === 'calls' || info.table === 'call_candidates' || info.table === 'order_messages';
-        const fallbackMs = priorityTable ? 2500 : 4500;
+        const isCallTable = info.table === 'calls' || info.table === 'call_candidates';
+        const priorityTable = isCallTable || info.table === 'orders' || info.table === 'order_messages';
+        const fallbackMs = isCallTable ? 1200 : (priorityTable ? 2500 : 4500);
         const fallbackTimer = setInterval(() => {
           if (active && !isTableLive(info.table) && (typeof global.document === 'undefined' || global.document.visibilityState === 'visible')) {
             push();
@@ -1743,7 +1793,8 @@
             if (pid && String(pid) !== String(info.parentId)) return;
           }
           if (debounceTimer) clearTimeout(debounceTimer);
-          debounceTimer = setTimeout(run, 40);
+          const delayMs = (info.table === 'calls' || info.table === 'call_candidates') ? 0 : 40;
+          debounceTimer = setTimeout(run, delayMs);
         });
         const onReconnect = () => {
           if (!active) return;
@@ -1751,8 +1802,9 @@
           debounceTimer = setTimeout(run, 40);
         };
         reconnectListeners.add(onReconnect);
-        const priorityTable = info.table === 'orders' || info.table === 'calls' || info.table === 'call_candidates' || info.table === 'order_messages' || info.table === 'drivers';
-        const fallbackMs = priorityTable ? 2800 : 4800;
+        const isCallTable = info.table === 'calls' || info.table === 'call_candidates';
+        const priorityTable = isCallTable || info.table === 'orders' || info.table === 'order_messages' || info.table === 'drivers';
+        const fallbackMs = isCallTable ? 1200 : (priorityTable ? 2800 : 4800);
         const fallbackTimer = setInterval(() => {
           if (active && !isTableLive(info.table) && (typeof global.document === 'undefined' || global.document.visibilityState === 'visible')) {
             run();

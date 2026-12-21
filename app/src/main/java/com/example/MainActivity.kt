@@ -1117,9 +1117,17 @@ class MainActivity : ComponentActivity() {
 
                     return try {
                         if (wantsImageOnly) {
-                            photoPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
+                            try {
+                                photoPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            } catch (_: ActivityNotFoundException) {
+                                val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                                    addCategory(Intent.CATEGORY_OPENABLE)
+                                    type = "image/*"
+                                }
+                                fileChooserFallbackLauncher.launch(fallbackIntent)
+                            }
                         } else {
                             val intent = fileChooserParams?.createIntent()
                                 ?: Intent(Intent.ACTION_GET_CONTENT).apply {
