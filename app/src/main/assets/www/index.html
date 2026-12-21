@@ -3979,8 +3979,11 @@
         function unlockWebAudio() {
             try {
                 if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-                if (audioCtx.state === 'suspended') audioCtx.resume();
+                if (audioCtx && audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') {
+                    return audioCtx.resume().catch(() => {});
+                }
             } catch (e) {}
+            return Promise.resolve();
         }
         document.addEventListener('touchstart', unlockWebAudio, { passive: true });
         document.addEventListener('click', unlockWebAudio, { passive: true });
@@ -5554,6 +5557,8 @@
             let hasEmittedInitial = false;
             let lastSig = '';
             let lastSseEventAt = 0;
+            let resolvedSupabaseTable = '';
+            let pollInFlight = false;
 
             const emitTree = (val, meta = {}) => {
                 if (closed) return;
@@ -5572,12 +5577,18 @@
             };
 
             const pollOnce = async (forceFetch = false) => {
-                if (closed) return;
-                if (!forceFetch && lastSseEventAt > 0 && (Date.now() - lastSseEventAt) < (pollMs * 2)) return;
-                const fetched = await rtdbFetchNode(cleanPath, timeoutMs).catch(() => undefined);
-                if (closed || fetched === undefined) return;
-                localTree = fetched;
-                emitTree(localTree, { source: 'poll' });
+                if (closed || pollInFlight) return;
+                const sbLive = Boolean(resolvedSupabaseTable && window.SupabaseCompat?.isTableLive?.(resolvedSupabaseTable));
+                if (!forceFetch && (sbLive || (lastSseEventAt > 0 && (Date.now() - lastSseEventAt) < (pollMs * 2)))) return;
+                pollInFlight = true;
+                try {
+                    const fetched = await rtdbFetchNode(cleanPath, timeoutMs).catch(() => undefined);
+                    if (closed || fetched === undefined) return;
+                    localTree = fetched;
+                    emitTree(localTree, { source: 'poll' });
+                } finally {
+                    pollInFlight = false;
+                }
             };
 
             let reconnectDelayMs = 1200;
@@ -5587,6 +5598,7 @@
                     const seg0 = String(cleanPath || '').split('/')[0] || '';
                     const tbl = seg0.replace(/^rtdb_/, '');
                     const targetTbl = tbl === 'sync_ver' ? 'orders' : (tbl === 'users' ? (String(cleanPath).split('/')[1] || 'drivers') : (tbl === 'public_catalog' ? 'food_menus' : tbl));
+                    resolvedSupabaseTable = targetTbl;
                     const unsub = window.SupabaseCompat.subscribeTable(targetTbl, () => {
                         if (closed) return;
                         lastSseEventAt = Date.now();
@@ -10153,8 +10165,13 @@
 
         async function writeDriverDocSafe(driverId, payloadObj, isMerge = false) {
             if (window.SupabaseCompat && window.SupabaseCompat.isConfigured && window.SupabaseCompat.isConfigured()) {
-                await window.SupabaseCompat.writeDocRaw('drivers', String(driverId), payloadObj || {}, Boolean(isMerge));
-                return;
+                try {
+                    await window.SupabaseCompat.writeDocRaw('drivers', String(driverId), payloadObj || {}, Boolean(isMerge));
+                    return;
+                } catch (sbErr) {
+                    console.error(`[Supabase writeDriverDocSafe error][table=${sbErr?.table || 'drivers'}][status=${sbErr?.httpStatus || '-'}]`, sbErr?.message || sbErr);
+                    throw sbErr;
+                }
             }
             const rtdbPayload = { ...payloadObj };
             delete rtdbPayload.balance;
@@ -10382,8 +10399,13 @@
 
         async function writeOrderDocFast(trxId, orderPayload, isMerge = false, timeoutMs = 5500) {
             if (window.SupabaseCompat && window.SupabaseCompat.isConfigured && window.SupabaseCompat.isConfigured()) {
-                await window.SupabaseCompat.writeDocRaw('orders', String(trxId), orderPayload || {}, Boolean(isMerge));
-                return true;
+                try {
+                    await window.SupabaseCompat.writeDocRaw('orders', String(trxId), orderPayload || {}, Boolean(isMerge));
+                    return true;
+                } catch (sbErr) {
+                    console.error(`[Supabase writeOrderDocFast error][table=${sbErr?.table || 'orders'}][status=${sbErr?.httpStatus || '-'}]`, sbErr?.message || sbErr);
+                    throw sbErr;
+                }
             }
             const fields = {};
             Object.keys(orderPayload).forEach((k) => {
@@ -14146,7 +14168,7 @@
                 throw e;
             }
             try {
-                return await navigator.mediaDevices.getUserMedia({
+                const stream = await navigator.mediaDevices.getUserMedia({
                     audio: {
                         echoCancellation: true,
                         noiseSuppression: true,
@@ -14155,11 +14177,15 @@
                     },
                     video: false
                 });
+                stream.getAudioTracks().forEach((t) => { t.enabled = true; });
+                return stream;
             } catch (firstErr) {
                 if (firstErr.name === 'NotAllowedError' || firstErr.name === 'PermissionDeniedError') {
                     throw firstErr;
                 }
-                return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+                const fallbackStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+                fallbackStream.getAudioTracks().forEach((t) => { t.enabled = true; });
+                return fallbackStream;
             }
         }
 
@@ -14240,15 +14266,40 @@
             }
         }
 
+        let audioGestureUnlockBound = false;
+        function bindAudioGestureUnlockOnce() {
+            if (audioGestureUnlockBound) return;
+            audioGestureUnlockBound = true;
+            const retryUnlock = () => {
+                audioGestureUnlockBound = false;
+                document.removeEventListener('pointerdown', retryUnlock);
+                document.removeEventListener('touchstart', retryUnlock);
+                document.removeEventListener('click', retryUnlock);
+                unlockRemoteAudioElement();
+            };
+            document.addEventListener('pointerdown', retryUnlock, { passive: true, once: true });
+            document.addEventListener('touchstart', retryUnlock, { passive: true, once: true });
+            document.addEventListener('click', retryUnlock, { passive: true, once: true });
+        }
+
         function ensureRemoteAudioPlaying() {
             const remoteAudioEl = document.getElementById('remote-voice-audio');
             if (!remoteAudioEl || !remoteAudioEl.srcObject) return;
-            unlockWebAudio();
+            void unlockWebAudio();
+            remoteAudioEl.setAttribute('autoplay', '');
+            remoteAudioEl.setAttribute('playsinline', '');
             remoteAudioEl.muted = false;
             remoteAudioEl.volume = 1.0;
             const playPromise = remoteAudioEl.play();
             if (playPromise && typeof playPromise.catch === 'function') {
-                playPromise.catch(() => {});
+                playPromise.catch((playErr) => {
+                    console.warn('[VoiceCall Audio] play() blocked/failed:', playErr?.name || '', playErr?.message || playErr);
+                    if (playErr?.name === 'NotAllowedError') {
+                        const hintEl = document.getElementById('call-audio-hint');
+                        if (hintEl && peerConnection) hintEl.innerText = 'Ketuk layar untuk mengaktifkan suara panggilan';
+                        bindAudioGestureUnlockOnce();
+                    }
+                });
             }
         }
 
@@ -14270,7 +14321,7 @@
             let attempts = 0;
             audioPlaybackRetryTimer = setInterval(() => {
                 attempts++;
-                if (!peerConnection || attempts > 10) {
+                if (!peerConnection || attempts > 12) {
                     clearInterval(audioPlaybackRetryTimer);
                     audioPlaybackRetryTimer = null;
                     return;
@@ -14285,15 +14336,20 @@
         }
 
         function unlockRemoteAudioElement() {
-            unlockWebAudio();
+            void unlockWebAudio();
             const remoteAudioEl = document.getElementById('remote-voice-audio');
             if (!remoteAudioEl) return;
+            remoteAudioEl.setAttribute('autoplay', '');
+            remoteAudioEl.setAttribute('playsinline', '');
             remoteAudioEl.muted = false;
             remoteAudioEl.volume = 1.0;
             if (remoteAudioEl.srcObject) {
                 const playPromise = remoteAudioEl.play();
                 if (playPromise && typeof playPromise.catch === 'function') {
-                    playPromise.catch(() => {});
+                    playPromise.catch((e) => {
+                        console.warn('[VoiceCall Audio] unlock play failed:', e?.name || '', e?.message || e);
+                        bindAudioGestureUnlockOnce();
+                    });
                 }
             }
         }
@@ -14364,18 +14420,26 @@
             }
         }
 
-        function createPeerConnection(trxId, role, sessionId = null) {
+        function createPeerConnection(trxId, role, sessionId = null, options = {}) {
             const pc = new RTCPeerConnection(rtcConfig);
             const currentSess = sessionId || activeCallSessionId || '';
+            let parentCallReady = options.parentCallReady !== false;
+            const bufferedLocalCands = [];
+
             remoteAudioStream = new MediaStream();
             const remoteAudioEl = document.getElementById('remote-voice-audio');
             if (remoteAudioEl) {
                 remoteAudioEl.srcObject = remoteAudioStream;
+                remoteAudioEl.setAttribute('autoplay', '');
+                remoteAudioEl.setAttribute('playsinline', '');
                 remoteAudioEl.muted = false;
                 remoteAudioEl.volume = 1.0;
             }
             if (localAudioStream) {
-                localAudioStream.getTracks().forEach(track => pc.addTrack(track, localAudioStream));
+                localAudioStream.getTracks().forEach(track => {
+                    track.enabled = !isMicMuted;
+                    pc.addTrack(track, localAudioStream);
+                });
             }
             pc.ontrack = (event) => {
                 if (event.receiver && 'playoutDelayHint' in event.receiver) {
@@ -14384,27 +14448,52 @@
                 let targetStream = remoteAudioStream;
                 if (event.streams && event.streams[0]) {
                     targetStream = event.streams[0];
+                    remoteAudioStream = targetStream;
                 } else if (event.track) {
                     remoteAudioStream.addTrack(event.track);
+                }
+                if (event.track) {
+                    event.track.onunmute = () => {
+                        attachAndPlayRemoteAudio(targetStream, false);
+                    };
                 }
                 attachAndPlayRemoteAudio(targetStream, true);
             };
             const candidateColName = role === 'caller' ? 'callerCandidates' : 'calleeCandidates';
+            const persistIceCandidate = (candKey, candPayload) => {
+                if (db) {
+                    const candRef = getPublicDoc('calls', trxId).collection(candidateColName).doc(candKey);
+                    if (!trackedCallCandidateRefs.has(trxId)) trackedCallCandidateRefs.set(trxId, []);
+                    trackedCallCandidateRefs.get(trxId).push(candRef);
+                    candRef.set(candPayload, { merge: false }).catch((err) => {
+                        console.warn('[VoiceCall ICE save error][table=call_candidates]', err?.message || err);
+                    });
+                } else {
+                    rtdbRequest(`rtdb_call_candidates/${trxId}/${candidateColName}/${candKey}`, 'PUT', sanitizeObjForRtdb(candPayload), 3500).catch((err) => {
+                        console.warn('[VoiceCall RTDB ICE save error]', err?.message || err);
+                    });
+                }
+            };
+            pc.__markParentCallReady = () => {
+                parentCallReady = true;
+                while (bufferedLocalCands.length > 0) {
+                    const item = bufferedLocalCands.shift();
+                    persistIceCandidate(item.candKey, item.candPayload);
+                }
+            };
             pc.onicecandidate = (event) => {
                 if (event.candidate) {
                     const candPayload = event.candidate.toJSON();
                     candPayload.candidateRole = role;
                     candPayload.candidateBucket = candidateColName;
+                    candPayload.senderId = appState.userData?.id || role;
                     if (currentSess) candPayload.sessionId = currentSess;
-                    let candKey = `c_${Date.now().toString(36)}_${generateRandomCode(5)}`;
-                    if (db) {
-                        const candRef = getPublicDoc('calls', trxId).collection(candidateColName).doc();
-                        candKey = candRef.id;
-                        if (!trackedCallCandidateRefs.has(trxId)) trackedCallCandidateRefs.set(trxId, []);
-                        trackedCallCandidateRefs.get(trxId).push(candRef);
-                        candRef.set(candPayload).catch(() => {});
+                    const candKey = `c_${Date.now().toString(36)}_${generateRandomCode(5)}`;
+                    if (!parentCallReady) {
+                        bufferedLocalCands.push({ candKey, candPayload });
+                    } else {
+                        persistIceCandidate(candKey, candPayload);
                     }
-                    rtdbRequest(`rtdb_call_candidates/${trxId}/${candidateColName}/${candKey}`, 'PUT', sanitizeObjForRtdb(candPayload), 3500).catch(() => {});
                 }
             };
             pc.oniceconnectionstatechange = () => {
@@ -14444,7 +14533,7 @@
                     if (!candData || typeof candData !== 'object' || seenCandIds.has(candId)) return;
                     seenCandIds.add(candId);
                     if (currentSess && candData.sessionId && candData.sessionId !== currentSess) return;
-                    const { sessionId: _ignored, candidateRole: _ignoredRole, candidateBucket: _ignoredBucket, id: _ignoredId, callId: _ignoredCallId, senderId: _ignoredSender, createdAt: _ignoredCreated, ...cleanCand } = candData;
+                    const { sessionId: _ignored, candidateRole: _ignoredRole, candidateBucket: _ignoredBucket, id: _ignoredId, callId: _ignoredCallId, senderId: _ignoredSender, createdAt: _ignoredCreated, updatedAt: _ignoredUpdated, ...cleanCand } = candData;
                     if (!cleanCand.candidate) return;
                     if (pc.remoteDescription && pc.remoteDescription.type) {
                         try { await pc.addIceCandidate(new RTCIceCandidate(cleanCand)); } catch (e) {}
@@ -14452,7 +14541,7 @@
                         pendingIceCandidates.push(cleanCand);
                     }
                 });
-            }, { pollMs: 1400 });
+            }, { pollMs: 1200 });
             if (role === 'caller') unsubCalleeCandidates = unsubRemoteCand;
             else unsubCallerCandidates = unsubRemoteCand;
             return pc;
@@ -14584,7 +14673,7 @@
                     document.getElementById('call-timer').innerText = 'Menunggu jawaban partner...';
                     await ensureFirebaseAuth();
                     await clearCallSubcollections(callDocId);
-                    peerConnection = createPeerConnection(callDocId, 'caller', callSessionId);
+                    peerConnection = createPeerConnection(callDocId, 'caller', callSessionId, { parentCallReady: false });
                     const rawOffer = await peerConnection.createOffer({ offerToReceiveAudio: true });
                     const tunedOfferSdp = optimizeOpusSdp(rawOffer.sdp);
                     try {
@@ -14603,6 +14692,7 @@
                         callerName: appState.userData.name || appState.userData.merchantName || 'Partner',
                         callerRole: myRole,
                         receiverId,
+                        calleeId: receiverId,
                         receiverRole: targetRole,
                         status: 'ringing',
                         offer: { type: peerConnection.localDescription.type, sdp: peerConnection.localDescription.sdp },
@@ -14611,6 +14701,9 @@
                         createdAt: Date.now()
                     };
                     await getPublicDoc('calls', callDocId).set(callPayload);
+                    if (typeof peerConnection?.__markParentCallReady === 'function') {
+                        peerConnection.__markParentCallReady();
+                    }
                     rtdbMirrorCall(callPayload).catch(() => {});
                     resolvePartnerFcmToken(order, targetRole, true).then(partnerToken => {
                         if (partnerToken) {
@@ -14869,9 +14962,17 @@
                     lastHandledOfferUpdatedAt = Number(callData.offerUpdatedAt || callData.createdAt || Date.now());
                     pendingIceCandidates = [];
                     listenIncomingCalls(targetCallId);
-                    peerConnection = createPeerConnection(targetCallId, 'callee', activeCallSessionId);
+                    peerConnection = createPeerConnection(targetCallId, 'callee', activeCallSessionId, { parentCallReady: true });
                     remoteOfferApplied = true;
                     await peerConnection.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: callData.offer.sdp }));
+                    try {
+                        const transceivers = peerConnection.getTransceivers ? peerConnection.getTransceivers() : [];
+                        transceivers.forEach((tr) => {
+                            if (tr && (tr.receiver?.track?.kind === 'audio' || tr.sender?.track?.kind === 'audio') && tr.direction !== 'sendrecv') {
+                                try { tr.direction = 'sendrecv'; } catch (_) {}
+                            }
+                        });
+                    } catch (_) {}
                     await flushPendingIceCandidates();
                     if (!peerConnection || (peerConnection.signalingState !== 'have-remote-offer' && peerConnection.signalingState !== 'have-local-pranswer')) {
                         throw new Error('Sinyal panggilan berubah saat menjawab. Silakan coba lagi.');

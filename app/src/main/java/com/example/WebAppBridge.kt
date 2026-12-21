@@ -47,6 +47,8 @@ class WebAppBridge(
     private val bridgeIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
+    @Volatile
+    private var isCallAudioActive: Boolean = false
 
     @JavascriptInterface
     fun isNativeAndroidApp(): Boolean = true
@@ -654,15 +656,38 @@ class WebAppBridge(
 
     @JavascriptInterface
     fun setCallAudioMode(inCall: Boolean, speakerOn: Boolean) {
+        isCallAudioActive = inCall
         mainHandler.post {
             onCallAudioStateChanged(inCall)
             val am = audioManager ?: return@post
             try {
                 if (inCall) {
                     GagehNotificationEngine.stopRinging(context)
-                    requestCallAudioFocus(am)
+                    runCatching { am.isMicrophoneMute = false }
+                    runCatching {
+                        val curVol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+                        if (curVol <= 0) {
+                            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+                            am.setStreamVolume(
+                                AudioManager.STREAM_VOICE_CALL,
+                                (maxVol * 0.7f).toInt().coerceAtLeast(1),
+                                0
+                            )
+                        }
+                    }
                     am.mode = AudioManager.MODE_IN_COMMUNICATION
+                    requestCallAudioFocus(am)
                     applySpeakerRouting(am, speakerOn)
+                    mainHandler.postDelayed({
+                        if (isCallAudioActive) {
+                            runCatching {
+                                am.isMicrophoneMute = false
+                                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                                requestCallAudioFocus(am)
+                                applySpeakerRouting(am, speakerOn)
+                            }
+                        }
+                    }, 240L)
                 } else {
                     clearSpeakerRouting(am)
                     am.mode = AudioManager.MODE_NORMAL
@@ -760,6 +785,7 @@ class WebAppBridge(
     }
 
     fun releaseAudioState() {
+        isCallAudioActive = false
         GagehNotificationEngine.stopRinging(context)
         val am = audioManager ?: return
         try {
@@ -799,14 +825,23 @@ class WebAppBridge(
 
     private fun applySpeakerRouting(am: AudioManager, speakerOn: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val targetType = if (speakerOn) {
-                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            val devices = am.availableCommunicationDevices
+            val device = if (speakerOn) {
+                devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
             } else {
-                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                devices.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                } ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
             }
-            val device = am.availableCommunicationDevices.firstOrNull { it.type == targetType }
             if (device != null) {
-                am.setCommunicationDevice(device)
+                val routed = runCatching { am.setCommunicationDevice(device) }.getOrDefault(false)
+                if (!routed) {
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = speakerOn
+                }
             } else {
                 @Suppress("DEPRECATION")
                 am.isSpeakerphoneOn = speakerOn
@@ -819,7 +854,7 @@ class WebAppBridge(
 
     private fun clearSpeakerRouting(am: AudioManager) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            am.clearCommunicationDevice()
+            runCatching { am.clearCommunicationDevice() }
         } else {
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = false

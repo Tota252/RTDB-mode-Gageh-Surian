@@ -220,6 +220,13 @@ class MainActivity : ComponentActivity() {
             },
             onCallAudioStateChanged = { inCall ->
                 viewModel.setInVoiceCall(inCall)
+                runOnUiThread {
+                    volumeControlStream = if (inCall) {
+                        android.media.AudioManager.STREAM_VOICE_CALL
+                    } else {
+                        android.media.AudioManager.USE_DEFAULT_STREAM_TYPE
+                    }
+                }
             },
             onWebAppReady = {
                 isWebAppReady = true

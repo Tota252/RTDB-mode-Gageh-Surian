@@ -17,6 +17,7 @@
   const PRIVATE_BUCKET = 'gageh-private';
 
   const KNOWN_TABLES = new Set([
+    'users',
     'drivers',
     'passengers',
     'merchants',
@@ -25,8 +26,10 @@
     'order_messages',
     'topups',
     'account_locations',
+    'device_locations',
     'cs_reports',
     'app_config',
+    'app_stats',
     'server_configs',
     'status_notifications',
     'broadcasts',
@@ -362,37 +365,85 @@
     return hdr;
   }
 
+  function extractTableFromRestPath(path) {
+    return String(path || '').split('?')[0].split('/')[0].trim() || 'unknown';
+  }
+
   async function restFetch(path, options = {}, timeoutMs = 9000) {
     const cfg = getConfig();
     if (!cfg.url || !cfg.publishableKey) {
       throw new Error('Konfigurasi Supabase (URL / Publishable Key) belum diatur.');
     }
-    const hdr = await apiHeaders(options.headers || {});
-    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const tid = ac ? setTimeout(() => { try { ac.abort(); } catch (_) {} }, timeoutMs) : null;
-    try {
-      const resp = await fetch(`${cfg.url}/rest/v1/${path}`, {
-        ...options,
-        headers: hdr,
-        signal: ac ? ac.signal : undefined,
-        cache: 'no-store',
-      });
-      if (!resp.ok) {
-        let msg = `Supabase HTTP ${resp.status}`;
-        try {
-          const errBody = await resp.json();
-          if (errBody?.message) msg = errBody.message;
-          else if (errBody?.hint) msg = errBody.hint;
-        } catch (_) {}
-        const err = new Error(msg);
-        err.httpStatus = resp.status;
+    const tableName = extractTableFromRestPath(path);
+    const maxAttempts = options.noRetry ? 1 : 3;
+    let refreshedAuthOnce = false;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const hdr = await apiHeaders(options.headers || {});
+      const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const tid = ac ? setTimeout(() => { try { ac.abort(); } catch (_) {} }, timeoutMs) : null;
+      try {
+        const resp = await fetch(`${cfg.url}/rest/v1/${path}`, {
+          ...options,
+          headers: hdr,
+          signal: ac ? ac.signal : undefined,
+          cache: 'no-store',
+        });
+        if (!resp.ok) {
+          let msg = `Supabase HTTP ${resp.status}`;
+          let pgCode = '';
+          let pgDetails = '';
+          let pgHint = '';
+          try {
+            const errBody = await resp.json();
+            pgCode = String(errBody?.code || '');
+            pgDetails = String(errBody?.details || '');
+            pgHint = String(errBody?.hint || '');
+            if (errBody?.message) msg = errBody.message;
+            else if (pgHint) msg = pgHint;
+          } catch (_) {}
+
+          if (resp.status === 401 && !refreshedAuthOnce && loadSession()?.refreshToken) {
+            refreshedAuthOnce = true;
+            const renewed = await refreshAccessToken().catch(() => null);
+            if (renewed?.accessToken) continue;
+          }
+
+          const isRetryableHttp = resp.status === 408 || resp.status === 429 || (resp.status >= 500 && resp.status <= 599);
+          if (isRetryableHttp && attempt < maxAttempts - 1) {
+            await new Promise(r => setTimeout(r, 320 * (attempt + 1)));
+            continue;
+          }
+
+          const isPerm = resp.status === 401 || resp.status === 403 || pgCode === '42501' || /permission denied|row-level security/i.test(msg);
+          if (isPerm) {
+            console.error(`[Supabase Permission Error][table=${tableName}][HTTP ${resp.status}][code=${pgCode || '-'}] ${msg}${pgHint ? ' | hint: ' + pgHint : ''}`);
+          }
+          const finalMsg = isPerm && !msg.toLowerCase().includes(tableName.toLowerCase())
+            ? `${msg} (table: ${tableName})`
+            : msg;
+          const err = new Error(finalMsg);
+          err.httpStatus = resp.status;
+          err.table = tableName;
+          err.pgCode = pgCode;
+          err.pgDetails = pgDetails;
+          err.isPermissionError = isPerm;
+          throw err;
+        }
+        if (resp.status === 204) return null;
+        const text = await resp.text();
+        return text ? JSON.parse(text) : null;
+      } catch (err) {
+        const isTransientNet = !err?.httpStatus && (err?.name === 'AbortError' || err instanceof TypeError || /failed to fetch|network|timeout|load failed/i.test(String(err?.message || '')));
+        if (isTransientNet && attempt < maxAttempts - 1) {
+          await new Promise(r => setTimeout(r, 350 * (attempt + 1)));
+          continue;
+        }
+        if (err && !err.table) err.table = tableName;
         throw err;
+      } finally {
+        if (tid) clearTimeout(tid);
       }
-      if (resp.status === 204) return null;
-      const text = await resp.text();
-      return text ? JSON.parse(text) : null;
-    } finally {
-      if (tid) clearTimeout(tid);
     }
   }
 
@@ -786,10 +837,19 @@
       if (row.proof_path && !d.proofImage) d.proofImage = row.proof_path;
       if (row.status !== undefined) d.status = row.status;
       if (row.reject_reason && !d.rejectReason) d.rejectReason = row.reject_reason;
-    } else if (table === 'account_locations') {
+    } else if (table === 'account_locations' || table === 'device_locations') {
       if (row.account_role && !d.role) d.role = row.account_role;
       if (row.lat !== null && row.lat !== undefined) d.lat = Number(row.lat);
       if (row.lng !== null && row.lng !== undefined) d.lng = Number(row.lng);
+    } else if (table === 'users') {
+      if (row.email && !d.email) d.email = row.email;
+      if (row.name && !d.name) d.name = row.name;
+      if (row.phone && !d.phone && !d.wa) d.phone = row.phone;
+      if (row.role && !d.role) d.role = row.role;
+      if (row.status !== undefined) d.status = row.status;
+      if (row.photo_url) { d.photo = d.photo || row.photo_url; d.photoUrl = d.photoUrl || row.photo_url; }
+      if (row.fcm_token) d.fcmToken = row.fcm_token;
+      if (row.auth_uid) d.authUid = row.auth_uid;
     } else if (table === 'cs_reports') {
       d.ticketId = d.ticketId || row.id;
       if (row.account_id && !d.accountId) d.accountId = row.account_id;
@@ -801,7 +861,10 @@
       if (row.is_read !== undefined) d.isRead = Boolean(row.is_read);
     } else if (table === 'calls') {
       if (row.caller_id && !d.callerId) d.callerId = row.caller_id;
-      if (row.callee_id && !d.calleeId) d.calleeId = row.callee_id;
+      if (row.callee_id) {
+        if (!d.calleeId) d.calleeId = row.callee_id;
+        if (!d.receiverId) d.receiverId = row.callee_id;
+      }
       if (row.status !== undefined) d.status = row.status;
     } else if (table === 'call_candidates') {
       if (row.call_id) d.callId = row.call_id;
@@ -934,7 +997,7 @@
         updated_at: toIso(d.updatedAt || nowIso),
       };
     }
-    if (table === 'account_locations') {
+    if (table === 'account_locations' || table === 'device_locations') {
       return {
         id,
         account_role: d.role || d.accountRole || null,
@@ -943,6 +1006,22 @@
         data: d,
         updated_at: toIso(d.updatedAt || d.timestamp || nowIso),
       };
+    }
+    if (table === 'users') {
+      const row = {
+        id,
+        role: String(d.role || 'passenger'),
+        email: cleanEmail(d.email),
+        name: String(d.name || d.fullName || ''),
+        phone: d.phone || d.wa || d.no_hp || null,
+        status: String(d.status || 'active'),
+        photo_url: d.photoUrl || d.photo || null,
+        fcm_token: d.fcmToken || d.fcm_token || null,
+        data: d,
+        updated_at: toIso(d.updatedAt || nowIso),
+      };
+      if (d.authUid || (sess?.userId && cleanEmail(d.email) === sess.email)) row.auth_uid = d.authUid || sess.userId;
+      return row;
     }
     if (table === 'cs_reports') {
       return {
@@ -954,7 +1033,7 @@
         updated_at: toIso(d.updatedAt || nowIso),
       };
     }
-    if (table === 'app_config' || table === 'server_configs') {
+    if (table === 'app_config' || table === 'app_stats' || table === 'server_configs') {
       return { id, data: d, updated_at: toIso(d.updatedAt || nowIso) };
     }
     if (table === 'status_notifications') {
@@ -977,7 +1056,7 @@
       return {
         id,
         caller_id: d.callerId || null,
-        callee_id: d.calleeId || null,
+        callee_id: d.calleeId || d.receiverId || null,
         status: String(d.status || 'ringing'),
         data: d,
         updated_at: toIso(d.updatedAt || nowIso),
@@ -987,7 +1066,7 @@
       return {
         id,
         call_id: extraMeta.parentId || d.callId || '',
-        sender_id: d.senderId || null,
+        sender_id: d.senderId || d.candidateRole || null,
         data: d,
         created_at: toIso(d.createdAt || nowIso),
       };
@@ -1010,6 +1089,7 @@
   // CRUD & QUERY ENGINE
   // -------------------------------------------------------------------------
   const COLUMN_MAP = {
+    users: { email: 'email', status: 'status', role: 'role', authUid: 'auth_uid', fcmToken: 'fcm_token' },
     drivers: { email: 'email', status: 'status', isOnline: 'is_online', authUid: 'auth_uid', fcmToken: 'fcm_token' },
     passengers: { email: 'email', status: 'status', authUid: 'auth_uid', fcmToken: 'fcm_token' },
     merchants: { email: 'email', status: 'status', isOnline: 'is_online', authUid: 'auth_uid', fcmToken: 'fcm_token' },
@@ -1019,7 +1099,7 @@
     topups: { status: 'status', accountRole: 'account_role', accountId: 'account_id', driverId: 'account_id', merchantId: 'account_id' },
     cs_reports: { status: 'status', accountId: 'account_id' },
     status_notifications: { targetId: 'target_id', targetRole: 'target_role', isRead: 'is_read' },
-    calls: { callerId: 'caller_id', calleeId: 'callee_id', status: 'status' },
+    calls: { callerId: 'caller_id', calleeId: 'callee_id', receiverId: 'callee_id', status: 'status' },
     call_candidates: { callId: 'call_id', senderId: 'sender_id' },
   };
 
@@ -1096,6 +1176,7 @@
   }
 
   const TABLE_ORDER_COL = {
+    users: 'updated_at',
     drivers: 'updated_at',
     passengers: 'updated_at',
     merchants: 'updated_at',
@@ -1103,8 +1184,10 @@
     orders: 'updated_at',
     topups: 'updated_at',
     account_locations: 'updated_at',
+    device_locations: 'updated_at',
     cs_reports: 'updated_at',
     app_config: 'updated_at',
+    app_stats: 'updated_at',
     server_configs: 'updated_at',
     calls: 'updated_at',
     status_notifications: 'created_at',
@@ -1196,7 +1279,7 @@
   }
 
   // -------------------------------------------------------------------------
-  // SUPABASE REALTIME (Phoenix Channels WebSocket v1)
+  // SUPABASE REALTIME (Phoenix Channels WebSocket v1 + Dead-Socket Watchdog)
   // -------------------------------------------------------------------------
   let realtimeSocket = null;
   let realtimeHeartbeatTimer = null;
@@ -1204,6 +1287,8 @@
   let realtimeRef = 1;
   let realtimeBackoff = 1000;
   let realtimeConnected = false;
+  let lastRealtimePongAt = 0;
+  let realtimeConnectStartedAt = 0;
   const tableSubscribers = new Map(); // table -> Set<fn(eventType, newRow, oldRow)>
   const joinedTopics = new Set();
   const ackedTopics = new Set();
@@ -1213,15 +1298,20 @@
 
   function sendWs(msg) {
     if (realtimeSocket && realtimeSocket.readyState === 1) {
-      try { realtimeSocket.send(JSON.stringify(msg)); } catch (_) {}
+      try { realtimeSocket.send(JSON.stringify(msg)); return true; } catch (_) {}
     }
+    return false;
+  }
+
+  function isRealtimeHealthy() {
+    if (!realtimeConnected || !realtimeSocket || realtimeSocket.readyState !== 1) return false;
+    if (lastRealtimePongAt > 0 && (Date.now() - lastRealtimePongAt) > 35000) return false;
+    return true;
   }
 
   function isTableLive(table) {
     return Boolean(
-      realtimeConnected &&
-      realtimeSocket &&
-      realtimeSocket.readyState === 1 &&
+      isRealtimeHealthy() &&
       ackedTopics.has(`realtime:public:${table}`)
     );
   }
@@ -1234,21 +1324,36 @@
     });
   }
 
-  function reconnectRealtimeForAuthChange() {
+  function forceReconnectRealtime(reason = 'manual') {
+    if (realtimeReconnectTimer) {
+      clearTimeout(realtimeReconnectTimer);
+      realtimeReconnectTimer = null;
+    }
+    if (realtimeHeartbeatTimer) {
+      clearInterval(realtimeHeartbeatTimer);
+      realtimeHeartbeatTimer = null;
+    }
     if (realtimeSocket) {
-      try { realtimeSocket.close(); } catch (_) {}
+      try {
+        realtimeSocket.onclose = null;
+        realtimeSocket.onerror = null;
+        realtimeSocket.onmessage = null;
+        realtimeSocket.close();
+      } catch (_) {}
       realtimeSocket = null;
     }
     realtimeConnected = false;
+    lastRealtimePongAt = 0;
     joinedTopics.clear();
     ackedTopics.clear();
     if (tableSubscribers.size > 0) {
-      if (realtimeReconnectTimer) { clearTimeout(realtimeReconnectTimer); realtimeReconnectTimer = null; }
-      realtimeReconnectTimer = setTimeout(() => {
-        realtimeReconnectTimer = null;
-        ensureRealtimeConnected();
-      }, 120);
+      realtimeBackoff = 1000;
+      ensureRealtimeConnected();
     }
+  }
+
+  function reconnectRealtimeForAuthChange() {
+    forceReconnectRealtime('auth_change');
   }
 
   function joinTableTopic(table) {
@@ -1282,14 +1387,34 @@
 
   function ensureRealtimeConnected() {
     if (typeof WebSocket === 'undefined' || !isConfigured()) return;
-    if (realtimeSocket && (realtimeSocket.readyState === 0 || realtimeSocket.readyState === 1)) return;
+    if (realtimeSocket) {
+      if (realtimeSocket.readyState === 1) {
+        // Detect half-open dead socket silently left by OS network switch
+        if (lastRealtimePongAt > 0 && (Date.now() - lastRealtimePongAt) > 35000) {
+          forceReconnectRealtime('stale_socket');
+          return;
+        }
+        tableSubscribers.forEach((subs, tbl) => {
+          if (subs.size > 0) joinTableTopic(tbl);
+        });
+        return;
+      }
+      if (realtimeSocket.readyState === 0) {
+        if ((Date.now() - realtimeConnectStartedAt) < 8000) return;
+        forceReconnectRealtime('connect_timeout');
+        return;
+      }
+    }
     const cfg = getConfig();
     const wsUrl = cfg.url.replace(/^http/i, 'ws') + `/realtime/v1/websocket?apikey=${encodeURIComponent(cfg.publishableKey)}&vsn=1.0.0`;
     try {
+      realtimeConnectStartedAt = Date.now();
       const ws = new WebSocket(wsUrl);
       realtimeSocket = ws;
       ws.onopen = () => {
+        if (realtimeSocket !== ws) { try { ws.close(); } catch (_) {} return; }
         realtimeConnected = true;
+        lastRealtimePongAt = Date.now();
         realtimeBackoff = 1000;
         joinedTopics.clear();
         ackedTopics.clear();
@@ -1298,11 +1423,17 @@
         });
         if (realtimeHeartbeatTimer) clearInterval(realtimeHeartbeatTimer);
         realtimeHeartbeatTimer = setInterval(() => {
+          if (realtimeSocket !== ws) return;
+          if (lastRealtimePongAt > 0 && (Date.now() - lastRealtimePongAt) > 35000) {
+            forceReconnectRealtime('heartbeat_timeout');
+            return;
+          }
           sendWs({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: nextRef() });
-        }, 25000);
+        }, 15000);
         notifyReconnectCatchup();
       };
       ws.onmessage = (ev) => {
+        lastRealtimePongAt = Date.now();
         try {
           const msg = JSON.parse(ev.data);
           if (msg.event === 'phx_reply' && String(msg.topic || '').startsWith('realtime:public:')) {
@@ -1336,6 +1467,7 @@
         } catch (_) {}
       };
       ws.onclose = () => {
+        if (realtimeSocket !== ws) return;
         if (realtimeHeartbeatTimer) { clearInterval(realtimeHeartbeatTimer); realtimeHeartbeatTimer = null; }
         realtimeSocket = null;
         realtimeConnected = false;
@@ -1344,7 +1476,7 @@
         if (tableSubscribers.size > 0 && !realtimeReconnectTimer) {
           realtimeReconnectTimer = setTimeout(() => {
             realtimeReconnectTimer = null;
-            realtimeBackoff = Math.min(12000, Math.round(realtimeBackoff * 1.5));
+            realtimeBackoff = Math.min(10000, Math.round(realtimeBackoff * 1.5));
             ensureRealtimeConnected();
           }, realtimeBackoff);
         }
@@ -1361,7 +1493,7 @@
     global.addEventListener('online', () => {
       if (tableSubscribers.size > 0) {
         realtimeBackoff = 1000;
-        ensureRealtimeConnected();
+        forceReconnectRealtime('network_online');
         notifyReconnectCatchup();
       }
     });
@@ -1369,7 +1501,8 @@
   if (typeof global.document !== 'undefined' && typeof global.document.addEventListener === 'function') {
     global.document.addEventListener('visibilitychange', () => {
       if (global.document.visibilityState === 'visible' && tableSubscribers.size > 0) {
-        ensureRealtimeConnected();
+        if (!isRealtimeHealthy()) forceReconnectRealtime('visibility_resume');
+        else ensureRealtimeConnected();
         notifyReconnectCatchup();
       }
     });
@@ -1476,8 +1609,12 @@
       onSnapshot: (onNext, onError) => {
         let active = true;
         let lastSig = '';
+        let inFlight = false;
+        let rerunPending = false;
         const push = async () => {
           if (!active) return;
+          if (inFlight) { rerunPending = true; return; }
+          inFlight = true;
           try {
             const data = await getDocRaw(info.table, id, info.parentId);
             const sig = JSON.stringify(data || null);
@@ -1487,6 +1624,12 @@
             }
           } catch (err) {
             if (active && typeof onError === 'function') onError(err);
+          } finally {
+            inFlight = false;
+            if (active && rerunPending) {
+              rerunPending = false;
+              setTimeout(push, 80);
+            }
           }
         };
         push();
@@ -1513,11 +1656,13 @@
         });
         const onReconnect = () => { if (active) push(); };
         reconnectListeners.add(onReconnect);
+        const priorityTable = info.table === 'orders' || info.table === 'calls' || info.table === 'call_candidates' || info.table === 'order_messages';
+        const fallbackMs = priorityTable ? 2500 : 4500;
         const fallbackTimer = setInterval(() => {
           if (active && !isTableLive(info.table) && (typeof global.document === 'undefined' || global.document.visibilityState === 'visible')) {
             push();
           }
-        }, 5000);
+        }, fallbackMs);
         return () => {
           active = false;
           clearInterval(fallbackTimer);
@@ -1572,13 +1717,23 @@
       onSnapshot: (onNext, onError) => {
         let active = true;
         let debounceTimer = null;
+        let inFlight = false;
+        let rerunPending = false;
         const run = async () => {
           if (!active) return;
+          if (inFlight) { rerunPending = true; return; }
+          inFlight = true;
           try {
             const docs = await execute();
             if (active) onNext(makeQuerySnapshot(info.table, info.parentId, docs));
           } catch (err) {
             if (active && typeof onError === 'function') onError(err);
+          } finally {
+            inFlight = false;
+            if (active && rerunPending) {
+              rerunPending = false;
+              debounceTimer = setTimeout(run, 80);
+            }
           }
         };
         run();
@@ -1596,11 +1751,13 @@
           debounceTimer = setTimeout(run, 40);
         };
         reconnectListeners.add(onReconnect);
+        const priorityTable = info.table === 'orders' || info.table === 'calls' || info.table === 'call_candidates' || info.table === 'order_messages' || info.table === 'drivers';
+        const fallbackMs = priorityTable ? 2800 : 4800;
         const fallbackTimer = setInterval(() => {
           if (active && !isTableLive(info.table) && (typeof global.document === 'undefined' || global.document.visibilityState === 'visible')) {
             run();
           }
-        }, 5000);
+        }, fallbackMs);
         return () => {
           active = false;
           clearInterval(fallbackTimer);
@@ -1844,6 +2001,9 @@
     resolveMediaUrl,
     hydratePrivateMediaInDoc,
     subscribeTable,
+    isTableLive,
+    isRealtimeHealthy,
+    forceReconnectRealtime,
     mapRowToDoc,
     mapDocToRow,
     rtdbRequest,

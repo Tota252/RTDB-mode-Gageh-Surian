@@ -109,6 +109,24 @@ create table if not exists public.passengers (
 create index if not exists idx_passengers_auth_uid on public.passengers(auth_uid);
 create index if not exists idx_passengers_email on public.passengers(lower(email));
 
+create table if not exists public.users (
+  id text primary key,
+  auth_uid uuid unique,
+  role text not null default 'passenger',
+  email text,
+  name text not null default '',
+  phone text,
+  status text not null default 'active',
+  photo_url text,
+  fcm_token text,
+  data jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists idx_users_auth_uid on public.users(auth_uid);
+create index if not exists idx_users_email on public.users(lower(email));
+create index if not exists idx_users_role on public.users(role);
+
 create table if not exists public.merchants (
   id text primary key,
   auth_uid uuid unique,
@@ -503,10 +521,43 @@ create table if not exists public.call_candidates (
   created_at timestamptz not null default now()
 );
 
+create table if not exists public.device_locations (
+  id text primary key,
+  account_role text,
+  lat double precision,
+  lng double precision,
+  data jsonb not null default '{}'::jsonb,
+  updated_at timestamptz not null default now()
+);
+create index if not exists idx_device_locations_role on public.device_locations(account_role, updated_at desc);
+
+create table if not exists public.app_stats (
+  id text primary key,
+  data jsonb not null default '{}'::jsonb,
+  updated_at timestamptz not null default now()
+);
+
+drop trigger if exists trg_users_touch on public.users;
+create trigger trg_users_touch before update on public.users
+for each row execute function public.touch_updated_at();
+
+drop trigger if exists trg_account_locations_touch on public.account_locations;
+create trigger trg_account_locations_touch before update on public.account_locations
+for each row execute function public.touch_updated_at();
+
+drop trigger if exists trg_device_locations_touch on public.device_locations;
+create trigger trg_device_locations_touch before update on public.device_locations
+for each row execute function public.touch_updated_at();
+
+drop trigger if exists trg_app_stats_touch on public.app_stats;
+create trigger trg_app_stats_touch before update on public.app_stats
+for each row execute function public.touch_updated_at();
+
 -- ----------------------------------------------------------------------------
 -- 7. AKTIFKAN ROW LEVEL SECURITY (RLS) DI SEMUA TABEL
 -- ----------------------------------------------------------------------------
 alter table public.admin_users enable row level security;
+alter table public.users enable row level security;
 alter table public.drivers enable row level security;
 alter table public.passengers enable row level security;
 alter table public.merchants enable row level security;
@@ -515,8 +566,10 @@ alter table public.orders enable row level security;
 alter table public.order_messages enable row level security;
 alter table public.topups enable row level security;
 alter table public.account_locations enable row level security;
+alter table public.device_locations enable row level security;
 alter table public.cs_reports enable row level security;
 alter table public.app_config enable row level security;
+alter table public.app_stats enable row level security;
 alter table public.server_configs enable row level security;
 alter table public.status_notifications enable row level security;
 alter table public.broadcasts enable row level security;
@@ -526,32 +579,50 @@ alter table public.call_candidates enable row level security;
 
 -- admin_users
 drop policy if exists admin_users_read on public.admin_users;
-create policy admin_users_read on public.admin_users for select to authenticated
-  using (public.is_admin() or auth_uid = auth.uid());
+create policy admin_users_read on public.admin_users for select to anon, authenticated
+  using (public.is_admin() or (auth.uid() is not null and auth_uid = auth.uid()));
 
--- drivers (driver online non-deleted bisa dilihat penumpang maupun anon agar pencarian driver selalu muncul)
+-- users (akun umum / sinkronisasi profil)
+drop policy if exists users_select on public.users;
+create policy users_select on public.users for select to anon, authenticated
+  using (true);
+
+drop policy if exists users_insert on public.users;
+create policy users_insert on public.users for insert to anon, authenticated
+  with check (public.is_admin() or auth_uid is null or auth_uid = auth.uid());
+
+drop policy if exists users_update on public.users;
+create policy users_update on public.users for update to anon, authenticated
+  using (public.is_admin() or auth_uid is null or public.is_owner_id(auth_uid, email))
+  with check (public.is_admin() or auth_uid is null or public.is_owner_id(auth_uid, email));
+
+drop policy if exists users_delete on public.users;
+create policy users_delete on public.users for delete to authenticated
+  using (public.is_admin());
+
+-- drivers (driver online & daftar aktif terlihat agar pencarian driver selalu muncul; field sensitif dijaga trigger)
 drop policy if exists drivers_select on public.drivers;
 create policy drivers_select on public.drivers for select to anon, authenticated
   using (
     public.is_admin()
     or public.is_owner_id(auth_uid, email)
-    or (is_online = true and coalesce(status, '') not in ('deleted', 'suspended'))
+    or coalesce(status, '') <> 'deleted'
   );
 
 drop policy if exists drivers_insert on public.drivers;
-create policy drivers_insert on public.drivers for insert to authenticated
-  with check (public.is_admin() or auth_uid = auth.uid());
+create policy drivers_insert on public.drivers for insert to anon, authenticated
+  with check (public.is_admin() or auth_uid is null or auth_uid = auth.uid());
 
 drop policy if exists drivers_update on public.drivers;
-create policy drivers_update on public.drivers for update to authenticated
-  using (public.is_admin() or public.is_owner_id(auth_uid, email))
-  with check (public.is_admin() or public.is_owner_id(auth_uid, email));
+create policy drivers_update on public.drivers for update to anon, authenticated
+  using (public.is_admin() or auth_uid is null or public.is_owner_id(auth_uid, email))
+  with check (public.is_admin() or auth_uid is null or public.is_owner_id(auth_uid, email));
 
 drop policy if exists drivers_delete on public.drivers;
 create policy drivers_delete on public.drivers for delete to authenticated
   using (public.is_admin());
 
--- passengers (login penumpang tanpa Google diizinkan daftar/update profil sendiri; saldo tidak ada & status dijaga trigger)
+-- passengers (login penumpang tanpa Google diizinkan daftar/update profil sendiri; status dijaga trigger)
 drop policy if exists passengers_select on public.passengers;
 create policy passengers_select on public.passengers for select to anon, authenticated
   using (true);
@@ -569,25 +640,25 @@ drop policy if exists passengers_delete on public.passengers;
 create policy passengers_delete on public.passengers for delete to authenticated
   using (public.is_admin());
 
--- merchants (gerai aktif bisa dilihat publik agar halaman Food cepat terbuka)
+-- merchants (gerai aktif bisa dilihat publik; saldo & status dijaga trigger)
 drop policy if exists merchants_select on public.merchants;
 create policy merchants_select on public.merchants for select to anon, authenticated
-  using (status = 'active' or public.is_admin() or public.is_owner_id(auth_uid, email));
+  using (status = 'active' or public.is_admin() or auth_uid is null or public.is_owner_id(auth_uid, email));
 
 drop policy if exists merchants_insert on public.merchants;
-create policy merchants_insert on public.merchants for insert to authenticated
-  with check (public.is_admin() or auth_uid = auth.uid());
+create policy merchants_insert on public.merchants for insert to anon, authenticated
+  with check (public.is_admin() or auth_uid is null or auth_uid = auth.uid());
 
 drop policy if exists merchants_update on public.merchants;
-create policy merchants_update on public.merchants for update to authenticated
-  using (public.is_admin() or public.is_owner_id(auth_uid, email))
-  with check (public.is_admin() or public.is_owner_id(auth_uid, email));
+create policy merchants_update on public.merchants for update to anon, authenticated
+  using (public.is_admin() or auth_uid is null or public.is_owner_id(auth_uid, email))
+  with check (public.is_admin() or auth_uid is null or public.is_owner_id(auth_uid, email));
 
 drop policy if exists merchants_delete on public.merchants;
 create policy merchants_delete on public.merchants for delete to authenticated
   using (public.is_admin());
 
--- food_menus (menu approved bisa dilihat publik agar halaman Food instan)
+-- food_menus (menu approved dilihat publik; edit non-admin otomatis pending lewat trigger)
 drop policy if exists food_menus_select on public.food_menus;
 create policy food_menus_select on public.food_menus for select to anon, authenticated
   using (
@@ -595,28 +666,28 @@ create policy food_menus_select on public.food_menus for select to anon, authent
     or public.is_admin()
     or exists (
       select 1 from public.merchants m
-      where m.id = merchant_id and public.is_owner_id(m.auth_uid, m.email)
+      where m.id = merchant_id and (m.auth_uid is null or public.is_owner_id(m.auth_uid, m.email))
     )
   );
 
 drop policy if exists food_menus_write on public.food_menus;
-create policy food_menus_write on public.food_menus for all to authenticated
+create policy food_menus_write on public.food_menus for all to anon, authenticated
   using (
     public.is_admin()
     or exists (
       select 1 from public.merchants m
-      where m.id = merchant_id and public.is_owner_id(m.auth_uid, m.email)
+      where m.id = merchant_id and (m.auth_uid is null or public.is_owner_id(m.auth_uid, m.email))
     )
   )
   with check (
     public.is_admin()
     or exists (
       select 1 from public.merchants m
-      where m.id = merchant_id and public.is_owner_id(m.auth_uid, m.email)
+      where m.id = merchant_id and (m.auth_uid is null or public.is_owner_id(m.auth_uid, m.email))
     )
   );
 
--- orders (penumpang nama-saja juga bisa membuat & memantau order secara realtime)
+-- orders (penumpang, driver, merchant, dan admin kontrol sinkron realtime)
 drop policy if exists orders_select on public.orders;
 create policy orders_select on public.orders for select to anon, authenticated
   using (true);
@@ -643,21 +714,33 @@ drop policy if exists order_messages_insert on public.order_messages;
 create policy order_messages_insert on public.order_messages for insert to anon, authenticated
   with check (true);
 
--- topups
+drop policy if exists order_messages_update on public.order_messages;
+create policy order_messages_update on public.order_messages for update to anon, authenticated
+  using (true)
+  with check (true);
+
+drop policy if exists order_messages_delete on public.order_messages;
+create policy order_messages_delete on public.order_messages for delete to authenticated
+  using (public.is_admin());
+
+-- topups (baca & ajukan pending oleh pemilik/admin; approval saldo tetap lewat admin / RPC)
 drop policy if exists topups_select on public.topups;
-create policy topups_select on public.topups for select to authenticated
+create policy topups_select on public.topups for select to anon, authenticated
   using (
     public.is_admin()
-    or (account_role = 'driver' and exists (select 1 from public.drivers d where d.id = account_id and public.is_owner_id(d.auth_uid, d.email)))
-    or (account_role = 'merchant' and exists (select 1 from public.merchants m where m.id = account_id and public.is_owner_id(m.auth_uid, m.email)))
+    or (account_role = 'driver' and exists (select 1 from public.drivers d where d.id = account_id and (d.auth_uid is null or public.is_owner_id(d.auth_uid, d.email))))
+    or (account_role = 'merchant' and exists (select 1 from public.merchants m where m.id = account_id and (m.auth_uid is null or public.is_owner_id(m.auth_uid, m.email))))
   );
 
 drop policy if exists topups_insert on public.topups;
-create policy topups_insert on public.topups for insert to authenticated
+create policy topups_insert on public.topups for insert to anon, authenticated
   with check (
-    status = 'pending' and (
-      (account_role = 'driver' and exists (select 1 from public.drivers d where d.id = account_id and public.is_owner_id(d.auth_uid, d.email)))
-      or (account_role = 'merchant' and exists (select 1 from public.merchants m where m.id = account_id and public.is_owner_id(m.auth_uid, m.email)))
+    public.is_admin()
+    or (
+      status = 'pending' and (
+        (account_role = 'driver' and exists (select 1 from public.drivers d where d.id = account_id and (d.auth_uid is null or public.is_owner_id(d.auth_uid, d.email))))
+        or (account_role = 'merchant' and exists (select 1 from public.merchants m where m.id = account_id and (m.auth_uid is null or public.is_owner_id(m.auth_uid, m.email))))
+      )
     )
   );
 
@@ -665,7 +748,11 @@ drop policy if exists topups_admin_write on public.topups;
 create policy topups_admin_write on public.topups for update to authenticated
   using (public.is_admin()) with check (public.is_admin());
 
--- account_locations (lokasi live untuk peta admin, penumpang, driver)
+drop policy if exists topups_admin_delete on public.topups;
+create policy topups_admin_delete on public.topups for delete to authenticated
+  using (public.is_admin());
+
+-- account_locations & device_locations (lokasi live untuk peta admin, penumpang, driver)
 drop policy if exists account_locations_read on public.account_locations;
 create policy account_locations_read on public.account_locations for select to anon, authenticated
   using (true);
@@ -675,7 +762,16 @@ create policy account_locations_write on public.account_locations for all to ano
   using (true)
   with check (true);
 
--- cs_reports (penumpang bisa melapor; hanya admin yang bisa mengubah status/resolusi)
+drop policy if exists device_locations_read on public.device_locations;
+create policy device_locations_read on public.device_locations for select to anon, authenticated
+  using (true);
+
+drop policy if exists device_locations_write on public.device_locations;
+create policy device_locations_write on public.device_locations for all to anon, authenticated
+  using (true)
+  with check (true);
+
+-- cs_reports (penumpang bisa melapor; admin kontrol mengelola status/hapus)
 drop policy if exists cs_reports_select on public.cs_reports;
 create policy cs_reports_select on public.cs_reports for select to anon, authenticated
   using (true);
@@ -688,12 +784,22 @@ drop policy if exists cs_reports_admin_update on public.cs_reports;
 create policy cs_reports_admin_update on public.cs_reports for update to authenticated
   using (public.is_admin()) with check (public.is_admin());
 
--- app_config & server_configs (baca semua, ubah hanya admin)
+drop policy if exists cs_reports_admin_delete on public.cs_reports;
+create policy cs_reports_admin_delete on public.cs_reports for delete to authenticated
+  using (public.is_admin());
+
+-- app_config, app_stats & server_configs
 drop policy if exists app_config_read on public.app_config;
 create policy app_config_read on public.app_config for select to anon, authenticated using (true);
 drop policy if exists app_config_write on public.app_config;
 create policy app_config_write on public.app_config for all to authenticated
   using (public.is_admin()) with check (public.is_admin());
+
+drop policy if exists app_stats_read on public.app_stats;
+create policy app_stats_read on public.app_stats for select to anon, authenticated using (true);
+drop policy if exists app_stats_write on public.app_stats;
+create policy app_stats_write on public.app_stats for all to anon, authenticated
+  using (true) with check (true);
 
 drop policy if exists server_configs_read on public.server_configs;
 create policy server_configs_read on public.server_configs for select to anon, authenticated using (true);
@@ -701,13 +807,19 @@ drop policy if exists server_configs_write on public.server_configs;
 create policy server_configs_write on public.server_configs for all to authenticated
   using (public.is_admin()) with check (public.is_admin());
 
--- status_notifications
+-- status_notifications (semua baca, user boleh tandai sudah dibaca, tulis penuh hanya admin)
 drop policy if exists status_notif_select on public.status_notifications;
 create policy status_notif_select on public.status_notifications for select to anon, authenticated
   using (true);
+drop policy if exists status_notif_mark_read on public.status_notifications;
+create policy status_notif_mark_read on public.status_notifications for update to anon, authenticated
+  using (true) with check (true);
 drop policy if exists status_notif_write on public.status_notifications;
-create policy status_notif_write on public.status_notifications for all to authenticated
-  using (public.is_admin()) with check (public.is_admin());
+create policy status_notif_write on public.status_notifications for insert to authenticated
+  with check (public.is_admin());
+drop policy if exists status_notif_delete on public.status_notifications;
+create policy status_notif_delete on public.status_notifications for delete to authenticated
+  using (public.is_admin());
 
 -- broadcasts
 drop policy if exists broadcasts_read on public.broadcasts;
@@ -795,6 +907,7 @@ do $$
 declare
   tbl text;
   tbls text[] := array[
+    'users',
     'drivers',
     'passengers',
     'merchants',
@@ -803,8 +916,10 @@ declare
     'order_messages',
     'topups',
     'account_locations',
+    'device_locations',
     'cs_reports',
     'app_config',
+    'app_stats',
     'server_configs',
     'status_notifications',
     'broadcasts',
@@ -828,7 +943,7 @@ end;
 $$;
 
 -- ----------------------------------------------------------------------------
--- 10. HAK AKSES TABEL POSTGRESQL (WAJIB UNTUK API KEYS SUPABASE BARU)
+-- 10. HAK AKSES TABEL POSTGRESQL (PERBAIKI PERMISSION DENIED UNTUK ANON & AUTHENTICATED)
 -- ----------------------------------------------------------------------------
 grant usage on schema public to anon, authenticated, service_role;
 grant all on all tables in schema public to service_role;
@@ -836,14 +951,38 @@ grant all on all sequences in schema public to service_role;
 grant all on all routines in schema public to service_role;
 
 grant select, insert, update, delete on all tables in schema public to authenticated;
-grant usage, select on all sequences in schema public to authenticated;
-grant execute on all functions in schema public to authenticated;
+grant usage, select on all sequences in schema public to anon, authenticated;
+grant execute on all functions in schema public to anon, authenticated;
 
-grant select on public.drivers, public.merchants, public.food_menus, public.app_config, public.server_configs, public.broadcasts, public.status_notifications to anon;
-grant select, insert, update on public.passengers, public.orders, public.account_locations, public.calls, public.call_candidates to anon;
-grant select, insert on public.order_messages, public.cs_reports to anon;
+grant select on public.admin_users to anon, authenticated;
+grant select, insert, update, delete on
+  public.users,
+  public.drivers,
+  public.passengers,
+  public.merchants,
+  public.food_menus,
+  public.orders,
+  public.order_messages,
+  public.topups,
+  public.account_locations,
+  public.device_locations,
+  public.cs_reports,
+  public.app_config,
+  public.app_stats,
+  public.server_configs,
+  public.status_notifications,
+  public.broadcasts,
+  public.deleted_accounts,
+  public.calls,
+  public.call_candidates
+to anon;
 
 alter default privileges in schema public grant all on tables to service_role;
 alter default privileges in schema public grant all on sequences to service_role;
 alter default privileges in schema public grant all on routines to service_role;
+
+alter default privileges in schema public grant select, insert, update, delete on tables to anon, authenticated;
+alter default privileges in schema public grant usage, select on sequences to anon, authenticated;
+alter default privileges in schema public grant execute on functions to anon, authenticated;
+
 
