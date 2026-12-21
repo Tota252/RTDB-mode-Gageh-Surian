@@ -616,6 +616,10 @@ class GagehFirebaseMessagingService : FirebaseMessagingService() {
                 return
             }
 
+            val reactivatedAt = data["reactivatedAt"].orEmpty().ifBlank { data["reactivatedByAdminAt"].orEmpty() }.trim()
+            val dispatchSeq = data["dispatchSeq"].orEmpty().trim()
+            val isReactivated = typeLower == "order_reactivated" || reactivatedAt.isNotBlank()
+
             if (trxId.isNotBlank() && currentSession.isLoggedIn) {
                 when {
                     isIncomingCall && (!currentSession.hasActiveTransaction || currentSession.activeOrderId != trxId) -> {
@@ -626,6 +630,13 @@ class GagehFirebaseMessagingService : FirebaseMessagingService() {
                     }
                     typeLower == "order_arrived" -> {
                         SessionPrefs.updateTrackedOrder(appCtx, trxId, "arrived")
+                    }
+                    isReactivated -> {
+                        GagehNotificationEngine.cancelOrderNotification(appCtx, "drv-cancel-$trxId")
+                        GagehNotificationEngine.cancelOrderNotification(appCtx, "pax-cancel-$trxId")
+                        if (currentSession.role.equals("passenger", true)) {
+                            SessionPrefs.updateTrackedOrder(appCtx, trxId, data["status"].orEmpty().ifBlank { "searching" })
+                        }
                     }
                 }
             }
@@ -640,16 +651,24 @@ class GagehFirebaseMessagingService : FirebaseMessagingService() {
 
             val nowMs = System.currentTimeMillis()
             val rawTag = data["tag"].orEmpty().trim()
+            val reactSuffix = buildString {
+                if (reactivatedAt.isNotBlank()) append("_").append(reactivatedAt)
+                if (dispatchSeq.isNotBlank()) append("_").append(dispatchSeq)
+            }
             val resolvedTag = when {
-                rawTag.isNotBlank() -> rawTag
+                rawTag.isNotBlank() -> if (reactSuffix.isNotBlank() && !rawTag.contains(reactivatedAt)) "$rawTag$reactSuffix" else rawTag
                 isIncomingCall -> "fcm-call-${trxId.ifBlank { nowMs.toString() }}"
                 typeLower == "chat" -> "fcm-chat-${trxId.ifBlank { nowMs.toString() }}-$nowMs"
                 typeLower == "broadcast" || typeLower == "admin" -> "fcm-broadcast-$nowMs"
                 typeLower == "food_merchant_order" || typeLower == "merchant_order" ->
-                    "merch-order-${trxId.ifBlank { nowMs.toString() }}"
+                    "merch-order-${trxId.ifBlank { nowMs.toString() }}${reactSuffix.ifBlank { "_$nowMs" }}"
                 typeLower == "order_new" || typeLower == "order_incoming" || typeLower == "incoming_order" || typeLower == "food_incoming" ->
-                    "inc-${trxId.ifBlank { nowMs.toString() }}"
-                typeLower.contains("order") -> "fcm-order-${trxId.ifBlank { nowMs.toString() }}-$typeLower-$nowMs"
+                    "inc-${trxId.ifBlank { nowMs.toString() }}${reactSuffix.ifBlank { "_$nowMs" }}"
+                typeLower == "order_reactivated" -> {
+                    val basePrefix = if (currentSession.role.equals("driver", true)) "inc-" else "pax-reactivated-"
+                    "$basePrefix${trxId.ifBlank { nowMs.toString() }}${reactSuffix.ifBlank { "_$nowMs" }}"
+                }
+                typeLower.contains("order") -> "fcm-order-${trxId.ifBlank { nowMs.toString() }}-$typeLower${reactSuffix.ifBlank { "-$nowMs" }}"
                 else -> "fcm-info-$nowMs"
             }
 

@@ -1305,10 +1305,12 @@ object GagehNotificationEngine {
     private fun isDriverIncomingOrderNotification(tag: String, notifType: String = ""): Boolean {
         val lower = tag.trim().lowercase()
         val typeLower = notifType.trim().lowercase()
+        if (lower.startsWith("pax-") || lower.startsWith("merch-")) return false
         return typeLower == "order_new" ||
             typeLower == "order_incoming" ||
             typeLower == "incoming_order" ||
             typeLower == "food_incoming" ||
+            typeLower == "order_reactivated" ||
             lower.startsWith("inc-") ||
             lower.startsWith("fcm-inc-")
     }
@@ -1336,6 +1338,9 @@ object GagehNotificationEngine {
             typeLower == "chat" ||
             lower.startsWith("pax-found-") ||
             lower.startsWith("pax-order-found-") ||
+            lower.startsWith("pax-reactivated-") ||
+            lower.startsWith("drv-reactivated-") ||
+            typeLower == "order_reactivated" ||
             typeLower == "order_found" ||
             typeLower == "order_arrived" ||
             (lower.startsWith("pax-status-") && lower.endsWith("-arrived"))
@@ -1359,31 +1364,35 @@ object GagehNotificationEngine {
     }
 
     private fun extractTrxIdFromTag(tag: String, payloadJson: String = ""): String {
-        val fromTag = when {
-            tag.startsWith("inc-") -> tag.removePrefix("inc-").substringBeforeLast('-', tag.removePrefix("inc-"))
-            tag.startsWith("fcm-inc-") -> tag.removePrefix("fcm-inc-").substringBeforeLast('-', tag.removePrefix("fcm-inc-"))
-            tag.startsWith("merch-order-") -> tag.removePrefix("merch-order-").substringBeforeLast('-', tag.removePrefix("merch-order-"))
-            tag.startsWith("fcm-merch-order-") -> tag.removePrefix("fcm-merch-order-").substringBeforeLast('-', tag.removePrefix("fcm-merch-order-"))
+        if (payloadJson.isNotBlank()) {
+            val fromPayload = runCatching {
+                JSONObject(payloadJson).optString("trxId").trim()
+            }.getOrDefault("")
+            if (fromPayload.isNotBlank()) return fromPayload
+        }
+        val cleanBase = { prefix: String ->
+            tag.removePrefix(prefix).substringBefore('_').substringBeforeLast('-', tag.removePrefix(prefix).substringBefore('_'))
+        }
+        return when {
+            tag.startsWith("inc-") -> cleanBase("inc-")
+            tag.startsWith("fcm-inc-") -> cleanBase("fcm-inc-")
+            tag.startsWith("merch-order-") -> cleanBase("merch-order-")
+            tag.startsWith("fcm-merch-order-") -> cleanBase("fcm-merch-order-")
+            tag.startsWith("pax-reactivated-") -> tag.removePrefix("pax-reactivated-").substringBefore('_').substringBefore('-', "")
+            tag.startsWith("drv-reactivated-") -> tag.removePrefix("drv-reactivated-").substringBefore('_').substringBefore('-', "")
             tag.startsWith("call-") -> tag.removePrefix("call-").substringBefore('_', "")
             tag.startsWith("fcm-call-") -> tag.removePrefix("fcm-call-").substringBefore('_', "")
             tag.startsWith("chat-") -> tag.removePrefix("chat-").substringBefore('-', "")
             tag.startsWith("fcm-chat-") -> tag.removePrefix("fcm-chat-").substringBefore('-', "")
-            tag.startsWith("pax-status-") -> tag.removePrefix("pax-status-").substringBeforeLast('-', "")
-            tag.startsWith("pax-cancel-") -> tag.removePrefix("pax-cancel-")
-            tag.startsWith("pax-nodrv-") -> tag.removePrefix("pax-nodrv-")
-            tag.startsWith("pax-done-") -> tag.removePrefix("pax-done-")
-            tag.startsWith("drv-cancel-") -> tag.removePrefix("drv-cancel-")
-            tag.startsWith("topup-ok-") -> tag.removePrefix("topup-ok-")
-            tag.startsWith("topup-rej-") -> tag.removePrefix("topup-rej-")
+            tag.startsWith("pax-status-") -> tag.removePrefix("pax-status-").substringBefore('_').substringBefore('-', "")
+            tag.startsWith("pax-cancel-") -> tag.removePrefix("pax-cancel-").substringBefore('_')
+            tag.startsWith("pax-nodrv-") -> tag.removePrefix("pax-nodrv-").substringBefore('_')
+            tag.startsWith("pax-done-") -> tag.removePrefix("pax-done-").substringBefore('_')
+            tag.startsWith("drv-cancel-") -> tag.removePrefix("drv-cancel-").substringBefore('_')
+            tag.startsWith("topup-ok-") -> tag.removePrefix("topup-ok-").substringBefore('_')
+            tag.startsWith("topup-rej-") -> tag.removePrefix("topup-rej-").substringBefore('_')
             else -> ""
         }
-        if (fromTag.isNotBlank()) return fromTag
-        if (payloadJson.isNotBlank()) {
-            return runCatching {
-                JSONObject(payloadJson).optString("trxId").trim()
-            }.getOrDefault("")
-        }
-        return ""
     }
 
     private fun createLaunchPendingIntent(

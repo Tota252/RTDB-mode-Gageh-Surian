@@ -516,6 +516,8 @@ class MainActivity : ComponentActivity() {
             lowerTag.startsWith("fcm-inc-") ||
             lowerTag.startsWith("fcm-order-") ||
             lowerTag.startsWith("pax-status-") ||
+            lowerTag.startsWith("pax-reactivated-") ||
+            lowerTag.startsWith("drv-reactivated-") ||
             lowerTag.startsWith("merch-order-") ||
             lowerTag.startsWith("fcm-merch-order-") ||
             lowerTag.startsWith("food-") ||

@@ -253,7 +253,12 @@ object BackgroundFirestorePoller {
                         }
                     }
                 }
-                if (!tokenReady) sbNote = "[SB] Menunggu sesi login"
+                if (tokenReady) {
+                    val ordNote = pollSupabaseOrdersAndCalls(appCtx, session)
+                    if (ordNote.isNotBlank()) sbNote = "$sbNote | $ordNote"
+                } else {
+                    sbNote = "[SB] Menunggu sesi login"
+                }
             }.onFailure { err ->
                 sbNote = "[SB] err: ${err.javaClass.simpleName}"
             }
@@ -1171,9 +1176,14 @@ object BackgroundFirestorePoller {
                     if (status == "accepted" || status == "arrived") {
                         SessionPrefs.updateTrackedOrder(context, trxId, status)
                         currentActiveId = trxId
-                        val reactivatedAt = readLong(fields, "reactivatedByAdminAt", 0L)
+                        val reactivatedAt = maxOf(
+                            readLong(fields, "reactivatedAt", 0L),
+                            readLong(fields, "reactivatedByAdminAt", 0L)
+                        )
+                        val dispatchSeq = readLong(fields, "dispatchSeq", 0L)
                         if (reactivatedAt > 0L) {
-                            val reactKey = "drv-reactivated-$trxId-$reactivatedAt"
+                            val reactKey = "drv-reactivated-${trxId}_${reactivatedAt}${if (dispatchSeq > 0L) "_$dispatchSeq" else ""}"
+                            GagehNotificationEngine.cancelOrderNotification(context, "drv-cancel-$trxId")
                             if (SessionPrefs.markEventSeen(context, reactKey) && !SessionPrefs.isAppForeground) {
                                 GagehNotificationEngine.notify(
                                     context,
@@ -1250,18 +1260,30 @@ object BackgroundFirestorePoller {
                 val fare = readLong(fields, "fare", 0L)
                 val pickup = readString(fields, "pickup")
                 val destination = readString(fields, "destination")
-                val eventKey = "inc-$trxId-$offerSentAt"
+                val reactivatedAt = maxOf(
+                    readLong(fields, "reactivatedAt", 0L),
+                    readLong(fields, "reactivatedByAdminAt", 0L)
+                )
+                val dispatchSeq = readLong(fields, "dispatchSeq", 0L)
+                val eventTs = if (reactivatedAt > 0L) reactivatedAt else offerSentAt
+                val eventKey = "inc-${trxId}_${eventTs}${if (dispatchSeq > 0L) "_$dispatchSeq" else ""}"
 
                 if (SessionPrefs.markEventSeen(context, eventKey) && !SessionPrefs.isAppForeground) {
+                    GagehNotificationEngine.cancelOrderNotification(context, "drv-cancel-$trxId")
                     val orderPayload = buildOrderJson(fields, trxId)
+                    val title = if (reactivatedAt > 0L) {
+                        "Order Diaktifkan! $serviceType • Rp ${formatRupiah(fare)}"
+                    } else {
+                        "Orderan Baru $serviceType • Rp ${formatRupiah(fare)}"
+                    }
                     GagehNotificationEngine.notify(
                         context,
-                        "Orderan Baru $serviceType • Rp ${formatRupiah(fare)}",
+                        title,
                         "Jemput: $pickup -> Tujuan: $destination. Ketuk untuk lihat & terima order!",
                         eventKey,
                         true,
                         orderPayload,
-                        type = if (serviceType == "FOOD") "food_incoming" else "order_incoming"
+                        type = if (reactivatedAt > 0L) "order_reactivated" else if (serviceType == "FOOD") "food_incoming" else "order_incoming"
                     )
                 }
             }
@@ -1314,9 +1336,13 @@ object BackgroundFirestorePoller {
             if (bestActiveTrx.isNotBlank()) {
                 trxId = bestActiveTrx
                 SessionPrefs.updateTrackedOrder(context, bestActiveTrx, bestActiveStatus)
-                val reactivatedAt = bestFields?.let { readLong(it, "reactivatedByAdminAt", 0L) } ?: 0L
+                val reactivatedAt = bestFields?.let {
+                    maxOf(readLong(it, "reactivatedAt", 0L), readLong(it, "reactivatedByAdminAt", 0L))
+                } ?: 0L
+                val dispatchSeq = bestFields?.let { readLong(it, "dispatchSeq", 0L) } ?: 0L
                 if (reactivatedAt > 0L && bestFields != null) {
-                    val key = "pax-reactivated-$bestActiveTrx-$reactivatedAt"
+                    val key = "pax-reactivated-${bestActiveTrx}_${reactivatedAt}${if (dispatchSeq > 0L) "_$dispatchSeq" else ""}"
+                    GagehNotificationEngine.cancelOrderNotification(context, "pax-cancel-$bestActiveTrx")
                     if (SessionPrefs.markEventSeen(context, key) && !SessionPrefs.isAppForeground) {
                         GagehNotificationEngine.notify(
                             context,
@@ -2137,6 +2163,383 @@ object BackgroundFirestorePoller {
         }
     }
 
+    private fun pollSupabaseOrdersAndCalls(context: Context, session: BackgroundSession): String {
+        val roleLower = session.role.trim().lowercase()
+        val uidEnc = runCatching { java.net.URLEncoder.encode(session.userId, "UTF-8") }.getOrDefault(session.userId)
+        val nowMs = System.currentTimeMillis()
+        val selectCols = "id,service_type,status,passenger_id,driver_id,merchant_id,target_driver_id,total_price,data,updated_at"
+        var note = ""
+
+        runCatching {
+            when (roleLower) {
+                "driver" -> {
+                    var currentActiveId = session.activeOrderId
+                    val assignedArr = SupabaseClient.restGetArray(
+                        context,
+                        "orders?driver_id=eq.$uidEnc&order=updated_at.desc&limit=10&select=$selectCols"
+                    )
+                    var foundActive = false
+                    if (assignedArr != null) {
+                        for (i in 0 until assignedArr.length()) {
+                            val o = mergeSupabaseOrderRow(assignedArr.optJSONObject(i) ?: continue)
+                            val trxId = o.optString("trxId")
+                            val st = o.optString("status").lowercase()
+                            val fs = o.optString("foodStatus").lowercase()
+                            if (trxId.isBlank()) continue
+                            val isTerminalFs = fs in listOf("cancelled", "canceled", "completed", "rejected", "cancelled_payment_timeout")
+                            if ((st == "accepted" || st == "arrived") && !isTerminalFs) {
+                                foundActive = true
+                                currentActiveId = trxId
+                                SessionPrefs.updateTrackedOrder(context, trxId, st)
+                                val reactAt = maxOf(o.optLong("reactivatedAt", 0L), o.optLong("reactivatedByAdminAt", 0L))
+                                val dSeq = o.optLong("dispatchSeq", 0L)
+                                if (reactAt > 0L) {
+                                    val reactKey = "drv-reactivated-${trxId}_${reactAt}${if (dSeq > 0L) "_$dSeq" else ""}"
+                                    GagehNotificationEngine.cancelOrderNotification(context, "drv-cancel-$trxId")
+                                    if (SessionPrefs.markEventSeen(context, reactKey) && !SessionPrefs.isAppForeground) {
+                                        GagehNotificationEngine.notify(
+                                            context = context,
+                                            title = "Orderan Diaktifkan Kembali Admin",
+                                            body = "Pesanan $trxId aktif kembali. Ketuk untuk membuka orderan & berkomunikasi.",
+                                            tag = reactKey,
+                                            urgent = true,
+                                            payloadJson = o.toString(),
+                                            type = "order_reactivated"
+                                        )
+                                    }
+                                }
+                                break
+                            } else if (trxId == currentActiveId && st in listOf("cancelled", "canceled", "completed", "no_driver")) {
+                                SessionPrefs.updateTrackedOrder(context, "", "")
+                                currentActiveId = ""
+                                if (st == "cancelled" || st == "canceled") {
+                                    val cancelledAt = o.optLong("cancelledAt", 0L)
+                                    val cancelKey = "drv-cancel-${trxId}_$cancelledAt"
+                                    if (SessionPrefs.markEventSeen(context, cancelKey) && !SessionPrefs.isAppForeground) {
+                                        GagehNotificationEngine.notify(
+                                            context,
+                                            "Orderan Dibatalkan",
+                                            "Pesanan aktif Anda ($trxId) telah dibatalkan.",
+                                            cancelKey,
+                                            true,
+                                            o.toString()
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!foundActive && currentActiveId.isNotBlank()) {
+                        val singleArr = SupabaseClient.restGetArray(
+                            context,
+                            "orders?id=eq.${java.net.URLEncoder.encode(currentActiveId, "UTF-8")}&select=$selectCols&limit=1"
+                        )
+                        val singleRow = singleArr?.optJSONObject(0)
+                        if (singleRow != null) {
+                            val so = mergeSupabaseOrderRow(singleRow)
+                            val st = so.optString("status").lowercase()
+                            if (st in listOf("cancelled", "canceled", "completed", "no_driver", "searching")) {
+                                SessionPrefs.updateTrackedOrder(context, "", "")
+                                currentActiveId = ""
+                            }
+                        }
+                    }
+                    if (currentActiveId.isNotBlank()) {
+                        GagehNotificationEngine.cancelOrderNotification(context, currentActiveId)
+                        note = "drv_active=$currentActiveId"
+                    } else if (session.isOnline) {
+                        val targetArr = SupabaseClient.restGetArray(
+                            context,
+                            "orders?target_driver_id=eq.$uidEnc&status=eq.searching&order=updated_at.desc&limit=8&select=$selectCols"
+                        )
+                        var matches = 0
+                        val activeSearchingIds = mutableSetOf<String>()
+                        if (targetArr != null) {
+                            for (i in 0 until targetArr.length()) {
+                                val o = mergeSupabaseOrderRow(targetArr.optJSONObject(i) ?: continue)
+                                val trxId = o.optString("trxId")
+                                if (trxId.isBlank()) continue
+                                val targetId = o.optString("targetDriverId")
+                                if (targetId.isNotBlank() && targetId != session.userId) continue
+                                if (o.optString("driverId").isNotBlank()) continue
+                                val rejArr = o.optJSONArray("rejectedDrivers")
+                                var alreadyRejected = false
+                                if (rejArr != null) {
+                                    for (j in 0 until rejArr.length()) {
+                                        if (rejArr.optString(j) == session.userId) {
+                                            alreadyRejected = true
+                                            break
+                                        }
+                                    }
+                                }
+                                if (alreadyRejected) continue
+                                val reactAt = maxOf(o.optLong("reactivatedAt", 0L), o.optLong("reactivatedByAdminAt", 0L))
+                                val offerSentAt = o.optLong("offerSentAt", o.optLong("createdAt", 0L))
+                                val ageRef = if (reactAt > offerSentAt) reactAt else offerSentAt
+                                val maxAge = if (reactAt > 0L) 90_000L else 60_000L
+                                if (ageRef > 0L && (nowMs - ageRef) > maxAge) continue
+
+                                matches++
+                                activeSearchingIds.add(trxId)
+                                val dSeq = o.optLong("dispatchSeq", 0L)
+                                val eventTs = if (reactAt > 0L) reactAt else offerSentAt
+                                val eventKey = "inc-${trxId}_${eventTs}${if (dSeq > 0L) "_$dSeq" else ""}"
+                                if (SessionPrefs.markEventSeen(context, eventKey) &&
+                                    (!SessionPrefs.isAppForeground || GagehNotificationEngine.isDeviceLockedOrScreenOff(context))
+                                ) {
+                                    GagehNotificationEngine.cancelOrderNotification(context, "drv-cancel-$trxId")
+                                    val serviceType = o.optString("serviceType", "Bike").uppercase().ifBlank { "BIKE" }
+                                    val fare = o.optLong("shippingFee", o.optLong("fare", 0L))
+                                    val pickup = o.optString("pickup")
+                                    val destination = o.optString("destination")
+                                    val title = if (reactAt > 0L) {
+                                        "Order Diaktifkan! $serviceType • Rp ${formatRupiah(fare)}"
+                                    } else {
+                                        "Orderan Baru $serviceType • Rp ${formatRupiah(fare)}"
+                                    }
+                                    GagehNotificationEngine.notify(
+                                        context = context,
+                                        title = title,
+                                        body = "Jemput: $pickup -> Tujuan: $destination. Ketuk untuk lihat & terima order!",
+                                        tag = eventKey,
+                                        urgent = true,
+                                        payloadJson = o.toString(),
+                                        type = if (reactAt > 0L) "order_reactivated" else if (serviceType == "FOOD") "food_incoming" else "order_incoming"
+                                    )
+                                }
+                            }
+                        }
+                        for (trackedTag in SessionPrefs.getOngoingOrderTags(context)) {
+                            if (activeSearchingIds.none { id -> trackedTag.contains(id, ignoreCase = true) }) {
+                                GagehNotificationEngine.cancel(context, trackedTag)
+                            }
+                        }
+                        note = "drv_search=$matches"
+                    } else {
+                        note = "drv_offline"
+                    }
+                }
+                "passenger" -> {
+                    val paxArr = SupabaseClient.restGetArray(
+                        context,
+                        "orders?passenger_id=eq.$uidEnc&order=updated_at.desc&limit=10&select=$selectCols"
+                    )
+                    var bestOrder: JSONObject? = null
+                    var bestTs = -1L
+                    var trackedTerminalOrder: JSONObject? = null
+                    if (paxArr != null) {
+                        for (i in 0 until paxArr.length()) {
+                            val o = mergeSupabaseOrderRow(paxArr.optJSONObject(i) ?: continue)
+                            val trxId = o.optString("trxId")
+                            val st = o.optString("status").lowercase()
+                            val fs = o.optString("foodStatus").lowercase()
+                            if (trxId.isBlank()) continue
+                            val isFood = o.optBoolean("isFoodOrder", false) || o.optString("serviceType").equals("Food", true)
+                            val isFoodFinished = isFood && (o.optLong("foodBuyerConfirmedAt", 0L) > 0L || fs in listOf("cancelled", "canceled", "completed", "cancelled_payment_timeout"))
+                            if (st in listOf("searching", "accepted", "arrived") && !isFoodFinished) {
+                                val ts = maxOf(
+                                    o.optLong("reactivatedAt", 0L),
+                                    o.optLong("reactivatedByAdminAt", 0L),
+                                    o.optLong("offerSentAt", 0L),
+                                    o.optLong("createdAt", 0L)
+                                )
+                                if (bestOrder == null || ts >= bestTs) {
+                                    bestOrder = o
+                                    bestTs = ts
+                                }
+                            } else if (session.activeOrderId == trxId && st in listOf("cancelled", "canceled", "completed", "no_driver")) {
+                                trackedTerminalOrder = o
+                            }
+                        }
+                    }
+                    if (bestOrder != null) {
+                        val trxId = bestOrder.optString("trxId")
+                        val st = bestOrder.optString("status").lowercase()
+                        val reactAt = maxOf(bestOrder.optLong("reactivatedAt", 0L), bestOrder.optLong("reactivatedByAdminAt", 0L))
+                        val dSeq = bestOrder.optLong("dispatchSeq", 0L)
+                        val offerRound = bestOrder.optLong("offerRound", 0L)
+                        val prevActiveId = session.activeOrderId
+                        val prevStatus = session.activeOrderStatus.lowercase()
+                        SessionPrefs.updateTrackedOrder(context, trxId, st)
+                        if (reactAt > 0L) {
+                            val reactKey = "pax-reactivated-${trxId}_${reactAt}${if (dSeq > 0L) "_$dSeq" else ""}"
+                            GagehNotificationEngine.cancelOrderNotification(context, "pax-cancel-$trxId")
+                            if (SessionPrefs.markEventSeen(context, reactKey) &&
+                                (!SessionPrefs.isAppForeground || GagehNotificationEngine.isDeviceLockedOrScreenOff(context))
+                            ) {
+                                GagehNotificationEngine.notify(
+                                    context = context,
+                                    title = "Orderan Diaktifkan Kembali!",
+                                    body = "Pesanan $trxId diaktifkan kembali Admin Kontrol dan sedang diproses.",
+                                    tag = reactKey,
+                                    urgent = true,
+                                    payloadJson = bestOrder.toString(),
+                                    type = "order_reactivated"
+                                )
+                            }
+                        }
+                        if ((st == "accepted" || st == "arrived") && (prevActiveId != trxId || prevStatus != st)) {
+                            val statusKey = "pax-status-${trxId}-${st}_r${offerRound}_${reactAt}"
+                            if (SessionPrefs.markEventSeen(context, statusKey) && !SessionPrefs.isAppForeground) {
+                                val driverName = bestOrder.optString("driverName")
+                                val driverPlat = bestOrder.optString("driverPlat")
+                                val title = if (st == "accepted") "Driver Ditemukan!" else "Driver Sudah Sampai!"
+                                val msg = if (st == "accepted") {
+                                    "Driver $driverName ($driverPlat) sedang menuju titik jemput Anda."
+                                } else {
+                                    "Driver $driverName ($driverPlat) sudah tiba di titik penjemputan!"
+                                }
+                                GagehNotificationEngine.notify(
+                                    context,
+                                    title,
+                                    msg,
+                                    statusKey,
+                                    true,
+                                    bestOrder.toString(),
+                                    type = if (st == "accepted") "order_accepted" else "order_arrived"
+                                )
+                            }
+                        }
+                        note = "pax_${trxId}=$st"
+                    } else if (trackedTerminalOrder != null) {
+                        val trxId = trackedTerminalOrder.optString("trxId")
+                        val st = trackedTerminalOrder.optString("status").lowercase()
+                        SessionPrefs.updateTrackedOrder(context, "", "")
+                        val endKey = if (st == "completed") "pax-done-${trxId}_${trackedTerminalOrder.optLong("completedAt", 0L)}" else "pax-cancel-${trxId}_${trackedTerminalOrder.optLong("cancelledAt", 0L)}"
+                        if (SessionPrefs.markEventSeen(context, endKey) && !SessionPrefs.isAppForeground) {
+                            val title = if (st == "completed") "Perjalanan Selesai" else "Orderan Dibatalkan"
+                            val body = if (st == "completed") "Terima kasih telah menggunakan Gageh Surian!" else "Pesanan $trxId telah dibatalkan."
+                            GagehNotificationEngine.notify(context, title, body, endKey, true, trackedTerminalOrder.toString())
+                        }
+                        note = "pax_end=$trxId"
+                    }
+                }
+                "merchant" -> {
+                    val merchArr = SupabaseClient.restGetArray(
+                        context,
+                        "orders?merchant_id=eq.$uidEnc&order=updated_at.desc&limit=15&select=$selectCols"
+                    )
+                    var readyCount = 0
+                    var activeMerchId = ""
+                    if (merchArr != null) {
+                        for (i in 0 until merchArr.length()) {
+                            val o = mergeSupabaseOrderRow(merchArr.optJSONObject(i) ?: continue)
+                            val trxId = o.optString("trxId")
+                            val st = o.optString("status").lowercase()
+                            val fs = o.optString("foodStatus").lowercase()
+                            if (trxId.isBlank()) continue
+                            if (st in listOf("cancelled", "canceled", "completed") || fs in listOf("handed_to_courier", "courier_delivering", "arrived", "completed")) {
+                                GagehNotificationEngine.cancelOrderNotification(context, "merch-order-$trxId")
+                                continue
+                            }
+                            if (fs == "admin_approved_preparing") {
+                                readyCount++
+                                if (activeMerchId.isBlank()) activeMerchId = trxId
+                                val reactAt = maxOf(o.optLong("reactivatedAt", 0L), o.optLong("reactivatedByAdminAt", 0L))
+                                val dSeq = o.optLong("dispatchSeq", 0L)
+                                val verAt = o.optLong("adminVerifiedAt", 0L)
+                                val round = o.optLong("offerRound", 0L)
+                                val key = "merch-order-${trxId}_${maxOf(reactAt, verAt, round)}${if (dSeq > 0L) "_$dSeq" else ""}"
+                                if (SessionPrefs.markEventSeen(context, key) &&
+                                    (!SessionPrefs.isAppForeground || GagehNotificationEngine.isDeviceLockedOrScreenOff(context))
+                                ) {
+                                    val sub = o.optLong("foodSubtotal", 0L)
+                                    val paxName = o.optString("paxName", "Pembeli").ifBlank { "Pembeli" }
+                                    GagehNotificationEngine.notify(
+                                        context = context,
+                                        title = if (reactAt > 0L) "Pesanan Food Diaktifkan Admin! Rp ${formatRupiah(sub)}" else "Pesanan Food Masuk! Rp ${formatRupiah(sub)}",
+                                        body = "Pembayaran $paxName (TRX: $trxId) siap diproses. Ketuk untuk segera siapkan!",
+                                        tag = key,
+                                        urgent = true,
+                                        payloadJson = o.toString(),
+                                        type = "food_merchant_order"
+                                    )
+                                }
+                            } else if (fs == "merchant_preparing" && activeMerchId.isBlank()) {
+                                activeMerchId = trxId
+                            }
+                        }
+                    }
+                    SessionPrefs.updateTrackedOrder(context, activeMerchId, if (activeMerchId.isNotBlank()) "accepted" else "")
+                    note = "merch_ready=$readyCount"
+                }
+            }
+
+            // Poll incoming ringing calls from Supabase calls table
+            val callArr = SupabaseClient.restGetArray(
+                context,
+                "calls?callee_id=eq.$uidEnc&status=eq.ringing&order=updated_at.desc&limit=5&select=id,caller_id,callee_id,status,data,created_at"
+            )
+            var foundRinging = false
+            if (callArr != null) {
+                for (i in 0 until callArr.length()) {
+                    val row = callArr.optJSONObject(i) ?: continue
+                    val callId = row.optString("id")
+                    val cd = row.optJSONObject("data")?.let { JSONObject(it.toString()) } ?: JSONObject()
+                    if (callId.isBlank()) continue
+                    if (cd.optString("trxId").isBlank()) cd.put("trxId", callId)
+                    if (cd.optString("callerId").isBlank()) cd.put("callerId", row.optString("caller_id"))
+                    if (cd.optString("receiverId").isBlank()) cd.put("receiverId", row.optString("callee_id"))
+                    cd.put("status", "ringing")
+                    val createdAt = cd.optLong("createdAt", cd.optLong("offerUpdatedAt", 0L))
+                    if (createdAt > 0L && (nowMs - createdAt) > 90_000L) continue
+
+                    foundRinging = true
+                    activeRingingCallTrxId = callId
+                    val callKey = "call-${callId}_$createdAt"
+                    activeRingingCallTag = callKey
+                    val callerName = cd.optString("callerName", "Partner").ifBlank { "Partner" }
+                    if (SessionPrefs.markEventSeen(context, callKey) &&
+                        (!SessionPrefs.isAppForeground || GagehNotificationEngine.isDeviceLockedOrScreenOff(context))
+                    ) {
+                        GagehNotificationEngine.notify(
+                            context = context,
+                            title = "Panggilan Suara Masuk",
+                            body = "$callerName menelepon Anda. Ketuk untuk mengangkat panggilan.",
+                            tag = callKey,
+                            urgent = true,
+                            payloadJson = cd.toString(),
+                            type = "call"
+                        )
+                    }
+                    break
+                }
+            }
+            if (!foundRinging && activeRingingCallTrxId.isNotBlank()) {
+                GagehNotificationEngine.cancelCallNotifications(context, activeRingingCallTrxId)
+                activeRingingCallTrxId = ""
+                activeRingingCallTag = ""
+            }
+        }
+        return note
+    }
+
+    private fun mergeSupabaseOrderRow(row: JSONObject): JSONObject {
+        val dataObj = row.optJSONObject("data")
+        val merged = if (dataObj != null) JSONObject(dataObj.toString()) else JSONObject()
+        val id = row.optString("id")
+        if (id.isNotBlank()) merged.put("trxId", id)
+        val svc = row.optString("service_type")
+        if (svc.isNotBlank() && merged.optString("serviceType").isBlank()) merged.put("serviceType", svc)
+        if (row.has("status") && !row.isNull("status")) merged.put("status", row.optString("status"))
+        val paxId = row.optString("passenger_id")
+        if (paxId.isNotBlank()) {
+            merged.put("paxId", paxId)
+            merged.put("passengerId", paxId)
+        }
+        if (row.has("driver_id")) {
+            if (row.isNull("driver_id")) merged.remove("driverId") else merged.put("driverId", row.optString("driver_id"))
+        }
+        if (row.has("merchant_id") && !row.isNull("merchant_id")) merged.put("merchantId", row.optString("merchant_id"))
+        if (row.has("target_driver_id")) {
+            if (row.isNull("target_driver_id")) merged.remove("targetDriverId") else merged.put("targetDriverId", row.optString("target_driver_id"))
+        }
+        if (row.has("total_price") && !row.isNull("total_price") && !merged.has("fare")) {
+            merged.put("fare", row.optLong("total_price", 0L))
+        }
+        return merged
+    }
+
     private fun buildOrderJson(fields: JSONObject, trxId: String): String {
         return JSONObject().apply {
             put("trxId", trxId)
@@ -2153,6 +2556,9 @@ object BackgroundFirestorePoller {
             put("status", readString(fields, "status"))
             put("targetDriverId", readString(fields, "targetDriverId").ifBlank { JSONObject.NULL })
             put("offerSentAt", readLong(fields, "offerSentAt", 0L))
+            put("reactivatedAt", maxOf(readLong(fields, "reactivatedAt", 0L), readLong(fields, "reactivatedByAdminAt", 0L)))
+            put("reactivatedByAdminAt", maxOf(readLong(fields, "reactivatedAt", 0L), readLong(fields, "reactivatedByAdminAt", 0L)))
+            put("dispatchSeq", readLong(fields, "dispatchSeq", 0L))
             put("driverId", readString(fields, "driverId").ifBlank { JSONObject.NULL })
             put("driverName", readString(fields, "driverName").ifBlank { JSONObject.NULL })
             put("driverPlat", readString(fields, "driverPlat").ifBlank { JSONObject.NULL })
