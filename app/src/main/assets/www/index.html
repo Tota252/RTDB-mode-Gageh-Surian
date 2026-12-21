@@ -4080,7 +4080,7 @@
         const OFFICIAL_OTA_REPO_SLUG = 'Tota252/RTDB-mode-Gageh-Surian';
         const OFFICIAL_OTA_HTML_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html';
         const OFFICIAL_OTA_MANIFEST_URL = 'https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/ota-manifest.json';
-        const OFFICIAL_OTA_MIN_VERSION = '2.2.4';
+        const OFFICIAL_OTA_MIN_VERSION = '3.0';
         const OLD_OTA_REPO_REGEX = /(?:Gageh-Surian-Beta|Update-aplikasi-gageh)/i;
         const BROADCAST_CACHE_KEY = 'GAGEH_ADMIN_BROADCASTS_V1';
         let activeBroadcastList = [];
@@ -4100,7 +4100,7 @@
             const spinEl = document.getElementById('sys-update-spin-icon');
             const retryBtn = document.getElementById('btn-sys-update-retry');
             const { code, name } = getAppVersionInfo();
-            let otaV = '2.0.0';
+            let otaV = '3.0';
             try {
                 if (hasNativeAndroidBridge() && typeof window.AndroidBridge.getInstalledOtaVersion === 'function') {
                     otaV = String(window.AndroidBridge.getInstalledOtaVersion() || otaV);

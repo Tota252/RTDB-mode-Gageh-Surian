@@ -27,8 +27,24 @@ jobs:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
           echo "sdk.dir=/usr/local/lib/android/sdk" > local.properties
-          yes | sdkmanager --licenses || true
-          yes | sdkmanager "platforms;android-36" "build-tools;36.0.0" || true
+          SDKMANAGER=""
+          if command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          elif [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          else
+            FOUND_SM="$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | head -n 1 || true)"
+            if [ -n "$FOUND_SM" ]; then
+              SDKMANAGER="$FOUND_SM"
+            fi
+          fi
+          if [ -n "$SDKMANAGER" ]; then
+            echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            yes | "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" || true
+          else
+            echo "::warning::sdkmanager tidak ditemukan di $ANDROID_HOME; memakai SDK bawaan runner."
+          fi
           if [ ! -f "debug.keystore" ]; then
             if [ -f "debug.keystore.base64" ]; then
               base64 -d debug.keystore.base64 > debug.keystore
@@ -45,11 +61,24 @@ jobs:
       - name: Configure Secrets Env
         env:
           FCM_WORKER_SECRET: ${{ secrets.FCM_WORKER_SECRET }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
         run: |
+          : > .env
           if [ -n "$FCM_WORKER_SECRET" ]; then
-            printf "FCM_WORKER_SECRET=%s\n" "$FCM_WORKER_SECRET" > .env
+            printf "FCM_WORKER_SECRET=%s\n" "$FCM_WORKER_SECRET" >> .env
           else
             echo "::warning::GitHub Secret FCM_WORKER_SECRET belum diisi di Settings -> Secrets and variables -> Actions."
+          fi
+          if [ -n "$SUPABASE_URL" ]; then
+            printf "SUPABASE_URL=%s\n" "$SUPABASE_URL" >> .env
+          else
+            echo "::warning::GitHub Secret SUPABASE_URL belum diisi di Settings -> Secrets and variables -> Actions."
+          fi
+          if [ -n "$SUPABASE_PUBLISHABLE_KEY" ]; then
+            printf "SUPABASE_PUBLISHABLE_KEY=%s\n" "$SUPABASE_PUBLISHABLE_KEY" >> .env
+          else
+            echo "::warning::GitHub Secret SUPABASE_PUBLISHABLE_KEY belum diisi di Settings -> Secrets and variables -> Actions."
           fi
 
       - name: Configure & Verify Google Services JSON + Keystore SHA-1

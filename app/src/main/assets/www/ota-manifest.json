@@ -1,11 +1,12 @@
 {
-  "version": "2.2.4",
-  "minNativeVersionCode": 1,
+  "version": "3.0",
+  "minNativeVersionCode": 3,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
+    "supabase-compat.js": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/supabase-compat.js",
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.2.4 • Sinkron Realtime & Jaringan Lemah",
-  "message": "Perbaikan sinkronisasi realtime dua arah: hapus/tambah akun langsung terdeteksi instan, auto-reconnect SSE saat sinyal lemah, dan cache menu ringan agar tidak telat atau boros kuota."
+  "title": "Gageh Surian v3.0 • Migrasi Supabase",
+  "message": "Migrasi penuh ke Supabase (PostgreSQL, Realtime, Auth Google, dan Storage) dengan sinkronisasi lebih cepat serta notifikasi FCM tetap aktif."
 }
