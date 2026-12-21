@@ -1703,7 +1703,18 @@
     if (root === 'rtdb_orders_by_target' && segs[1]) return { table: 'orders', id: segs[2] || '', filterCol: 'target_driver_id', filterVal: segs[1] };
     if (root === 'rtdb_calls_by_user') return { ignore: true, data: null };
     if (root === 'rtdb_deleted_accounts') return { table: 'deleted_accounts', id: segs[2] || segs[1] || '', rest: [] };
-    if (root === 'rtdb_call_candidates' && segs[1]) return { table: 'call_candidates', id: segs[3] || segs[2] || '', parentId: segs[1] };
+    if (root === 'rtdb_call_candidates' && segs[1]) {
+      const colBucket = (segs[2] === 'callerCandidates' || segs[2] === 'calleeCandidates') ? segs[2] : '';
+      const candId = colBucket ? (segs[3] || '') : (segs[2] || '');
+      return {
+        table: 'call_candidates',
+        id: candId,
+        parentId: segs[1],
+        filterCol: 'call_id',
+        filterVal: segs[1],
+        candidateBucket: colBucket,
+      };
+    }
     const stripped = root.startsWith('rtdb_') ? root.slice(5) : root;
     if (stripped === 'device_locations') return { table: 'account_locations', id: segs[1] || '', rest: segs.slice(2) };
     if (KNOWN_TABLES.has(stripped)) return { table: stripped, id: segs[1] || '', rest: segs.slice(2) };
@@ -1732,7 +1743,13 @@
         const map = {};
         for (const r of rows) {
           const doc = mapRowToDoc(m.table, r);
-          if (doc && doc.id) map[doc.id] = doc;
+          if (!doc || !doc.id) continue;
+          if (m.candidateBucket) {
+            const wantRole = m.candidateBucket === 'callerCandidates' ? 'caller' : 'callee';
+            const docBucket = doc.candidateBucket || (doc.candidateRole === 'caller' ? 'callerCandidates' : (doc.candidateRole === 'callee' ? 'calleeCandidates' : ''));
+            if (docBucket && docBucket !== m.candidateBucket && doc.candidateRole !== wantRole) continue;
+          }
+          map[doc.id] = doc;
         }
         return { ok: true, status: 200, data: Object.keys(map).length ? map : null };
       }
@@ -1745,7 +1762,10 @@
       }
       if (verb === 'PATCH' || verb === 'PUT') {
         if (m.id && bodyObj && typeof bodyObj === 'object') {
-          const saved = await writeDocRaw(m.table, m.id, bodyObj, verb === 'PATCH', m.parentId || '');
+          const payload = m.candidateBucket
+            ? { ...bodyObj, candidateBucket: m.candidateBucket, candidateRole: m.candidateBucket === 'callerCandidates' ? 'caller' : 'callee' }
+            : bodyObj;
+          const saved = await writeDocRaw(m.table, m.id, payload, verb === 'PATCH', m.parentId || '');
           return { ok: true, status: 200, data: saved };
         }
         return { ok: true, status: 200, data: bodyObj };

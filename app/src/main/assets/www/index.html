@@ -6381,7 +6381,7 @@
                         }
                     }
 
-                    const driverCurrentlyBusy = hasOngoingOrderTransaction() || Boolean(appState.userData?.isBusy) || Boolean(appState.userData?.activeOrderId);
+                    const driverCurrentlyBusy = hasOngoingOrderTransaction() || Boolean(appState.userData?.isBusy) || Boolean(appState.userData?.activeOrderId) || isAcceptingIncomingOrder;
                     if (role === 'driver' && targetedOrdersSnap && !appState.activeOrderId && !driverCurrentlyBusy && appState.userData?.isOnline && !isAccountCurrentlySuspended) {
                         let incomingCandidate = null;
                         targetedOrdersSnap.forEach((docSnap) => {
@@ -6391,7 +6391,7 @@
                             }
                         });
                         const forceUpdOpen = !document.getElementById('modal-force-update')?.classList.contains('hidden');
-                        if (incomingCandidate && !forceUpdOpen) {
+                        if (incomingCandidate && !forceUpdOpen && !isOfferDismissedLocally(incomingCandidate)) {
                             const prevInc = appState.incomingOrderData;
                             const isSameOffer = prevInc &&
                                 prevInc.trxId === incomingCandidate.trxId &&
@@ -6867,7 +6867,7 @@
                     }
 
                     let shownImmediateIncoming = false;
-                    if (cachedOrder && cachedOrder.trxId && cachedOrder.status === 'searching' && (!cachedOrder.targetDriverId || !appState.userData || cachedOrder.targetDriverId === appState.userData.id)) {
+                    if (appState.activeOrderId !== orderId && cachedOrder && cachedOrder.trxId && cachedOrder.status === 'searching' && (!cachedOrder.targetDriverId || !appState.userData || cachedOrder.targetDriverId === appState.userData.id)) {
                         clearOfferDismissedLocally(cachedOrder);
                         if (appState.role === 'driver' && appState.userData) {
                             if (!appState.userData.isOnline) {
@@ -6882,7 +6882,7 @@
 
                     const liveOrder = await fetchOrderSnapshotSafe(orderId);
                     const order = liveOrder || (shownImmediateIncoming ? cachedOrder : null);
-                    if (order && order.status === 'searching' && (!order.targetDriverId || !appState.userData || order.targetDriverId === appState.userData.id)) {
+                    if (order && appState.activeOrderId !== order.trxId && order.status === 'searching' && (!order.targetDriverId || !appState.userData || order.targetDriverId === appState.userData.id)) {
                         clearOfferDismissedLocally(order);
                         if (appState.role === 'driver' && appState.userData && !appState.userData.isOnline) {
                             appState.userData.isOnline = true;
@@ -9500,8 +9500,8 @@
                         if (!alreadyNotified) {
                             startContinuousRing();
                             sendAndroidSystemNotification(notifTitle, notifMsg, statusKey, true, order);
+                            showDialog(order.status === 'arrived' ? 'Driver Sudah Sampai!' : 'Driver Ditemukan!', notifMsg);
                         }
-                        showDialog(order.status === 'arrived' ? 'Driver Sudah Sampai!' : 'Driver Ditemukan!', notifMsg);
                     }
                     if (!document.getElementById('modal-active-detail').classList.contains('hidden')) renderActiveDetailModal(order);
                 } else if (['cancelled', 'no_driver', 'completed'].includes(order.status)) {
@@ -9563,8 +9563,8 @@
                         if (!alreadyNotified) {
                             triggerFeedback('notify');
                             sendAndroidSystemNotification(cancelTitle, cancelMsg, cancelKey, true, order);
+                            showDialog(cancelTitle, cancelMsg, 'error');
                         }
-                        showDialog(cancelTitle, cancelMsg, 'error');
                     } else if (order.status === 'no_driver') {
                         const noDrvKey = `pax-nodrv-${order.trxId}${roundTag}`;
                         const alreadyNotified = hasPersistentSeenEvent(noDrvKey);
@@ -9573,8 +9573,8 @@
                         if (!alreadyNotified) {
                             triggerFeedback('notify');
                             sendAndroidSystemNotification('Belum Ada Driver', noDrvMsg, noDrvKey, false, order);
+                            showDialog('Belum Ada Driver', noDrvMsg, 'error');
                         }
-                        showDialog('Belum Ada Driver', noDrvMsg, 'error');
                     } else if (!isFood) {
                         const doneKey = `pax-done-${order.trxId}${roundTag}`;
                         const alreadyNotified = hasPersistentSeenEvent(doneKey);
@@ -9583,8 +9583,8 @@
                         if (!alreadyNotified) {
                             triggerFeedback('notify');
                             sendAndroidSystemNotification('Perjalanan Selesai', doneMsg, doneKey, true, order);
+                            showDialog('Perjalanan Selesai', doneMsg);
                         }
-                        showDialog('Perjalanan Selesai', doneMsg);
                     }
                 }
             }, (err) => console.error("Listener Order Error:", err));
@@ -11319,14 +11319,18 @@
                         document.getElementById('active-order-drawer').classList.add('hidden');
                         closeModal('modal-active-detail');
                         const drvRoundTag = order.offerRound ? `-r${order.offerRound}` : '';
-                        const isPayTimeoutDrv = order.foodStatus === 'cancelled_payment_timeout' || order.cancelledBy === 'system_payment_timeout';
-                        const drvCancelTitle = isPayTimeoutDrv ? 'Order Food Batal Otomatis' : 'Orderan Dibatalkan';
-                        const drvCancelMsg = isPayTimeoutDrv
-                            ? 'Pesanan Food dibatalkan otomatis karena pembeli tidak membayar QRIS dalam 5 menit.'
-                            : 'Pesanan aktif Anda telah dibatalkan.';
-                        triggerFeedback('notify');
-                        sendAndroidSystemNotification(drvCancelTitle, drvCancelMsg, `drv-cancel-${order.trxId}${drvRoundTag}`, true, order);
-                        showDialog(drvCancelTitle, drvCancelMsg, 'error');
+                        const drvCancelKey = `drv-cancel-${order.trxId}${drvRoundTag}`;
+                        if (!hasPersistentSeenEvent(drvCancelKey)) {
+                            markPersistentSeenEvent(drvCancelKey);
+                            const isPayTimeoutDrv = order.foodStatus === 'cancelled_payment_timeout' || order.cancelledBy === 'system_payment_timeout';
+                            const drvCancelTitle = isPayTimeoutDrv ? 'Order Food Batal Otomatis' : 'Orderan Dibatalkan';
+                            const drvCancelMsg = isPayTimeoutDrv
+                                ? 'Pesanan Food dibatalkan otomatis karena pembeli tidak membayar QRIS dalam 5 menit.'
+                                : 'Pesanan aktif Anda telah dibatalkan.';
+                            triggerFeedback('notify');
+                            sendAndroidSystemNotification(drvCancelTitle, drvCancelMsg, drvCancelKey, true, order);
+                            showDialog(drvCancelTitle, drvCancelMsg, 'error');
+                        }
                     }
                 });
 
@@ -11344,12 +11348,13 @@
                     }
                     const forceUpdOpen = !document.getElementById('modal-force-update')?.classList.contains('hidden');
                     const driverHasOngoingOtherOrder = activeOrderStillValid ||
+                        isAcceptingIncomingOrder ||
                         hasOngoingOrderTransaction() ||
                         Boolean(appState.userData?.isBusy) ||
                         Boolean(appState.userData?.activeOrderId && appState.userData.activeOrderId !== order.trxId);
 
                     if (isIncomingOfferFreshAndEligible(order, driverId, 60000)) {
-                        if (assignedLoaded && driverHasOngoingOtherOrder && order.trxId !== appState.activeOrderId) {
+                        if (assignedLoaded && driverHasOngoingOtherOrder && order.trxId !== appState.activeOrderId && !isAcceptingIncomingOrder) {
                             markOfferDismissedLocally(order);
                             advanceOrderToNextDriver(order, { explicitDriverReject: true }).catch(() => {});
                             return;
@@ -11645,6 +11650,10 @@
         }
 
         function showIncomingOrderPopup(order, skipSystemNotif = false, fromNotifClick = false) {
+            if (!order || !order.trxId) return;
+            if (isAcceptingIncomingOrder || isOfferDismissedLocally(order) || appState.activeOrderId === order.trxId) {
+                return;
+            }
             const hasActiveDriverBusyFlag = appState.role === 'driver' && (
                 hasOngoingOrderTransaction() ||
                 Boolean(appState.userData?.isBusy) ||
@@ -14127,6 +14136,7 @@
 
         async function triggerCallerIceRestart(trxId, sessionId) {
             if (!peerConnection || currentCallRole !== 'caller' || activeCallSessionId !== sessionId) return;
+            if (peerConnection.signalingState !== 'stable') return;
             try {
                 if (typeof peerConnection.restartIce === 'function') {
                     peerConnection.restartIce();
@@ -14180,6 +14190,8 @@
             pc.onicecandidate = (event) => {
                 if (event.candidate) {
                     const candPayload = event.candidate.toJSON();
+                    candPayload.candidateRole = role;
+                    candPayload.candidateBucket = candidateColName;
                     if (currentSess) candPayload.sessionId = currentSess;
                     let candKey = `c_${Date.now().toString(36)}_${generateRandomCode(5)}`;
                     if (db) {
@@ -14229,7 +14241,8 @@
                     if (!candData || typeof candData !== 'object' || seenCandIds.has(candId)) return;
                     seenCandIds.add(candId);
                     if (currentSess && candData.sessionId && candData.sessionId !== currentSess) return;
-                    const { sessionId: _ignored, ...cleanCand } = candData;
+                    const { sessionId: _ignored, candidateRole: _ignoredRole, candidateBucket: _ignoredBucket, id: _ignoredId, callId: _ignoredCallId, senderId: _ignoredSender, createdAt: _ignoredCreated, ...cleanCand } = candData;
+                    if (!cleanCand.candidate) return;
                     if (pc.remoteDescription && pc.remoteDescription.type) {
                         try { await pc.addIceCandidate(new RTCIceCandidate(cleanCand)); } catch (e) {}
                     } else {
@@ -14418,6 +14431,16 @@
         };
 
         let lastNotifiedCallKeyGlobal = null;
+        const cachedIncomingCallDataMap = new Map();
+        const dismissedCallSessionKeys = new Set();
+
+        function getCallSessionKey(docId, call) {
+            return `${String(docId || call?.trxId || '')}_${String(call?.callSessionId || call?.createdAt || '')}`;
+        }
+
+        function hasValidSdpOffer(offer) {
+            return Boolean(offer && typeof offer === 'object' && typeof offer.sdp === 'string' && offer.sdp.trim().length > 20);
+        }
 
         async function handleIncomingCallSnapshotData(docId, call) {
             const targetCallId = String(docId || call?.trxId || '').trim();
@@ -14433,8 +14456,14 @@
                 }
                 return;
             }
+            const sessKey = getCallSessionKey(targetCallId, call);
             if (call.status === 'ringing' && appState.userData && call.receiverId === appState.userData.id) {
                 if (currentCallRole === 'caller' && call.callerId === appState.userData.id) return;
+                if (dismissedCallSessionKeys.has(sessKey)) return;
+                if (isAnsweringVoiceCall) return;
+                if (hasValidSdpOffer(call.offer)) {
+                    cachedIncomingCallDataMap.set(targetCallId, { ...call, trxId: targetCallId });
+                }
                 if (activeCallDocId !== targetCallId || currentWatchedCallTrxId !== targetCallId) {
                     activeCallDocId = targetCallId;
                     listenIncomingCalls(targetCallId);
@@ -14462,17 +14491,18 @@
                 }
             } else if (call.status === 'connected') {
                 if (activeCallDocId && activeCallDocId !== targetCallId) return;
+                if (isAnsweringVoiceCall && currentCallRole === 'callee') return;
                 stopContinuousRing();
                 cancelNativeCallNotifsSafe(targetCallId);
                 document.getElementById('btn-answer-call').classList.add('hidden');
                 document.getElementById('in-call-controls').classList.remove('hidden');
-                if (currentCallRole === 'caller' && call.answer && peerConnection && (!call.callSessionId || !activeCallSessionId || call.callSessionId === activeCallSessionId)) {
+                if (currentCallRole === 'caller' && call.answer && peerConnection && peerConnection.signalingState !== 'closed' && (!call.callSessionId || !activeCallSessionId || call.callSessionId === activeCallSessionId)) {
                     const answerSdpChanged = call.answerUpdatedAt && call.answerUpdatedAt > (peerConnection.__lastAnswerUpdatedAt || 0);
-                    if (!remoteAnswerApplied || answerSdpChanged) {
+                    if ((!remoteAnswerApplied || answerSdpChanged) && peerConnection.signalingState === 'have-local-offer') {
                         remoteAnswerApplied = true;
                         if (call.answerUpdatedAt) peerConnection.__lastAnswerUpdatedAt = call.answerUpdatedAt;
                         try {
-                            await peerConnection.setRemoteDescription(new RTCSessionDescription(call.answer));
+                            await peerConnection.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: call.answer.sdp }));
                             await flushPendingIceCandidates();
                             attachAndPlayRemoteAudio(null, false);
                             document.getElementById('call-status-label').innerText = 'Terhubung (Suara Aktif)';
@@ -14480,11 +14510,14 @@
                             if (!callDurationTimer) startCallDurationTimer();
                         } catch (e) { console.error("Set Remote Answer Error:", e); }
                     }
-                } else if (currentCallRole === 'callee' && peerConnection && call.offer && call.offerUpdatedAt && call.offerUpdatedAt > lastHandledOfferUpdatedAt && (!call.callSessionId || !activeCallSessionId || call.callSessionId === activeCallSessionId)) {
+                } else if (currentCallRole === 'callee' && !isAnsweringVoiceCall && peerConnection && peerConnection.signalingState === 'stable' && hasValidSdpOffer(call.offer) && call.offerUpdatedAt && call.offerUpdatedAt > lastHandledOfferUpdatedAt && (!call.callSessionId || !activeCallSessionId || call.callSessionId === activeCallSessionId)) {
                     lastHandledOfferUpdatedAt = call.offerUpdatedAt;
                     try {
-                        await peerConnection.setRemoteDescription(new RTCSessionDescription(call.offer));
+                        await peerConnection.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: call.offer.sdp }));
                         await flushPendingIceCandidates();
+                        if (peerConnection.signalingState !== 'have-remote-offer' && peerConnection.signalingState !== 'have-local-pranswer') {
+                            return;
+                        }
                         const restartAns = await peerConnection.createAnswer();
                         const tunedAnsSdp = optimizeOpusSdp(restartAns.sdp);
                         try {
@@ -14502,6 +14535,8 @@
                     } catch (e) { console.warn("Callee ICE renegotiation failed:", e); }
                 }
             } else if (call.status === 'ended') {
+                dismissedCallSessionKeys.add(sessKey);
+                cachedIncomingCallDataMap.delete(targetCallId);
                 if (activeCallDocId === targetCallId || currentWatchedCallTrxId === targetCallId || (call.receiverId === appState.userData?.id && !document.getElementById('modal-voice-call')?.classList.contains('hidden'))) {
                     lastNotifiedCallKeyGlobal = null;
                     stopContinuousRing();
@@ -14595,23 +14630,48 @@
                     }
                     document.getElementById('call-status-label').innerText = 'Menghubungkan Suara...';
                     await ensureFirebaseAuth();
-                    const callData = await fetchFirestoreDocViaRestSafe('calls', targetCallId, 3500).catch(() => null);
-                    if (!callData) {
+                    let callData = cachedIncomingCallDataMap.get(targetCallId) || null;
+                    if (!callData || !hasValidSdpOffer(callData.offer)) {
+                        for (let attempt = 0; attempt < 3; attempt++) {
+                            const fetched = await fetchFirestoreDocViaRestSafe('calls', targetCallId, 3500).catch(() => null);
+                            if (fetched) {
+                                callData = fetched;
+                                if (fetched.status === 'ended' || hasValidSdpOffer(fetched.offer)) break;
+                            }
+                            if (attempt < 2) await new Promise(r => setTimeout(r, 350));
+                        }
+                    } else {
+                        const fresh = await fetchFirestoreDocViaRestSafe('calls', targetCallId, 2500).catch(() => null);
+                        if (fresh && (fresh.status === 'ended' || hasValidSdpOffer(fresh.offer))) {
+                            callData = fresh;
+                        }
+                    }
+                    if (!callData || callData.status === 'ended') {
                         cleanupWebRTC();
                         activeCallDocId = null;
+                        cachedIncomingCallDataMap.delete(targetCallId);
                         closeModal('modal-voice-call');
                         return;
+                    }
+                    if (!hasValidSdpOffer(callData.offer)) {
+                        throw new Error('Data tawaran panggilan belum siap. Silakan minta partner menelepon ulang.');
+                    }
+                    if (peerConnection) {
+                        try { peerConnection.close(); } catch (_) {}
+                        peerConnection = null;
                     }
                     currentCallRole = 'callee';
                     activeCallDocId = targetCallId;
                     activeCallSessionId = callData.callSessionId || activeCallSessionId || '';
                     lastHandledOfferUpdatedAt = Number(callData.offerUpdatedAt || callData.createdAt || Date.now());
+                    pendingIceCandidates = [];
                     listenIncomingCalls(targetCallId);
                     peerConnection = createPeerConnection(targetCallId, 'callee', activeCallSessionId);
-                    if (callData.offer) {
-                        remoteOfferApplied = true;
-                        await peerConnection.setRemoteDescription(new RTCSessionDescription(callData.offer));
-                        await flushPendingIceCandidates();
+                    remoteOfferApplied = true;
+                    await peerConnection.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: callData.offer.sdp }));
+                    await flushPendingIceCandidates();
+                    if (!peerConnection || (peerConnection.signalingState !== 'have-remote-offer' && peerConnection.signalingState !== 'have-local-pranswer')) {
+                        throw new Error('Sinyal panggilan berubah saat menjawab. Silakan coba lagi.');
                     }
                     const rawAnswer = await peerConnection.createAnswer();
                     const tunedAnswerSdp = optimizeOpusSdp(rawAnswer.sdp);
@@ -14628,6 +14688,7 @@
                     };
                     await getPublicDoc('calls', targetCallId).update(ansPayload);
                     rtdbMirrorCall({ ...callData, ...ansPayload, trxId: targetCallId }).catch(() => {});
+                    cachedIncomingCallDataMap.delete(targetCallId);
                     document.getElementById('btn-answer-call').classList.add('hidden');
                     attachAndPlayRemoteAudio(null, false);
                     document.getElementById('call-status-label').innerText = 'Terhubung (Suara Aktif)';
@@ -14638,6 +14699,7 @@
                     console.error("Answer Call Error:", err);
                     cleanupWebRTC();
                     activeCallDocId = null;
+                    cachedIncomingCallDataMap.delete(targetCallId);
                     closeModal('modal-voice-call');
                     showDialog('Gagal Terhubung', `Terjadi kendala saat menjawab panggilan: ${err.message || 'Koneksi terputus.'}`, 'error');
                 } finally {
@@ -14656,6 +14718,10 @@
                     : null;
                 const endingOrder = appState.activeOrderData || merchOrderMatch || null;
                 if (endingCallId) {
+                    if (activeCallSessionId) {
+                        dismissedCallSessionKeys.add(`${endingCallId}_${activeCallSessionId}`);
+                    }
+                    cachedIncomingCallDataMap.delete(endingCallId);
                     cancelNativeCallNotifsSafe(endingCallId);
                     await Promise.race([
                         ensureFirebaseAuth().then(() => getPublicDoc('calls', endingCallId).update({ status: 'ended' })),
@@ -17990,14 +18056,19 @@
                     cancelExpiredUnpaidFoodOrder(order);
                     return;
                 }
-                if (justAccepted || !shownDriverFoundRoundKeys.has(roundKey)) {
+                const dfPersistKey = `food-df-${roundKey}`;
+                if (!shownDriverFoundRoundKeys.has(roundKey) && !hasPersistentSeenEvent(dfPersistKey)) {
                     shownDriverFoundRoundKeys.add(roundKey);
+                    markPersistentSeenEvent(dfPersistKey);
                     showFoodDriverFoundPopup(order);
                     return;
                 }
                 const qrisOpen = !document.getElementById('modal-food-qris')?.classList.contains('hidden');
                 const dfOpen = !document.getElementById('modal-food-driver-found')?.classList.contains('hidden');
-                if (!qrisOpen && !dfOpen) {
+                const progOpen = !document.getElementById('modal-food-progress')?.classList.contains('hidden');
+                const progWaitKey = `food-prog-waitpay-${roundKey}`;
+                if (!qrisOpen && !dfOpen && (progOpen || !hasPersistentSeenEvent(progWaitKey))) {
+                    markPersistentSeenEvent(progWaitKey);
                     openFoodProgressModal(order);
                 }
                 return;
@@ -18010,7 +18081,9 @@
                     openFoodProgressModal(order);
                 } else {
                     const progOpen = !document.getElementById('modal-food-progress')?.classList.contains('hidden');
-                    if (progOpen || fs === 'waiting_admin_verify') {
+                    const verifyKey = `food-prog-verify-${order.trxId}-${order.foodPaymentSubmittedAt || 0}`;
+                    if (progOpen || (fs === 'waiting_admin_verify' && !hasPersistentSeenEvent(verifyKey))) {
+                        if (fs === 'waiting_admin_verify') markPersistentSeenEvent(verifyKey);
                         openFoodProgressModal(order);
                     }
                 }
@@ -19982,8 +20055,10 @@
                 // 2. Orderan sudah terverifikasi Admin & siap diproses Merchant
                 if (fs === 'admin_approved_preparing' && !['cancelled', 'completed'].includes(st) && !sanitized.merchantPreparedAt) {
                     const key = `${tid}_${sanitized.adminVerifiedAt || 0}_${sanitized.reactivatedByAdminAt || 0}_${sanitized.offerRound || 0}`;
-                    if (!seenMerchantVerifiedTrx.has(key)) {
+                    const persistMerchKey = `merch-popup-${key}`;
+                    if (!seenMerchantVerifiedTrx.has(key) && !hasPersistentSeenEvent(persistMerchKey)) {
                         seenMerchantVerifiedTrx.add(key);
+                        markPersistentSeenEvent(persistMerchKey);
                         const popupHidden = document.getElementById('modal-merchant-order-popup')?.classList.contains('hidden') !== false;
                         if (!isInitialSnap || popupHidden) {
                             startContinuousRing();
