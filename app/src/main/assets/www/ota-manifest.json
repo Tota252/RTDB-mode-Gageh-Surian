@@ -1,11 +1,11 @@
 {
-  "version": "2.3.0",
+  "version": "2.2.4",
   "minNativeVersionCode": 1,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v2.3.0 • Mode Firestore Utama + Hemat Kuota",
-  "message": "Mengembalikan alur kerja utama ke Firestore (aplikasi & Admin Kontrol) dengan penghematan baca otomatis agar kuota aman, perbaikan listener agar tidak macet saat sinkronisasi awal, serta cadangan otomatis RTDB bila Firestore sedang 429 sehingga aplikasi tetap berjalan normal."
+  "title": "Gageh Surian v2.2.4 • Sinkron Realtime & Jaringan Lemah",
+  "message": "Perbaikan sinkronisasi realtime dua arah: hapus/tambah akun langsung terdeteksi instan, auto-reconnect SSE saat sinyal lemah, dan cache menu ringan agar tidak telat atau boros kuota."
 }
