@@ -1169,6 +1169,7 @@
             <h2 id="call-partner-name" class="text-2xl font-extrabold mt-3">Partner</h2>
             <p id="call-timer" class="text-sm text-slate-300 mt-1 font-mono">Berdering...</p>
             <p id="call-audio-hint" class="text-[11px] text-emerald-300/80 mt-2">Audio suara real-time dua arah</p>
+            <p id="call-debug-state" class="text-[10px] text-slate-400/90 mt-1 font-mono">ICE: new • Koneksi: new</p>
         </div>
 
         <div class="relative w-32 h-32 flex items-center justify-center">
@@ -3745,6 +3746,25 @@
             bundlePolicy: 'max-bundle',
             rtcpMuxPolicy: 'require'
         };
+
+        function getActiveRtcConfig() {
+            try {
+                const extraCfg = globalConfigUpdateDocs['app_config:voice_config'] ||
+                    globalConfigUpdateDocs['app_config:turn_config'] ||
+                    globalConfigUpdateDocs['app_config:food_config'] ||
+                    null;
+                const extraServers = Array.isArray(extraCfg?.iceServers)
+                    ? extraCfg.iceServers
+                    : (Array.isArray(extraCfg?.turnServers) ? extraCfg.turnServers : null);
+                if (extraServers && extraServers.length > 0) {
+                    return {
+                        ...rtcConfig,
+                        iceServers: [...rtcConfig.iceServers, ...extraServers]
+                    };
+                }
+            } catch (_) {}
+            return rtcConfig;
+        }
 
         let peerConnection = null, localAudioStream = null, remoteAudioStream = null, callDurationTimer = null, callSeconds = 0, isMicMuted = false, isSpeakerLoud = true, currentCallRole = null, remoteOfferApplied = false, remoteAnswerApplied = false, pendingIceCandidates = [], activeCallSessionId = null, iceReconnectTimer = null, audioPlaybackRetryTimer = null, isAnsweringVoiceCall = false, lastHandledOfferUpdatedAt = 0;
         let currentCallId = null, currentCallStatus = null, lastCallStatusTs = 0;
@@ -6573,6 +6593,9 @@
                 reconcileWithNativeSyncedSession();
                 await fastSyncStateFromFirebase(true);
             } catch (_) {}
+            try {
+                await ensureActiveOrderRecovered('', 'resume');
+            } catch (_) {}
             await refreshAndShowBroadcastsOnOpen(true);
         };
 
@@ -7071,9 +7094,13 @@
                         openActiveOrderDetail();
                         openChatDrawer();
                     } else if (orderId) {
+                        const myUid = String(appState.userData?.id || '').trim();
                         const tempOrder = {
                             trxId: orderId,
                             status: 'accepted',
+                            paxId: (payload && payload.paxId) || (appState.role === 'passenger' ? myUid : ''),
+                            driverId: (payload && payload.driverId) || (appState.role === 'driver' ? myUid : ''),
+                            merchantId: (payload && payload.merchantId) || (appState.role === 'merchant' ? myUid : ''),
                             paxName: (payload && payload.paxName) || 'Penumpang',
                             driverName: (payload && payload.driverName) || 'Driver',
                             pickup: (payload && payload.pickup) || '-',
@@ -7086,16 +7113,8 @@
                         openActiveOrderDetail();
                         openChatDrawer();
                     }
-                    const order = (await fetchOrderSnapshotSafe(orderId)) || cachedOrder;
-                    if (order && ['accepted', 'arrived'].includes(order.status)) {
-                        appState.activeOrderId = order.trxId;
-                        appState.activeOrderData = order;
-                        saveSessionState();
-                        updateActiveDrawerUI(order);
-                        startGlobalActiveChatNotificationListener(order.trxId);
-                        listenIncomingCalls(order.trxId);
-                        openActiveOrderDetail();
-                        openChatDrawer();
+                    const order = await ensureActiveOrderRecovered(orderId, 'chat');
+                    if (order && ['accepted', 'arrived'].includes(normalizeOrderStatus(order.status))) {
                         return;
                     }
                     closeModal('modal-chat-drawer');
@@ -7330,6 +7349,265 @@
                 showDialog(title || 'Notifikasi Gageh Surian', body || 'Pemberitahuan sistem.', lower.includes('deleted') ? 'error' : 'info');
             } catch (_) {
                 showDialog(title || 'Notifikasi Gageh Surian', body || 'Pemberitahuan sistem.', 'info');
+            } finally {
+                if (trxId && typeof clearNativePendingOrderOpenSafe === 'function') {
+                    clearNativePendingOrderOpenSafe(trxId);
+                }
+                setTimeout(() => { window.__openedFromNotifClick = false; }, 1200);
+            }
+        };
+
+        function clearNativePendingOrderOpenSafe(orderId = '') {
+            try {
+                if (hasNativeAndroidBridge() && typeof window.AndroidBridge.clearPendingOrderOpen === 'function') {
+                    window.AndroidBridge.clearPendingOrderOpen(String(orderId || ''));
+                }
+            } catch (_) {}
+        }
+
+        function getNativePendingOrderOpenSafe() {
+            try {
+                if (hasNativeAndroidBridge() && typeof window.AndroidBridge.getPendingOrderOpenJson === 'function') {
+                    const raw = window.AndroidBridge.getPendingOrderOpenJson();
+                    const parsed = raw ? JSON.parse(raw) : null;
+                    if (parsed && parsed.orderId) {
+                        return { orderId: String(parsed.orderId || '').trim(), action: String(parsed.action || 'open').trim() };
+                    }
+                }
+            } catch (_) {}
+            return { orderId: '', action: '' };
+        }
+
+        let inFlightOrderRecoveryPromise = null;
+        let lastNativeOrderOpenKey = '';
+        let lastNativeOrderOpenAt = 0;
+
+        async function fetchServerOrderByIdDirect(orderId) {
+            const cleanId = String(orderId || '').trim();
+            if (!cleanId) return null;
+            let live = await fetchFirestoreDocViaRestSafe('orders', cleanId, 4800, null, true).catch(() => null);
+            if (!live && db) {
+                try {
+                    const snap = await getPublicDoc('orders', cleanId).get({ source: 'server' });
+                    if (snap && snap.exists) {
+                        live = { ...(snap.data() || {}), trxId: snap.data()?.trxId || snap.id || cleanId };
+                    }
+                } catch (_) {}
+            }
+            if (!live) {
+                live = await rtdbFetchNode(`rtdb_orders/${cleanId}`, 3800).catch(() => null);
+                if (live && typeof live === 'object' && !live.trxId) live.trxId = cleanId;
+            }
+            if (live && typeof live === 'object' && !live.__notFound) {
+                return { ...live, trxId: String(live.trxId || cleanId).trim() };
+            }
+            return null;
+        }
+
+        async function queryActiveOrderForCurrentRoleFromDb(userId, role) {
+            const ownerField = role === 'driver' ? 'driverId' : (role === 'merchant' ? 'merchantId' : 'paxId');
+            let rows = [];
+            try {
+                const restRows = await runFirestoreQueryViaRest('orders', ownerField, 'EQUAL', encodeFirestoreRestValue(userId), role === 'merchant' ? 25 : 12, 4800);
+                if (Array.isArray(restRows)) rows = restRows;
+            } catch (_) {}
+            if ((!rows || rows.length === 0) && db) {
+                try {
+                    const snap = await getPublicCol('orders').where(ownerField, '==', userId).limit(role === 'merchant' ? 25 : 12).get({ source: 'server' });
+                    if (snap && snap.docs) {
+                        rows = snap.docs.map((d) => ({ ...d.data(), trxId: d.data()?.trxId || d.id }));
+                    }
+                } catch (_) {}
+            }
+            if (!rows || rows.length === 0) {
+                const idxNode = role === 'driver' ? 'rtdb_orders_by_driver' : (role === 'merchant' ? 'rtdb_orders_by_merchant' : 'rtdb_orders_by_pax');
+                const rawIdx = await rtdbFetchNode(`${idxNode}/${toRtdbSafeKey(userId)}`, 3600).catch(() => null);
+                rows = rtdbMapToArray(rawIdx, 'trxId');
+            }
+            if (!Array.isArray(rows) || rows.length === 0) return null;
+
+            const activeCandidates = rows.filter((o) => {
+                if (!o || typeof o !== 'object') return false;
+                const st = normalizeOrderStatus(o.status);
+                const fs = normalizeOrderStatus(o.foodStatus);
+                if (role === 'merchant') {
+                    return !isTerminalOrderStatus(st) && !isTerminalOrderStatus(fs) && ['admin_approved_preparing', 'courier_delivering'].includes(fs);
+                }
+                if (role === 'passenger') {
+                    const isFood = typeof isFoodOrderService === 'function' && isFoodOrderService(o);
+                    const foodAwaitingBuyer = isFood && isCompletedLikeStatus(st) && !o.foodBuyerConfirmedAt && !hasPersistentSeenEvent(`food-finished-${o.trxId}`);
+                    return (['searching', 'accepted', 'arrived'].includes(st) && !isTerminalOrderStatus(fs)) || foodAwaitingBuyer;
+                }
+                return ['accepted', 'arrived'].includes(st) && !isTerminalOrderStatus(fs);
+            });
+            activeCandidates.sort((a, b) => Math.max(Number(b.updatedAt || 0), Number(b.createdAt || 0)) - Math.max(Number(a.updatedAt || 0), Number(a.createdAt || 0)));
+            return activeCandidates[0] || null;
+        }
+
+        window.ensureActiveOrderRecovered = async function(forceOrderId = '', action = '') {
+            if (isLoggingOut) return null;
+            if (inFlightOrderRecoveryPromise && !forceOrderId && !action) {
+                return inFlightOrderRecoveryPromise;
+            }
+            const runTask = (async () => {
+                if (!appState.userData) {
+                    const syncRestored = loadSessionStateSync();
+                    if (!syncRestored) {
+                        await Promise.race([loadSessionState(), new Promise(r => setTimeout(r, 450))]);
+                    }
+                }
+                if (!appState.role || !appState.userData?.id) return null;
+                ensureRoleDashboardVisible();
+
+                const pendingNative = (!forceOrderId) ? getNativePendingOrderOpenSafe() : { orderId: '', action: '' };
+                const cleanForceId = String(forceOrderId || pendingNative.orderId || '').trim();
+                const cleanAction = String(action || pendingNative.action || 'open').trim().toLowerCase();
+                const userId = String(appState.userData.id).trim();
+                const role = String(appState.role).trim();
+
+                let order = null;
+                if (cleanForceId) {
+                    order = await fetchServerOrderByIdDirect(cleanForceId);
+                }
+                if (!order && appState.activeOrderId) {
+                    order = await fetchServerOrderByIdDirect(appState.activeOrderId);
+                }
+                if (!order && role === 'driver' && appState.userData?.activeOrderId) {
+                    order = await fetchServerOrderByIdDirect(appState.userData.activeOrderId);
+                }
+                if (!order) {
+                    order = await queryActiveOrderForCurrentRoleFromDb(userId, role);
+                }
+
+                if (!order || !order.trxId) {
+                    if (cleanForceId) clearNativePendingOrderOpenSafe(cleanForceId);
+                    return null;
+                }
+
+                const ordId = String(order.trxId).trim();
+                const ordSt = normalizeOrderStatus(order.status);
+                const ordFs = normalizeOrderStatus(order.foodStatus);
+
+                if (role === 'merchant') {
+                    if (typeof renderMerchantActiveOrders === 'function') renderMerchantActiveOrders();
+                    if (!isTerminalOrderStatus(ordSt) && !isTerminalOrderStatus(ordFs)) {
+                        if (ordFs === 'admin_approved_preparing' && !order.merchantPreparedAt && typeof openMerchantOrderPopup === 'function') {
+                            openMerchantOrderPopup(order, true);
+                        } else if ((cleanAction === 'open' || cleanAction === 'chat') && typeof openMerchantTransactionDrawer === 'function') {
+                            openMerchantTransactionDrawer(ordId);
+                        }
+                    }
+                    if (cleanForceId) clearNativePendingOrderOpenSafe(ordId);
+                    return order;
+                }
+
+                if (role === 'driver' && ordSt === 'searching' && (!order.targetDriverId || order.targetDriverId === userId)) {
+                    clearOfferDismissedLocally(order);
+                    appState.incomingOrderData = order;
+                    if (!appState.userData.isOnline) {
+                        appState.userData.isOnline = true;
+                        updateDriverUI(appState.userData);
+                    }
+                    showIncomingOrderPopup(order, true, true);
+                    if (cleanAction === 'accept' && !isAcceptingIncomingOrder) {
+                        clearNativePendingOrderOpenSafe(ordId);
+                        await new Promise(r => setTimeout(r, 80));
+                        if (appState.incomingOrderData && appState.incomingOrderData.trxId === ordId && !isAcceptingIncomingOrder) {
+                            await window.acceptIncomingOrder(document.getElementById('btn-accept-order'));
+                        }
+                        return appState.activeOrderData || order;
+                    }
+                    if (cleanForceId) clearNativePendingOrderOpenSafe(ordId);
+                    return order;
+                }
+
+                const isFoodOrd = typeof isFoodOrderService === 'function' && isFoodOrderService(order);
+                const foodAwaitingBuyer = role === 'passenger' && isFoodOrd && isCompletedLikeStatus(ordSt) && !order.foodBuyerConfirmedAt && !hasPersistentSeenEvent(`food-finished-${ordId}`);
+                const isActiveOngoing = (['accepted', 'arrived'].includes(ordSt) && !isTerminalOrderStatus(ordFs)) ||
+                    (role === 'passenger' && ordSt === 'searching') ||
+                    foodAwaitingBuyer;
+
+                if (isActiveOngoing && (role !== 'driver' || order.driverId === userId)) {
+                    appState.activeOrderId = ordId;
+                    appState.activeOrderData = order;
+                    if (role === 'driver') {
+                        appState.userData.isBusy = true;
+                        appState.userData.activeOrderId = ordId;
+                    }
+                    saveSessionState();
+                    syncActiveTransactionLockUI();
+
+                    if (role === 'passenger' && ordSt === 'searching') {
+                        document.getElementById('pax-searching-box')?.classList.remove('hidden');
+                        startPassengerOfferWatchdog(order);
+                    } else {
+                        document.getElementById('pax-searching-box')?.classList.add('hidden');
+                        updateActiveDrawerUI(order);
+                        if (!foodAwaitingBuyer) {
+                            startGlobalActiveChatNotificationListener(ordId);
+                            listenIncomingCalls(ordId);
+                            if (typeof startUserIncomingCallWatcher === 'function') startUserIncomingCallWatcher();
+                        }
+                        if (role === 'driver' && typeof window.ensureDriverActiveOrderWatcher === 'function') {
+                            window.ensureDriverActiveOrderWatcher(ordId);
+                        }
+                        if (isFoodOrd && role === 'passenger' && typeof syncPassengerFoodModalForOrder === 'function') {
+                            syncPassengerFoodModalForOrder(order, false);
+                            if (typeof syncFoodPaymentCountdown === 'function') syncFoodPaymentCountdown(order);
+                        } else if (cleanAction === 'chat') {
+                            openActiveOrderDetail();
+                            openChatDrawer();
+                        } else if (cleanAction === 'open' || cleanAction === 'accept' || (appState.uiState && appState.uiState.activeDetailOpen) || !document.getElementById('modal-active-detail')?.classList.contains('hidden')) {
+                            openActiveOrderDetail();
+                            const chatModalEl = document.getElementById('modal-chat-drawer');
+                            if (chatModalEl && !chatModalEl.classList.contains('hidden')) {
+                                syncChatDrawerPartnerHeader(order);
+                                listenChatMessages(ordId);
+                            }
+                        }
+                    }
+                    if (cleanForceId) clearNativePendingOrderOpenSafe(ordId);
+                    return order;
+                }
+
+                if (appState.activeOrderId === ordId && (isTerminalOrderStatus(ordSt) || isTerminalOrderStatus(ordFs) || (role === 'driver' && order.driverId && order.driverId !== userId))) {
+                    clearLocalActiveOrderState({ trxId: ordId, markProcessed: true, reason: ordSt || ordFs || 'recovered_terminal' });
+                }
+                if (cleanForceId) {
+                    clearNativePendingOrderOpenSafe(ordId);
+                    if (cleanAction === 'accept' || cleanAction === 'open') {
+                        const takenOther = role === 'driver' && ordSt !== 'searching' && order.driverId && order.driverId !== userId;
+                        showDialog(
+                            takenOther ? 'Orderan Sudah Diambil' : 'Orderan Tidak Aktif',
+                            takenOther ? 'Orderan ini sudah diterima oleh driver lain.' : 'Status transaksi ini sudah selesai atau dibatalkan.',
+                            'info'
+                        );
+                    }
+                }
+                return order;
+            })();
+            inFlightOrderRecoveryPromise = runTask.finally(() => {
+                if (inFlightOrderRecoveryPromise === runTask) inFlightOrderRecoveryPromise = null;
+            });
+            return inFlightOrderRecoveryPromise;
+        };
+
+        window.handleNativeOrderOpen = async function(orderId = '', action = 'open') {
+            const cleanId = String(orderId || '').trim();
+            const cleanAct = String(action || 'open').trim().toLowerCase() || 'open';
+            if (!cleanId) return;
+            const dedupKey = `${cleanId}:${cleanAct}`;
+            const now = Date.now();
+            if (lastNativeOrderOpenKey === dedupKey && (now - lastNativeOrderOpenAt) < 1200) {
+                return;
+            }
+            lastNativeOrderOpenKey = dedupKey;
+            lastNativeOrderOpenAt = now;
+            dismissStartupLoaderImmediately();
+            try {
+                await ensureActiveOrderRecovered(cleanId, cleanAct);
+            } catch (err) {
+                console.warn('handleNativeOrderOpen error:', err?.message || err);
             }
         };
 
@@ -8130,6 +8408,7 @@
                 } else {
                     reconcileWithNativeSyncedSession();
                     fastSyncStateFromFirebase(true);
+                    void ensureActiveOrderRecovered('', 'visibility');
                 }
             }
         });
@@ -9083,6 +9362,11 @@
             }
             syncActiveTransactionLockUI();
             processAdminStatusNotifications(cachedAdminStatusNotifs);
+            setTimeout(() => {
+                if (!isLoggingOut && appState.role === 'passenger') {
+                    void ensureActiveOrderRecovered('', 'dashboard');
+                }
+            }, 250);
             if (appState.activeOrderId) listenIncomingCalls(appState.activeOrderId);
         }
 
@@ -11280,6 +11564,11 @@
                 listenIncomingCalls(appState.activeOrderId);
                 if (!window.__openedFromNotifClick && appState.uiState && appState.uiState.activeDetailOpen) openActiveOrderDetail();
             }
+            setTimeout(() => {
+                if (!isLoggingOut && appState.role === 'driver') {
+                    void ensureActiveOrderRecovered('', 'dashboard');
+                }
+            }, 250);
             const hasLocPerm = !hasNativeAndroidBridge() ||
                 (typeof window.AndroidBridge.hasLocationPermission === 'function' && window.AndroidBridge.hasLocationPermission());
             if (showLocationAlert) refreshLocation(true);
@@ -11705,22 +11994,60 @@
                     }
                 }
                 const emptyCacheOnly = assignedFromCache && assignedDocs.size === 0 && !sawActiveOrderEnded;
-                if (assignedLoaded && !activeOrderStillValid && !emptyCacheOnly) {
-                    if (appState.userData.isBusy || appState.userData.activeOrderId) {
-                        appState.userData.isBusy = false;
-                        appState.userData.activeOrderId = null;
-                        writeDriverDocSafe(driverId, { isBusy: false, activeOrderId: null }, true).catch(() => {});
-                    }
-                    if (appState.activeOrderId) {
-                        if (unsubGlobalActiveChat) { unsubGlobalActiveChat(); unsubGlobalActiveChat = null; }
-                        if (unsubCalls) { unsubCalls(); unsubCalls = null; }
-                        stopPartnerLiveLocationListener();
-                        currentWatchedCallTrxId = null;
-                        appState.activeOrderId = null;
-                        appState.activeOrderData = null;
-                        saveSessionState();
-                        document.getElementById('active-order-drawer').classList.add('hidden');
-                        closeModal('modal-active-detail');
+                const recentlyAcceptedGuard = Boolean(
+                    appState.activeOrderId &&
+                    (isAcceptingIncomingOrder || (window.__recentAcceptedOrderId === appState.activeOrderId && (Date.now() - Number(window.__recentAcceptedOrderAt || 0)) < 10000))
+                );
+                if (assignedLoaded && !activeOrderStillValid && !emptyCacheOnly && !recentlyAcceptedGuard) {
+                    const candidateOrderId = String(appState.activeOrderId || '').trim();
+                    if (!sawActiveOrderEnded && candidateOrderId) {
+                        fetchServerOrderByIdDirect(candidateOrderId).then((srvOrd) => {
+                            if (appState.activeOrderId !== candidateOrderId) return;
+                            const srvSt = normalizeOrderStatus(srvOrd?.status);
+                            const srvFs = normalizeOrderStatus(srvOrd?.foodStatus);
+                            const stillActiveOnServer = srvOrd && srvOrd.driverId === driverId && ['accepted', 'arrived'].includes(srvSt) && !isTerminalOrderStatus(srvFs);
+                            if (stillActiveOnServer) {
+                                appState.activeOrderData = srvOrd;
+                                appState.userData.isBusy = true;
+                                appState.userData.activeOrderId = candidateOrderId;
+                                saveSessionState();
+                                updateActiveDrawerUI(srvOrd);
+                                startGlobalActiveChatNotificationListener(candidateOrderId);
+                                listenIncomingCalls(candidateOrderId);
+                            } else if (srvOrd === null || isTerminalOrderStatus(srvSt) || isTerminalOrderStatus(srvFs) || (srvOrd.driverId && srvOrd.driverId !== driverId) || srvSt === 'searching') {
+                                if (appState.userData.isBusy || appState.userData.activeOrderId) {
+                                    appState.userData.isBusy = false;
+                                    appState.userData.activeOrderId = null;
+                                    writeDriverDocSafe(driverId, { isBusy: false, activeOrderId: null }, true).catch(() => {});
+                                }
+                                if (unsubGlobalActiveChat) { unsubGlobalActiveChat(); unsubGlobalActiveChat = null; }
+                                if (unsubCalls) { unsubCalls(); unsubCalls = null; }
+                                stopPartnerLiveLocationListener();
+                                currentWatchedCallTrxId = null;
+                                appState.activeOrderId = null;
+                                appState.activeOrderData = null;
+                                saveSessionState();
+                                document.getElementById('active-order-drawer')?.classList.add('hidden');
+                                closeModal('modal-active-detail');
+                            }
+                        }).catch(() => {});
+                    } else {
+                        if (appState.userData.isBusy || appState.userData.activeOrderId) {
+                            appState.userData.isBusy = false;
+                            appState.userData.activeOrderId = null;
+                            writeDriverDocSafe(driverId, { isBusy: false, activeOrderId: null }, true).catch(() => {});
+                        }
+                        if (appState.activeOrderId) {
+                            if (unsubGlobalActiveChat) { unsubGlobalActiveChat(); unsubGlobalActiveChat = null; }
+                            if (unsubCalls) { unsubCalls(); unsubCalls = null; }
+                            stopPartnerLiveLocationListener();
+                            currentWatchedCallTrxId = null;
+                            appState.activeOrderId = null;
+                            appState.activeOrderData = null;
+                            saveSessionState();
+                            document.getElementById('active-order-drawer')?.classList.add('hidden');
+                            closeModal('modal-active-detail');
+                        }
                     }
                 }
                 if (targetedLoaded && !hasIncoming && appState.incomingOrderData) {
@@ -12123,10 +12450,13 @@
                         ...(isFoodAccept ? { foodDriverFoundAt: acceptNowMs, foodPaymentDeadlineAt: foodAcceptDeadlineMs, foodStatus: liveOrder.foodStatus || 'waiting_payment' } : {}),
                         ...(drvFcmToken ? { driverFcmToken: drvFcmToken } : {})
                     };
+                    window.__recentAcceptedOrderId = order.trxId;
+                    window.__recentAcceptedOrderAt = Date.now();
                     appState.activeOrderId = order.trxId;
                     appState.activeOrderData = acceptedOrderObj;
                     appState.incomingOrderData = null;
                     saveSessionState();
+                    clearNativePendingOrderOpenSafe(order.trxId);
                     if (typeof window.ensureDriverActiveOrderWatcher === 'function') {
                         window.ensureDriverActiveOrderWatcher(order.trxId);
                     }
@@ -12134,8 +12464,10 @@
                         syncFoodPaymentCountdown(acceptedOrderObj);
                     }
                     syncActiveTransactionLockUI();
+                    updateActiveDrawerUI(acceptedOrderObj);
                     startGlobalActiveChatNotificationListener(order.trxId);
                     listenIncomingCalls(order.trxId);
+                    if (typeof startUserIncomingCallWatcher === 'function') startUserIncomingCallWatcher();
                     closeModal('modal-incoming-order');
                     openActiveOrderDetail();
                     resolvePartnerFcmToken(acceptedOrderObj, 'pax', true).then(paxToken => {
@@ -14403,8 +14735,59 @@
             document.addEventListener('click', retryUnlock, { passive: true, once: true });
         }
 
+        function getRemoteVoiceAudioEl() {
+            let el = document.getElementById('remote-voice-audio') || document.getElementById('remoteAudio');
+            if (!el) {
+                el = document.createElement('audio');
+                el.id = 'remote-voice-audio';
+                el.setAttribute('autoplay', '');
+                el.setAttribute('playsinline', '');
+                document.body.appendChild(el);
+            }
+            el.autoplay = true;
+            el.playsInline = true;
+            el.muted = false;
+            el.volume = 1.0;
+            return el;
+        }
+
+        function updateVoiceCallDebugUi(pc = peerConnection) {
+            const dbgEl = document.getElementById('call-debug-state');
+            if (!dbgEl) return;
+            if (!pc) {
+                dbgEl.innerText = 'ICE: idle • Koneksi: closed';
+                return;
+            }
+            const ice = pc.iceConnectionState || 'new';
+            const conn = pc.connectionState || 'new';
+            const sig = pc.signalingState || 'stable';
+            dbgEl.innerText = `ICE: ${ice} • Koneksi: ${conn}`;
+            console.log(`[WebRTC Audio] ice=${ice} conn=${conn} sig=${sig}`);
+        }
+
+        function isPeerMediaConnected(pc = peerConnection) {
+            if (!pc) return false;
+            const ice = pc.iceConnectionState;
+            const conn = pc.connectionState;
+            return ice === 'connected' || ice === 'completed' || conn === 'connected';
+        }
+
+        function setRemoteVoiceConnectedUi() {
+            if (hasNativeAndroidBridge() && typeof window.AndroidBridge.setCallAudioMode === 'function') {
+                window.AndroidBridge.setCallAudioMode(true, isSpeakerLoud);
+            }
+            ensureRemoteAudioPlaying();
+            const stEl = document.getElementById('call-status-label');
+            const hintEl = document.getElementById('call-audio-hint');
+            const ctrlEl = document.getElementById('in-call-controls');
+            if (stEl) stEl.innerText = 'Terhubung (Suara Aktif)';
+            if (hintEl) hintEl.innerText = 'Mikrofon aktif • Bicara langsung sekarang';
+            if (ctrlEl) ctrlEl.classList.remove('hidden');
+            if (!callDurationTimer) startCallDurationTimer();
+        }
+
         function ensureRemoteAudioPlaying() {
-            const remoteAudioEl = document.getElementById('remote-voice-audio');
+            const remoteAudioEl = getRemoteVoiceAudioEl();
             if (!remoteAudioEl || !remoteAudioEl.srcObject) return;
             void unlockWebAudio();
             remoteAudioEl.setAttribute('autoplay', '');
@@ -14415,17 +14798,15 @@
             if (playPromise && typeof playPromise.catch === 'function') {
                 playPromise.catch((playErr) => {
                     console.warn('[VoiceCall Audio] play() blocked/failed:', playErr?.name || '', playErr?.message || playErr);
-                    if (playErr?.name === 'NotAllowedError') {
-                        const hintEl = document.getElementById('call-audio-hint');
-                        if (hintEl && peerConnection) hintEl.innerText = 'Ketuk layar untuk mengaktifkan suara panggilan';
-                        bindAudioGestureUnlockOnce();
-                    }
+                    const hintEl = document.getElementById('call-audio-hint');
+                    if (hintEl && peerConnection) hintEl.innerText = 'Ketuk layar untuk mengaktifkan suara panggilan';
+                    bindAudioGestureUnlockOnce();
                 });
             }
         }
 
         function attachAndPlayRemoteAudio(stream = null, forceReplace = false) {
-            const remoteAudioEl = document.getElementById('remote-voice-audio');
+            const remoteAudioEl = getRemoteVoiceAudioEl();
             if (!remoteAudioEl) return;
             if (stream && (forceReplace || !remoteAudioEl.srcObject || (stream.getAudioTracks && stream.getAudioTracks().length > 0))) {
                 if (remoteAudioEl.srcObject !== stream) {
@@ -14458,7 +14839,7 @@
 
         function unlockRemoteAudioElement() {
             void unlockWebAudio();
-            const remoteAudioEl = document.getElementById('remote-voice-audio');
+            const remoteAudioEl = getRemoteVoiceAudioEl();
             if (!remoteAudioEl) return;
             remoteAudioEl.setAttribute('autoplay', '');
             remoteAudioEl.setAttribute('playsinline', '');
@@ -14636,7 +15017,7 @@
         }
 
         function createPeerConnection(trxId, role, sessionId = null, options = {}) {
-            const pc = new RTCPeerConnection(rtcConfig);
+            const pc = new RTCPeerConnection(getActiveRtcConfig());
             const currentSess = sessionId || activeCallSessionId || '';
             let parentCallReady = options.parentCallReady !== false;
             const bufferedLocalCands = [];
@@ -14658,20 +15039,18 @@
             };
 
             remoteAudioStream = new MediaStream();
-            const remoteAudioEl = document.getElementById('remote-voice-audio');
+            const remoteAudioEl = getRemoteVoiceAudioEl();
             if (remoteAudioEl) {
                 remoteAudioEl.srcObject = remoteAudioStream;
-                remoteAudioEl.setAttribute('autoplay', '');
-                remoteAudioEl.setAttribute('playsinline', '');
-                remoteAudioEl.muted = false;
-                remoteAudioEl.volume = 1.0;
             }
             if (localAudioStream) {
                 localAudioStream.getTracks().forEach(track => {
                     track.enabled = !isMicMuted;
+                    console.log(`[WebRTC Audio] addTrack kind=${track.kind} enabled=${track.enabled} readyState=${track.readyState}`);
                     pc.addTrack(track, localAudioStream);
                 });
             }
+            updateVoiceCallDebugUi(pc);
             pc.ontrack = (event) => {
                 if (event.receiver && 'playoutDelayHint' in event.receiver) {
                     try { event.receiver.playoutDelayHint = 0.12; } catch (_) {}
@@ -14736,27 +15115,28 @@
                     }
                 }
             };
-            pc.oniceconnectionstatechange = () => {
+            const handleMediaStateChange = () => {
                 if (!peerConnection || peerConnection !== pc) return;
+                updateVoiceCallDebugUi(pc);
                 const state = pc.iceConnectionState;
-                if (state === 'connected' || state === 'completed') {
+                const connState = pc.connectionState || '';
+                if (state === 'connected' || state === 'completed' || connState === 'connected') {
                     if (iceReconnectTimer) { clearTimeout(iceReconnectTimer); iceReconnectTimer = null; }
-                    if (hasNativeAndroidBridge() && typeof window.AndroidBridge.setCallAudioMode === 'function') {
-                        window.AndroidBridge.setCallAudioMode(true, isSpeakerLoud);
-                    }
-                    ensureRemoteAudioPlaying();
-                    document.getElementById('call-status-label').innerText = 'Terhubung (Suara Aktif)';
-                    document.getElementById('call-audio-hint').innerText = 'Mikrofon aktif • Bicara langsung sekarang';
-                    document.getElementById('in-call-controls').classList.remove('hidden');
-                    if (!callDurationTimer) startCallDurationTimer();
-                } else if (state === 'disconnected' || state === 'failed') {
-                    document.getElementById('call-audio-hint').innerText = 'Sinyal lemah, menyambung ulang...';
+                    setRemoteVoiceConnectedUi();
+                } else if (state === 'checking' || connState === 'connecting') {
+                    const stEl = document.getElementById('call-status-label');
+                    const hintEl = document.getElementById('call-audio-hint');
+                    if (stEl && currentCallStatus === 'answered') stEl.innerText = 'Menyambungkan Jalur Suara...';
+                    if (hintEl) hintEl.innerText = 'Menyiapkan jalur audio antar jaringan...';
+                } else if (state === 'disconnected' || state === 'failed' || connState === 'failed' || connState === 'disconnected') {
+                    document.getElementById('call-audio-hint').innerText = 'Sinyal lemah, menyambung ulang jalur suara...';
                     if (iceReconnectTimer) clearTimeout(iceReconnectTimer);
-                    const delay = state === 'failed' ? 350 : 2200;
+                    const delay = (state === 'failed' || connState === 'failed') ? 350 : 2200;
                     iceReconnectTimer = setTimeout(() => {
                         if (!peerConnection || peerConnection !== pc) return;
                         const stNow = pc.iceConnectionState;
-                        if (stNow !== 'disconnected' && stNow !== 'failed') return;
+                        const cnNow = pc.connectionState || '';
+                        if (stNow !== 'disconnected' && stNow !== 'failed' && cnNow !== 'disconnected' && cnNow !== 'failed') return;
                         if (role === 'caller') {
                             triggerCallerIceRestart(trxId, currentSess);
                         } else if (typeof pc.restartIce === 'function') {
@@ -14765,6 +15145,8 @@
                     }, delay);
                 }
             };
+            pc.oniceconnectionstatechange = handleMediaStateChange;
+            pc.onconnectionstatechange = handleMediaStateChange;
             const remoteCandidateColName = role === 'caller' ? 'calleeCandidates' : 'callerCandidates';
             const seenCandIds = new Set();
             const unsubRemoteCand = rtdbSubscribeNode(`rtdb_call_candidates/${trxId}/${remoteCandidateColName}`, (rawMap) => {
@@ -15071,9 +15453,14 @@
                             await ingestRemoteCallIceCandidates(peerConnection, call, 'caller', activeCallSessionId || callSessId);
                             await flushPendingIceCandidates();
                             attachAndPlayRemoteAudio(null, false);
-                            document.getElementById('call-status-label').innerText = 'Terhubung (Suara Aktif)';
-                            document.getElementById('call-audio-hint').innerText = 'Mikrofon aktif • Bicara langsung sekarang';
-                            if (!callDurationTimer) startCallDurationTimer();
+                            updateVoiceCallDebugUi(peerConnection);
+                            if (isPeerMediaConnected(peerConnection)) {
+                                setRemoteVoiceConnectedUi();
+                            } else {
+                                document.getElementById('call-status-label').innerText = 'Menyambungkan Jalur Suara...';
+                                document.getElementById('call-audio-hint').innerText = 'Menunggu koneksi audio dua arah...';
+                                document.getElementById('call-timer').innerText = 'Menyiapkan saluran audio...';
+                            }
                         } catch (e) { console.error("Set Remote Answer Error:", e); }
                     } else {
                         await ingestRemoteCallIceCandidates(peerConnection, call, 'caller', activeCallSessionId || callSessId);
@@ -15280,11 +15667,15 @@
                     rtdbMirrorCall({ ...callData, ...ansPayload, trxId: targetCallId }).catch(() => {});
                     cachedIncomingCallDataMap.delete(targetCallId);
                     document.getElementById('btn-answer-call').classList.add('hidden');
-                    attachAndPlayRemoteAudio(null, false);
-                    document.getElementById('call-status-label').innerText = 'Terhubung (Suara Aktif)';
-                    document.getElementById('call-audio-hint').innerText = 'Mikrofon aktif • Bicara langsung sekarang';
                     document.getElementById('in-call-controls').classList.remove('hidden');
-                    startCallDurationTimer();
+                    attachAndPlayRemoteAudio(null, false);
+                    updateVoiceCallDebugUi(peerConnection);
+                    if (isPeerMediaConnected(peerConnection)) {
+                        setRemoteVoiceConnectedUi();
+                    } else {
+                        document.getElementById('call-status-label').innerText = 'Menyambungkan Jalur Suara...';
+                        document.getElementById('call-audio-hint').innerText = 'Menunggu koneksi audio dua arah...';
+                    }
                 } catch (err) {
                     console.error("Answer Call Error:", err);
                     setCallLifecycleState(targetCallId, 'ended', Date.now(), activeCallSessionId || '');
@@ -19419,6 +19810,11 @@
             schedulePostStartFcmSync();
             startPublicFoodConfigListener();
             saveSessionState();
+            setTimeout(() => {
+                if (!isLoggingOut && appState.role === 'merchant') {
+                    void ensureActiveOrderRecovered('', 'dashboard');
+                }
+            }, 300);
 
             if (appState.userData?.id) {
                 const pendingPref = getLocalMerchantOnlinePref(appState.userData.id);

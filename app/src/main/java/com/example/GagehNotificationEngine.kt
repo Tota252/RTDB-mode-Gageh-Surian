@@ -86,6 +86,8 @@ object GagehNotificationEngine {
     const val EXTRA_NOTIF_BODY = "extra_notif_body"
     const val EXTRA_NOTIF_TRX_ID = "extra_notif_trx_id"
     const val EXTRA_NOTIF_PAYLOAD = "extra_notif_payload"
+    const val EXTRA_PENDING_ORDER_ID = "pending_order_id"
+    const val EXTRA_PENDING_ACTION = "pending_action"
 
     const val ACTION_POLL_ALARM = "com.example.ACTION_BACKGROUND_POLL_ALARM"
     const val ACTION_REVIVE_MONITOR = "com.example.ACTION_REVIVE_MONITOR"
@@ -309,6 +311,7 @@ object GagehNotificationEngine {
         )
 
         val nonDismissibleOrder = isNonDismissibleOrderNotification(cleanTag, type)
+        val isDriverIncomingOrder = isDriverIncomingOrderNotification(cleanTag, type)
         val isCallNotif = isIncomingCallTag(cleanTag, payloadJson, type)
         val stickyAlert = nonDismissibleOrder || isCallNotif
         val longRing = isLongRingNotification(cleanTag, type)
@@ -340,6 +343,26 @@ object GagehNotificationEngine {
                     setFullScreenIntent(pendingIntent, true)
                 }
             }
+
+        if (isDriverIncomingOrder && trxId.isNotBlank()) {
+            val acceptPendingIntent = createLaunchPendingIntent(
+                context = appCtx,
+                requestCode = notifId xor 0x4A2B,
+                tag = cleanTag,
+                title = title,
+                body = body,
+                trxId = trxId,
+                payloadJson = payloadJson,
+                pendingAction = "accept"
+            )
+            builder.addAction(
+                NotificationCompat.Action.Builder(
+                    R.drawable.ic_notif_gageh,
+                    "Terima",
+                    acceptPendingIntent
+                ).build()
+            )
+        }
 
         if (longRing && !stickyAlert) {
             val stopIntent = Intent(appCtx, GagehStopRingingReceiver::class.java)
@@ -1157,7 +1180,7 @@ object GagehNotificationEngine {
         }
     }
 
-    fun stopRinging(context: Context? = null) {
+    fun stopRinging(context: Context? = null, abandonFocus: Boolean = true) {
         lastStopRingingMs = System.currentTimeMillis()
         activeRingKind = ""
         activeRingTrxId = ""
@@ -1173,8 +1196,12 @@ object GagehNotificationEngine {
             releaseRingPlayerInternal()
             appCtx?.let {
                 stopVibration(it)
-                val am = it.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                abandonRingAudioFocus(am)
+                if (abandonFocus) {
+                    val am = it.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    abandonRingAudioFocus(am)
+                } else {
+                    ringAudioFocusRequest = null
+                }
             }
         }
     }
@@ -1275,17 +1302,23 @@ object GagehNotificationEngine {
     private fun rawSoundUri(context: Context, resId: Int): Uri =
         Uri.parse("android.resource://${context.packageName}/$resId")
 
-    private fun isNonDismissibleOrderNotification(tag: String, notifType: String = ""): Boolean {
+    private fun isDriverIncomingOrderNotification(tag: String, notifType: String = ""): Boolean {
         val lower = tag.trim().lowercase()
         val typeLower = notifType.trim().lowercase()
         return typeLower == "order_new" ||
             typeLower == "order_incoming" ||
             typeLower == "incoming_order" ||
             typeLower == "food_incoming" ||
+            lower.startsWith("inc-") ||
+            lower.startsWith("fcm-inc-")
+    }
+
+    private fun isNonDismissibleOrderNotification(tag: String, notifType: String = ""): Boolean {
+        val lower = tag.trim().lowercase()
+        val typeLower = notifType.trim().lowercase()
+        return isDriverIncomingOrderNotification(tag, notifType) ||
             typeLower == "food_merchant_order" ||
             typeLower == "merchant_order" ||
-            lower.startsWith("inc-") ||
-            lower.startsWith("fcm-inc-") ||
             lower.startsWith("merch-order-") ||
             lower.startsWith("fcm-merch-order-")
     }
@@ -1360,15 +1393,20 @@ object GagehNotificationEngine {
         title: String,
         body: String,
         trxId: String,
-        payloadJson: String
+        payloadJson: String,
+        pendingAction: String = "open"
     ): PendingIntent {
         val launchIntent = Intent(context, MainActivity::class.java).apply {
-            action = "com.example.ACTION_OPEN_NOTIF_${tag.ifBlank { requestCode.toString() }}"
+            action = "com.example.ACTION_OPEN_NOTIF_${pendingAction}_${tag.ifBlank { requestCode.toString() }}"
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_NOTIF_TAG, tag)
             putExtra(EXTRA_NOTIF_TITLE, title)
             putExtra(EXTRA_NOTIF_BODY, body)
             putExtra(EXTRA_NOTIF_TRX_ID, trxId)
+            if (trxId.isNotBlank()) {
+                putExtra(EXTRA_PENDING_ORDER_ID, trxId)
+                putExtra(EXTRA_PENDING_ACTION, pendingAction)
+            }
             if (payloadJson.isNotBlank()) {
                 putExtra(EXTRA_NOTIF_PAYLOAD, payloadJson)
             }

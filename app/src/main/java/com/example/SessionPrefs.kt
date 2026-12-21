@@ -85,6 +85,9 @@ object SessionPrefs {
     private const val KEY_SB_EMAIL = "sb_email"
     private const val KEY_SB_DISPLAY_NAME = "sb_display_name"
     private const val KEY_SB_PHOTO_URL = "sb_photo_url"
+    private const val KEY_PENDING_ORDER_ID = "pending_order_open_id"
+    private const val KEY_PENDING_ORDER_ACTION = "pending_order_open_action"
+    private const val KEY_PENDING_ORDER_SAVED_AT = "pending_order_open_at_ms"
     private const val MAX_SEEN_KEYS = 400
 
     private const val KEY_DIAG_BG_WAKE_AT = "diag_bg_wake_at"
@@ -528,5 +531,45 @@ object SessionPrefs {
             lastTokenSyncStatus = d.getString(KEY_DIAG_TOKEN_SYNC, "") ?: "",
             lastTokenError = d.getString(KEY_DIAG_TOKEN_ERR, "") ?: ""
         )
+    }
+
+    @SuppressLint("ApplySharedPref")
+    fun savePendingOrderOpen(context: Context, orderId: String, action: String = "open") {
+        val cleanId = orderId.trim()
+        if (cleanId.isBlank()) return
+        val cleanAction = action.trim().ifBlank { "open" }
+        prefs(context).edit()
+            .putString(KEY_PENDING_ORDER_ID, cleanId)
+            .putString(KEY_PENDING_ORDER_ACTION, cleanAction)
+            .putLong(KEY_PENDING_ORDER_SAVED_AT, System.currentTimeMillis())
+            .commit()
+    }
+
+    fun getPendingOrderOpen(context: Context): Pair<String, String> {
+        val p = prefs(context)
+        val id = p.getString(KEY_PENDING_ORDER_ID, "")?.trim().orEmpty()
+        if (id.isBlank()) return "" to ""
+        val savedAt = p.getLong(KEY_PENDING_ORDER_SAVED_AT, 0L)
+        if (savedAt > 0L && (System.currentTimeMillis() - savedAt) > 6 * 60 * 60 * 1000L) {
+            clearPendingOrderOpen(context, "")
+            return "" to ""
+        }
+        val action = p.getString(KEY_PENDING_ORDER_ACTION, "open")?.trim().orEmpty().ifBlank { "open" }
+        return id to action
+    }
+
+    @SuppressLint("ApplySharedPref")
+    fun clearPendingOrderOpen(context: Context, orderId: String = "") {
+        val cleanTarget = orderId.trim()
+        val p = prefs(context)
+        if (cleanTarget.isNotBlank()) {
+            val current = p.getString(KEY_PENDING_ORDER_ID, "")?.trim().orEmpty()
+            if (current.isNotBlank() && current != cleanTarget) return
+        }
+        p.edit()
+            .remove(KEY_PENDING_ORDER_ID)
+            .remove(KEY_PENDING_ORDER_ACTION)
+            .remove(KEY_PENDING_ORDER_SAVED_AT)
+            .commit()
     }
 }

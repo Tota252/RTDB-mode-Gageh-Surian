@@ -231,6 +231,7 @@ class MainActivity : ComponentActivity() {
             onWebAppReady = {
                 isWebAppReady = true
                 dispatchPendingNotifClick()
+                dispatchPendingOrderOpen()
                 dispatchPendingDeepLink()
             },
             onStartGoogleSignIn = {
@@ -370,6 +371,7 @@ class MainActivity : ComponentActivity() {
         captureDeepLinkIntent(intent)
         if (isWebAppReady) {
             dispatchPendingNotifClick()
+            dispatchPendingOrderOpen()
             dispatchPendingDeepLink()
         }
     }
@@ -406,6 +408,7 @@ class MainActivity : ComponentActivity() {
             false
         }
         if (!reloadedOta && isWebAppReady) {
+            dispatchPendingOrderOpen()
             dispatchPendingDeepLink()
         }
         if (!reloadedOta && isWebAppReady && wasStoppedInBackground) {
@@ -435,7 +438,7 @@ class MainActivity : ComponentActivity() {
                 null
             )
         }
-        if (!viewModel.uiState.value.isInVoiceCall && !isGoogleSignInInProgress) {
+        if (!viewModel.uiState.value.isInVoiceCall && !webAppBridge.isCallAudioActiveNow() && !isGoogleSignInInProgress) {
             runCatching { webView?.onPause() }
         }
         runCatching {
@@ -491,18 +494,61 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun captureNotificationIntent(intent: Intent?) {
+        val rawPendingOrderId = intent?.getStringExtra(GagehNotificationEngine.EXTRA_PENDING_ORDER_ID)?.trim().orEmpty()
+        val rawPendingAction = intent?.getStringExtra(GagehNotificationEngine.EXTRA_PENDING_ACTION)?.trim().orEmpty()
         val tag = intent?.getStringExtra(GagehNotificationEngine.EXTRA_NOTIF_TAG)?.trim().orEmpty()
-        if (tag.isBlank() || tag == "bg-monitor") return
+        if (tag.isBlank() || tag == "bg-monitor") {
+            if (rawPendingOrderId.isNotBlank()) {
+                SessionPrefs.savePendingOrderOpen(this, rawPendingOrderId, rawPendingAction.ifBlank { "open" })
+                intent?.removeExtra(GagehNotificationEngine.EXTRA_PENDING_ORDER_ID)
+                intent?.removeExtra(GagehNotificationEngine.EXTRA_PENDING_ACTION)
+            }
+            return
+        }
         val title = intent?.getStringExtra(GagehNotificationEngine.EXTRA_NOTIF_TITLE).orEmpty()
         val body = intent?.getStringExtra(GagehNotificationEngine.EXTRA_NOTIF_BODY).orEmpty()
         val trxId = intent?.getStringExtra(GagehNotificationEngine.EXTRA_NOTIF_TRX_ID).orEmpty()
         val payloadJson = intent?.getStringExtra(GagehNotificationEngine.EXTRA_NOTIF_PAYLOAD).orEmpty()
         lastCapturedNotifTag = tag
+
+        val lowerTag = tag.lowercase()
+        val isOrderNotif = lowerTag.startsWith("inc-") ||
+            lowerTag.startsWith("fcm-inc-") ||
+            lowerTag.startsWith("fcm-order-") ||
+            lowerTag.startsWith("pax-status-") ||
+            lowerTag.startsWith("merch-order-") ||
+            lowerTag.startsWith("fcm-merch-order-") ||
+            lowerTag.startsWith("food-") ||
+            lowerTag.startsWith("chat-") ||
+            lowerTag.startsWith("fcm-chat-")
+        val resolvedPendingOrderId = rawPendingOrderId.ifBlank {
+            if (isOrderNotif) trxId.trim() else ""
+        }
+        if (resolvedPendingOrderId.isNotBlank()) {
+            SessionPrefs.savePendingOrderOpen(this, resolvedPendingOrderId, rawPendingAction.ifBlank { "open" })
+        }
+
         // Stop sound once the user taps/opens the notification ("sudah dilihat")
         GagehNotificationEngine.stopRinging(this)
-        pendingNotifClick = PendingNotifClick(tag, title, body, trxId, payloadJson)
+        if (!rawPendingAction.equals("accept", ignoreCase = true)) {
+            pendingNotifClick = PendingNotifClick(tag, title, body, trxId, payloadJson)
+        } else {
+            pendingNotifClick = null
+        }
         intent?.removeExtra(GagehNotificationEngine.EXTRA_NOTIF_TAG)
         intent?.removeExtra(GagehNotificationEngine.EXTRA_NOTIF_PAYLOAD)
+        intent?.removeExtra(GagehNotificationEngine.EXTRA_PENDING_ORDER_ID)
+        intent?.removeExtra(GagehNotificationEngine.EXTRA_PENDING_ACTION)
+    }
+
+    private fun dispatchPendingOrderOpen(): Boolean {
+        val (orderId, action) = SessionPrefs.getPendingOrderOpen(this)
+        if (orderId.isBlank()) return false
+        evaluateJs(
+            "if (typeof window.handleNativeOrderOpen === 'function') { " +
+                "window.handleNativeOrderOpen(${JSONObject.quote(orderId)}, ${JSONObject.quote(action)}); }"
+        )
+        return true
     }
 
     private fun dispatchPendingNotifClick(): Boolean {
@@ -675,16 +721,8 @@ class MainActivity : ComponentActivity() {
             val webReq = pendingWebPermissionRequest
             pendingWebPermissionRequest = null
             if (webReq != null) {
-                if (granted) {
-                    val allowed = webReq.resources.filter {
-                        it == PermissionRequest.RESOURCE_AUDIO_CAPTURE ||
-                            it == PermissionRequest.RESOURCE_VIDEO_CAPTURE
-                    }.toTypedArray()
-                    if (allowed.isNotEmpty()) {
-                        webReq.grant(allowed)
-                    } else {
-                        webReq.deny()
-                    }
+                if (granted && webReq.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+                    webReq.grant(webReq.resources)
                 } else {
                     webReq.deny()
                 }
@@ -1006,6 +1044,7 @@ class MainActivity : ComponentActivity() {
                     super.onPageFinished(view, url)
                     viewModel.setPageLoading(false)
                     notifyWebPermissionStateChanged()
+                    dispatchPendingOrderOpen()
                 }
             }
 
@@ -1025,7 +1064,7 @@ class MainActivity : ComponentActivity() {
                         ) == PackageManager.PERMISSION_GRANTED
 
                         if (hasMic) {
-                            request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                            request.grant(request.resources)
                         } else {
                             pendingWebPermissionRequest?.deny()
                             pendingWebPermissionRequest = request

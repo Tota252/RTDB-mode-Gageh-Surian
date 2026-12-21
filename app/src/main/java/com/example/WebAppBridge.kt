@@ -654,6 +654,8 @@ class WebAppBridge(
         }
     }
 
+    fun isCallAudioActiveNow(): Boolean = isCallAudioActive
+
     @JavascriptInterface
     fun setCallAudioMode(inCall: Boolean, speakerOn: Boolean) {
         isCallAudioActive = inCall
@@ -662,7 +664,7 @@ class WebAppBridge(
             val am = audioManager ?: return@post
             try {
                 if (inCall) {
-                    GagehNotificationEngine.stopRinging(context)
+                    GagehNotificationEngine.stopRinging(context, abandonFocus = false)
                     runCatching { am.isMicrophoneMute = false }
                     runCatching {
                         val curVol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
@@ -782,6 +784,20 @@ class WebAppBridge(
     @JavascriptInterface
     fun clearIncomingOrderNotifications() {
         GagehNotificationEngine.clearIncomingOrderNotifications(context)
+    }
+
+    @JavascriptInterface
+    fun getPendingOrderOpenJson(): String {
+        val (orderId, action) = SessionPrefs.getPendingOrderOpen(context)
+        return JSONObject().apply {
+            put("orderId", orderId)
+            put("action", action)
+        }.toString()
+    }
+
+    @JavascriptInterface
+    fun clearPendingOrderOpen(orderId: String = "") {
+        SessionPrefs.clearPendingOrderOpen(context, orderId)
     }
 
     fun releaseAudioState() {
