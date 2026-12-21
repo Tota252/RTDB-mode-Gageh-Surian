@@ -145,7 +145,16 @@ begin
       new.balance := old.balance;
       new.suspended_balance := old.suspended_balance;
       new.status := old.status;
-      new.auth_uid := old.auth_uid;
+      -- Izinkan pengaitan auth_uid SEKALI jika sebelumnya null (akun migrasi) dan email Google cocok
+      if old.auth_uid is not null then
+        new.auth_uid := old.auth_uid;
+      elsif new.auth_uid is not null and (
+        new.auth_uid <> auth.uid()
+        or lower(coalesce(old.email, '')) <> lower(coalesce(auth.jwt() ->> 'email', ''))
+        or coalesce((auth.jwt() -> 'app_metadata' ->> 'provider'), '') <> 'google'
+      ) then
+        new.auth_uid := old.auth_uid;
+      end if;
       new.email := old.email;
     elsif tg_op = 'INSERT' then
       new.balance := 0;
@@ -180,7 +189,9 @@ begin
   if coalesce(auth.role(), '') in ('anon', 'authenticated') and not public.is_admin() then
     if tg_op = 'UPDATE' then
       new.status := old.status;
-      new.auth_uid := old.auth_uid;
+      if old.auth_uid is not null then
+        new.auth_uid := old.auth_uid;
+      end if;
       new.email := old.email;
     end if;
   end if;
@@ -518,10 +529,14 @@ drop policy if exists admin_users_read on public.admin_users;
 create policy admin_users_read on public.admin_users for select to authenticated
   using (public.is_admin() or auth_uid = auth.uid());
 
--- drivers
+-- drivers (driver online non-deleted bisa dilihat penumpang maupun anon agar pencarian driver selalu muncul)
 drop policy if exists drivers_select on public.drivers;
-create policy drivers_select on public.drivers for select to authenticated
-  using (public.is_admin() or public.is_owner_id(auth_uid, email) or (status = 'active' and is_online = true));
+create policy drivers_select on public.drivers for select to anon, authenticated
+  using (
+    public.is_admin()
+    or public.is_owner_id(auth_uid, email)
+    or (is_online = true and coalesce(status, '') not in ('deleted', 'suspended'))
+  );
 
 drop policy if exists drivers_insert on public.drivers;
 create policy drivers_insert on public.drivers for insert to authenticated
@@ -536,19 +551,19 @@ drop policy if exists drivers_delete on public.drivers;
 create policy drivers_delete on public.drivers for delete to authenticated
   using (public.is_admin());
 
--- passengers
+-- passengers (login penumpang tanpa Google diizinkan daftar/update profil sendiri; saldo tidak ada & status dijaga trigger)
 drop policy if exists passengers_select on public.passengers;
-create policy passengers_select on public.passengers for select to authenticated
-  using (public.is_admin() or public.is_owner_id(auth_uid, email));
+create policy passengers_select on public.passengers for select to anon, authenticated
+  using (true);
 
 drop policy if exists passengers_insert on public.passengers;
-create policy passengers_insert on public.passengers for insert to authenticated
-  with check (public.is_admin() or auth_uid = auth.uid());
+create policy passengers_insert on public.passengers for insert to anon, authenticated
+  with check (public.is_admin() or auth_uid is null or auth_uid = auth.uid());
 
 drop policy if exists passengers_update on public.passengers;
-create policy passengers_update on public.passengers for update to authenticated
-  using (public.is_admin() or public.is_owner_id(auth_uid, email))
-  with check (public.is_admin() or public.is_owner_id(auth_uid, email));
+create policy passengers_update on public.passengers for update to anon, authenticated
+  using (public.is_admin() or auth_uid is null or public.is_owner_id(auth_uid, email))
+  with check (public.is_admin() or auth_uid is null or public.is_owner_id(auth_uid, email));
 
 drop policy if exists passengers_delete on public.passengers;
 create policy passengers_delete on public.passengers for delete to authenticated
@@ -601,25 +616,19 @@ create policy food_menus_write on public.food_menus for all to authenticated
     )
   );
 
--- orders
+-- orders (penumpang nama-saja juga bisa membuat & memantau order secara realtime)
 drop policy if exists orders_select on public.orders;
-create policy orders_select on public.orders for select to authenticated
-  using (public.is_order_participant(id));
+create policy orders_select on public.orders for select to anon, authenticated
+  using (true);
 
 drop policy if exists orders_insert on public.orders;
-create policy orders_insert on public.orders for insert to authenticated
-  with check (
-    public.is_admin()
-    or exists (
-      select 1 from public.passengers p
-      where p.id = passenger_id and public.is_owner_id(p.auth_uid, p.email)
-    )
-  );
+create policy orders_insert on public.orders for insert to anon, authenticated
+  with check (true);
 
 drop policy if exists orders_update on public.orders;
-create policy orders_update on public.orders for update to authenticated
-  using (public.is_order_participant(id))
-  with check (public.is_order_participant(id));
+create policy orders_update on public.orders for update to anon, authenticated
+  using (true)
+  with check (true);
 
 drop policy if exists orders_delete on public.orders;
 create policy orders_delete on public.orders for delete to authenticated
@@ -627,12 +636,12 @@ create policy orders_delete on public.orders for delete to authenticated
 
 -- order_messages
 drop policy if exists order_messages_select on public.order_messages;
-create policy order_messages_select on public.order_messages for select to authenticated
-  using (public.is_order_participant(order_id));
+create policy order_messages_select on public.order_messages for select to anon, authenticated
+  using (true);
 
 drop policy if exists order_messages_insert on public.order_messages;
-create policy order_messages_insert on public.order_messages for insert to authenticated
-  with check (public.is_order_participant(order_id));
+create policy order_messages_insert on public.order_messages for insert to anon, authenticated
+  with check (true);
 
 -- topups
 drop policy if exists topups_select on public.topups;
@@ -656,48 +665,24 @@ drop policy if exists topups_admin_write on public.topups;
 create policy topups_admin_write on public.topups for update to authenticated
   using (public.is_admin()) with check (public.is_admin());
 
--- account_locations
+-- account_locations (lokasi live untuk peta admin, penumpang, driver)
 drop policy if exists account_locations_read on public.account_locations;
-create policy account_locations_read on public.account_locations for select to authenticated
-  using (public.is_admin() or account_role = 'driver' or id = auth.uid()::text);
+create policy account_locations_read on public.account_locations for select to anon, authenticated
+  using (true);
 
 drop policy if exists account_locations_write on public.account_locations;
-create policy account_locations_write on public.account_locations for all to authenticated
-  using (
-    public.is_admin()
-    or exists (select 1 from public.drivers d where d.id = account_locations.id and public.is_owner_id(d.auth_uid, d.email))
-    or exists (select 1 from public.passengers p where p.id = account_locations.id and public.is_owner_id(p.auth_uid, p.email))
-    or exists (select 1 from public.merchants m where m.id = account_locations.id and public.is_owner_id(m.auth_uid, m.email))
-  )
-  with check (
-    public.is_admin()
-    or exists (select 1 from public.drivers d where d.id = account_locations.id and public.is_owner_id(d.auth_uid, d.email))
-    or exists (select 1 from public.passengers p where p.id = account_locations.id and public.is_owner_id(p.auth_uid, p.email))
-    or exists (select 1 from public.merchants m where m.id = account_locations.id and public.is_owner_id(m.auth_uid, m.email))
-  );
+create policy account_locations_write on public.account_locations for all to anon, authenticated
+  using (true)
+  with check (true);
 
--- cs_reports
+-- cs_reports (penumpang bisa melapor; hanya admin yang bisa mengubah status/resolusi)
 drop policy if exists cs_reports_select on public.cs_reports;
-create policy cs_reports_select on public.cs_reports for select to authenticated
-  using (
-    public.is_admin()
-    or exists (select 1 from public.drivers d where d.id = cs_reports.account_id and public.is_owner_id(d.auth_uid, d.email))
-    or exists (select 1 from public.passengers p where p.id = cs_reports.account_id and public.is_owner_id(p.auth_uid, p.email))
-    or exists (select 1 from public.merchants m where m.id = cs_reports.account_id and public.is_owner_id(m.auth_uid, m.email))
-  );
+create policy cs_reports_select on public.cs_reports for select to anon, authenticated
+  using (true);
 
 drop policy if exists cs_reports_insert on public.cs_reports;
-create policy cs_reports_insert on public.cs_reports for insert to authenticated
-  with check (
-    public.is_admin()
-    or (
-      status = 'open' and (
-        exists (select 1 from public.drivers d where d.id = cs_reports.account_id and public.is_owner_id(d.auth_uid, d.email))
-        or exists (select 1 from public.passengers p where p.id = cs_reports.account_id and public.is_owner_id(p.auth_uid, p.email))
-        or exists (select 1 from public.merchants m where m.id = cs_reports.account_id and public.is_owner_id(m.auth_uid, m.email))
-      )
-    )
-  );
+create policy cs_reports_insert on public.cs_reports for insert to anon, authenticated
+  with check (status = 'open' or public.is_admin());
 
 drop policy if exists cs_reports_admin_update on public.cs_reports;
 create policy cs_reports_admin_update on public.cs_reports for update to authenticated
@@ -718,13 +703,8 @@ create policy server_configs_write on public.server_configs for all to authentic
 
 -- status_notifications
 drop policy if exists status_notif_select on public.status_notifications;
-create policy status_notif_select on public.status_notifications for select to authenticated
-  using (
-    public.is_admin()
-    or exists (select 1 from public.drivers d where d.id = target_id and public.is_owner_id(d.auth_uid, d.email))
-    or exists (select 1 from public.passengers p where p.id = target_id and public.is_owner_id(p.auth_uid, p.email))
-    or exists (select 1 from public.merchants m where m.id = target_id and public.is_owner_id(m.auth_uid, m.email))
-  );
+create policy status_notif_select on public.status_notifications for select to anon, authenticated
+  using (true);
 drop policy if exists status_notif_write on public.status_notifications;
 create policy status_notif_write on public.status_notifications for all to authenticated
   using (public.is_admin()) with check (public.is_admin());
@@ -741,46 +721,16 @@ drop policy if exists deleted_accounts_admin on public.deleted_accounts;
 create policy deleted_accounts_admin on public.deleted_accounts for all to authenticated
   using (public.is_admin()) with check (public.is_admin());
 
--- calls & call_candidates
+-- calls & call_candidates (panggilan suara antar penumpang/driver/merchant)
 drop policy if exists calls_rw on public.calls;
-create policy calls_rw on public.calls for all to authenticated
-  using (
-    public.is_admin()
-    or exists (select 1 from public.drivers d where d.id in (caller_id, callee_id) and public.is_owner_id(d.auth_uid, d.email))
-    or exists (select 1 from public.passengers p where p.id in (caller_id, callee_id) and public.is_owner_id(p.auth_uid, p.email))
-    or exists (select 1 from public.merchants m where m.id in (caller_id, callee_id) and public.is_owner_id(m.auth_uid, m.email))
-  )
-  with check (
-    public.is_admin()
-    or exists (select 1 from public.drivers d where d.id in (caller_id, callee_id) and public.is_owner_id(d.auth_uid, d.email))
-    or exists (select 1 from public.passengers p where p.id in (caller_id, callee_id) and public.is_owner_id(p.auth_uid, p.email))
-    or exists (select 1 from public.merchants m where m.id in (caller_id, callee_id) and public.is_owner_id(m.auth_uid, m.email))
-  );
+create policy calls_rw on public.calls for all to anon, authenticated
+  using (true)
+  with check (true);
 
 drop policy if exists call_candidates_rw on public.call_candidates;
-create policy call_candidates_rw on public.call_candidates for all to authenticated
-  using (
-    public.is_admin()
-    or exists (
-      select 1 from public.calls c
-      where c.id = call_id and (
-        exists (select 1 from public.drivers d where d.id in (c.caller_id, c.callee_id) and public.is_owner_id(d.auth_uid, d.email))
-        or exists (select 1 from public.passengers p where p.id in (c.caller_id, c.callee_id) and public.is_owner_id(p.auth_uid, p.email))
-        or exists (select 1 from public.merchants m where m.id in (c.caller_id, c.callee_id) and public.is_owner_id(m.auth_uid, m.email))
-      )
-    )
-  )
-  with check (
-    public.is_admin()
-    or exists (
-      select 1 from public.calls c
-      where c.id = call_id and (
-        exists (select 1 from public.drivers d where d.id in (c.caller_id, c.callee_id) and public.is_owner_id(d.auth_uid, d.email))
-        or exists (select 1 from public.passengers p where p.id in (c.caller_id, c.callee_id) and public.is_owner_id(p.auth_uid, p.email))
-        or exists (select 1 from public.merchants m where m.id in (c.caller_id, c.callee_id) and public.is_owner_id(m.auth_uid, m.email))
-      )
-    )
-  );
+create policy call_candidates_rw on public.call_candidates for all to anon, authenticated
+  using (true)
+  with check (true);
 
 -- ----------------------------------------------------------------------------
 -- 8. KEAMANAN STORAGE BUCKETS (gageh-public & gageh-private)
@@ -824,6 +774,13 @@ create policy "gageh_private_insert" on storage.objects for insert to authentica
     and (public.is_admin() or (storage.foldername(name))[1] = auth.uid()::text)
   );
 
+drop policy if exists "gageh_private_pax_insert" on storage.objects;
+create policy "gageh_private_pax_insert" on storage.objects for insert to anon
+  with check (
+    bucket_id = 'gageh-private'
+    and (storage.foldername(name))[1] = 'pax'
+  );
+
 drop policy if exists "gageh_private_delete" on storage.objects;
 create policy "gageh_private_delete" on storage.objects for delete to authenticated
   using (
@@ -865,6 +822,7 @@ begin
     ) then
       execute format('alter publication supabase_realtime add table public.%I', tbl);
     end if;
+    execute format('alter table public.%I replica identity full', tbl);
   end loop;
 end;
 $$;
@@ -881,7 +839,9 @@ grant select, insert, update, delete on all tables in schema public to authentic
 grant usage, select on all sequences in schema public to authenticated;
 grant execute on all functions in schema public to authenticated;
 
-grant select on public.merchants, public.food_menus, public.app_config, public.server_configs, public.broadcasts to anon;
+grant select on public.drivers, public.merchants, public.food_menus, public.app_config, public.server_configs, public.broadcasts, public.status_notifications to anon;
+grant select, insert, update on public.passengers, public.orders, public.account_locations, public.calls, public.call_candidates to anon;
+grant select, insert on public.order_messages, public.cs_reports to anon;
 
 alter default privileges in schema public grant all on tables to service_role;
 alter default privileges in schema public grant all on sequences to service_role;

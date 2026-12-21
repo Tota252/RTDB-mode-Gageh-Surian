@@ -163,15 +163,21 @@
     return null;
   }
 
+  function isJwtToken(tok) {
+    return typeof tok === 'string' && tok.split('.').length === 3;
+  }
+
   function persistSession(sess) {
+    const prevUid = memorySession?.userId || '';
     memorySession = sess ? normalizeSession(sess) : null;
+    const nextUid = memorySession?.userId || '';
     if (!memorySession) {
       safeSetStorage(STORAGE_SESSION_KEY, '');
       if (hasNativeBridge() && typeof global.AndroidBridge.clearSupabaseSession === 'function') {
         try { global.AndroidBridge.clearSupabaseSession(); } catch (_) {}
       }
       emitAuthState();
-      pushRealtimeAccessToken('');
+      if (prevUid) reconnectRealtimeForAuthChange();
       return null;
     }
     const json = JSON.stringify(memorySession);
@@ -180,7 +186,8 @@
       try { global.AndroidBridge.saveSupabaseSessionJson(json); } catch (_) {}
     }
     emitAuthState();
-    pushRealtimeAccessToken(memorySession.accessToken);
+    if (prevUid !== nextUid) reconnectRealtimeForAuthChange();
+    else pushRealtimeAccessToken(memorySession.accessToken);
     return memorySession;
   }
 
@@ -505,8 +512,8 @@
     if (typeof obj === 'string') {
       if (obj.startsWith('data:image/')) {
         const sess = loadSession();
-        const folder = sess?.userId || 'anon';
         const sensitive = PRIVATE_FIELD_RE.test(prefix) || table === 'topups' || table === 'order_messages' || (table === 'orders' && /proof|bukti/i.test(prefix));
+        const folder = sess?.userId || (sensitive ? 'pax' : 'anon');
         const bucket = sensitive ? PRIVATE_BUCKET : PUBLIC_BUCKET;
         const cleanField = sanitizeStorageSegment(prefix || 'img');
         const path = `${folder}/${sanitizeStorageSegment(table)}/${sanitizeStorageSegment(docId)}/${cleanField}_${Date.now()}`;
@@ -1088,10 +1095,40 @@
     return out;
   }
 
+  const TABLE_ORDER_COL = {
+    drivers: 'updated_at',
+    passengers: 'updated_at',
+    merchants: 'updated_at',
+    food_menus: 'updated_at',
+    orders: 'updated_at',
+    topups: 'updated_at',
+    account_locations: 'updated_at',
+    cs_reports: 'updated_at',
+    app_config: 'updated_at',
+    server_configs: 'updated_at',
+    calls: 'updated_at',
+    status_notifications: 'created_at',
+    broadcasts: 'created_at',
+    order_messages: 'created_at',
+    call_candidates: 'created_at',
+    deleted_accounts: 'deleted_at',
+    admin_users: 'created_at',
+  };
+
+  function defaultOrderParam(table) {
+    const col = TABLE_ORDER_COL[table];
+    return col ? `order=${col}.desc` : '';
+  }
+
   async function selectRaw(table, queryStr = '', timeoutMs = 9000) {
     if (!KNOWN_TABLES.has(table)) return [];
-    const path = queryStr ? `${table}?${queryStr}` : `${table}?select=*`;
-    const rows = await restFetch(path, { method: 'GET' }, timeoutMs);
+    let qs = String(queryStr || '').trim();
+    if (!qs) qs = 'select=*';
+    if (!/(^|&)order=/.test(qs)) {
+      const ord = defaultOrderParam(table);
+      if (ord) qs += `&${ord}`;
+    }
+    const rows = await restFetch(`${table}?${qs}`, { method: 'GET' }, timeoutMs);
     return Array.isArray(rows) ? rows : [];
   }
 
@@ -1125,14 +1162,30 @@
     }
     const row = mapDocToRow(table, targetId, merged, { parentId });
     row.data = stripRawKeys(row.data);
-    await restFetch(`${table}?on_conflict=id`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Prefer': 'resolution=merge-duplicates,return=minimal',
-      },
-      body: JSON.stringify(row),
-    }, 12000);
+    try {
+      if (existing) {
+        await restFetch(`${table}?id=eq.${encodeURIComponent(targetId)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'Prefer': 'return=minimal',
+          },
+          body: JSON.stringify(row),
+        }, 12000);
+      } else {
+        await restFetch(`${table}?on_conflict=id`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Prefer': 'resolution=merge-duplicates,return=minimal',
+          },
+          body: JSON.stringify(row),
+        }, 12000);
+      }
+    } catch (err) {
+      console.error('[SupabaseCompat write error]', table, targetId, err?.httpStatus || '', err?.message || err);
+      throw err;
+    }
     return merged;
   }
 
@@ -1149,9 +1202,12 @@
   let realtimeHeartbeatTimer = null;
   let realtimeReconnectTimer = null;
   let realtimeRef = 1;
-  let realtimeBackoff = 1500;
+  let realtimeBackoff = 1000;
+  let realtimeConnected = false;
   const tableSubscribers = new Map(); // table -> Set<fn(eventType, newRow, oldRow)>
   const joinedTopics = new Set();
+  const ackedTopics = new Set();
+  const reconnectListeners = new Set();
 
   function nextRef() { return String(realtimeRef++); }
 
@@ -1161,12 +1217,38 @@
     }
   }
 
+  function isTableLive(table) {
+    return Boolean(
+      realtimeConnected &&
+      realtimeSocket &&
+      realtimeSocket.readyState === 1 &&
+      ackedTopics.has(`realtime:public:${table}`)
+    );
+  }
+
   function pushRealtimeAccessToken(tok) {
     const token = tok || loadSession()?.accessToken || '';
-    if (!token) return;
+    if (!isJwtToken(token)) return;
     joinedTopics.forEach((topic) => {
       sendWs({ topic, event: 'access_token', payload: { access_token: token }, ref: nextRef() });
     });
+  }
+
+  function reconnectRealtimeForAuthChange() {
+    if (realtimeSocket) {
+      try { realtimeSocket.close(); } catch (_) {}
+      realtimeSocket = null;
+    }
+    realtimeConnected = false;
+    joinedTopics.clear();
+    ackedTopics.clear();
+    if (tableSubscribers.size > 0) {
+      if (realtimeReconnectTimer) { clearTimeout(realtimeReconnectTimer); realtimeReconnectTimer = null; }
+      realtimeReconnectTimer = setTimeout(() => {
+        realtimeReconnectTimer = null;
+        ensureRealtimeConnected();
+      }, 120);
+    }
   }
 
   function joinTableTopic(table) {
@@ -1174,19 +1256,27 @@
     if (joinedTopics.has(topic)) return;
     if (!realtimeSocket || realtimeSocket.readyState !== 1) return;
     joinedTopics.add(topic);
-    const tok = loadSession()?.accessToken || getConfig().publishableKey;
+    const payload = {
+      config: {
+        broadcast: { ack: false, self: false },
+        presence: { key: '' },
+        postgres_changes: [{ event: '*', schema: 'public', table }],
+      },
+    };
+    const sessTok = loadSession()?.accessToken || '';
+    // IMPORTANT: Never send non-JWT sb_publishable_... key as access_token in phx_join
+    if (isJwtToken(sessTok)) payload.access_token = sessTok;
     sendWs({
       topic,
       event: 'phx_join',
-      payload: {
-        config: {
-          broadcast: { ack: false, self: false },
-          presence: { key: '' },
-          postgres_changes: [{ event: '*', schema: 'public', table }],
-        },
-        access_token: tok,
-      },
+      payload,
       ref: nextRef(),
+    });
+  }
+
+  function notifyReconnectCatchup() {
+    reconnectListeners.forEach((fn) => {
+      try { fn(); } catch (_) {}
     });
   }
 
@@ -1199,8 +1289,10 @@
       const ws = new WebSocket(wsUrl);
       realtimeSocket = ws;
       ws.onopen = () => {
-        realtimeBackoff = 1500;
+        realtimeConnected = true;
+        realtimeBackoff = 1000;
         joinedTopics.clear();
+        ackedTopics.clear();
         tableSubscribers.forEach((subs, tbl) => {
           if (subs.size > 0) joinTableTopic(tbl);
         });
@@ -1208,10 +1300,26 @@
         realtimeHeartbeatTimer = setInterval(() => {
           sendWs({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: nextRef() });
         }, 25000);
+        notifyReconnectCatchup();
       };
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
+          if (msg.event === 'phx_reply' && String(msg.topic || '').startsWith('realtime:public:')) {
+            if (msg.payload?.status === 'ok') {
+              ackedTopics.add(msg.topic);
+            } else if (msg.payload?.status === 'error') {
+              console.error('[SupabaseCompat Realtime join error]', msg.topic, msg.payload?.response || msg.payload);
+              ackedTopics.delete(msg.topic);
+              joinedTopics.delete(msg.topic);
+            }
+            return;
+          }
+          if ((msg.event === 'phx_error' || msg.event === 'phx_close') && String(msg.topic || '').startsWith('realtime:public:')) {
+            ackedTopics.delete(msg.topic);
+            joinedTopics.delete(msg.topic);
+            return;
+          }
           if (msg.event === 'postgres_changes' && msg.payload?.data) {
             const d = msg.payload.data;
             const table = d.table || String(msg.topic || '').replace('realtime:public:', '');
@@ -1230,17 +1338,41 @@
       ws.onclose = () => {
         if (realtimeHeartbeatTimer) { clearInterval(realtimeHeartbeatTimer); realtimeHeartbeatTimer = null; }
         realtimeSocket = null;
+        realtimeConnected = false;
         joinedTopics.clear();
+        ackedTopics.clear();
         if (tableSubscribers.size > 0 && !realtimeReconnectTimer) {
           realtimeReconnectTimer = setTimeout(() => {
             realtimeReconnectTimer = null;
-            realtimeBackoff = Math.min(20000, realtimeBackoff * 1.6);
+            realtimeBackoff = Math.min(12000, Math.round(realtimeBackoff * 1.5));
             ensureRealtimeConnected();
           }, realtimeBackoff);
         }
       };
-      ws.onerror = () => {};
-    } catch (_) {}
+      ws.onerror = () => {
+        realtimeConnected = false;
+      };
+    } catch (_) {
+      realtimeConnected = false;
+    }
+  }
+
+  if (typeof global.addEventListener === 'function') {
+    global.addEventListener('online', () => {
+      if (tableSubscribers.size > 0) {
+        realtimeBackoff = 1000;
+        ensureRealtimeConnected();
+        notifyReconnectCatchup();
+      }
+    });
+  }
+  if (typeof global.document !== 'undefined' && typeof global.document.addEventListener === 'function') {
+    global.document.addEventListener('visibilitychange', () => {
+      if (global.document.visibilityState === 'visible' && tableSubscribers.size > 0) {
+        ensureRealtimeConnected();
+        notifyReconnectCatchup();
+      }
+    });
   }
 
   function subscribeTable(table, cb) {
@@ -1258,6 +1390,7 @@
           tableSubscribers.delete(table);
           const topic = `realtime:public:${table}`;
           joinedTopics.delete(topic);
+          ackedTopics.delete(topic);
           sendWs({ topic, event: 'phx_leave', payload: {}, ref: nextRef() });
         }
       }
@@ -1378,8 +1511,17 @@
             push();
           }
         });
+        const onReconnect = () => { if (active) push(); };
+        reconnectListeners.add(onReconnect);
+        const fallbackTimer = setInterval(() => {
+          if (active && !isTableLive(info.table) && (typeof global.document === 'undefined' || global.document.visibilityState === 'visible')) {
+            push();
+          }
+        }, 5000);
         return () => {
           active = false;
+          clearInterval(fallbackTimer);
+          reconnectListeners.delete(onReconnect);
           unsubRt();
         };
       },
@@ -1446,10 +1588,23 @@
             if (pid && String(pid) !== String(info.parentId)) return;
           }
           if (debounceTimer) clearTimeout(debounceTimer);
-          debounceTimer = setTimeout(run, 180);
+          debounceTimer = setTimeout(run, 40);
         });
+        const onReconnect = () => {
+          if (!active) return;
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(run, 40);
+        };
+        reconnectListeners.add(onReconnect);
+        const fallbackTimer = setInterval(() => {
+          if (active && !isTableLive(info.table) && (typeof global.document === 'undefined' || global.document.visibilityState === 'visible')) {
+            run();
+          }
+        }, 5000);
         return () => {
           active = false;
+          clearInterval(fallbackTimer);
+          reconnectListeners.delete(onReconnect);
           if (debounceTimer) clearTimeout(debounceTimer);
           unsubRt();
         };

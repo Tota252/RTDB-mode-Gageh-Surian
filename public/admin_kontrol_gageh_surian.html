@@ -2382,7 +2382,7 @@ function DK(){try{const e=new URLSearchParams(window.location.search),t=e.get("t
     // Sub-second SSE listener on tiny rtdb_sync_ver (~100 B) with auto-reconnect & queued retry for weak internet
     try {
       if (window.SupabaseCompat && typeof window.SupabaseCompat.subscribeTable === 'function') {
-        const rtTables = ['drivers', 'merchants', 'passengers', 'food_menus', 'orders', 'topups', 'app_config', 'server_configs', 'cs_reports'];
+        const rtTables = ['drivers', 'merchants', 'passengers', 'food_menus', 'orders', 'topups', 'app_config', 'server_configs', 'cs_reports', 'account_locations', 'status_notifications'];
         let rtTimer = null;
         const kickSync = () => {
           window.__gsLastSvSseAt = Date.now();
@@ -2392,7 +2392,7 @@ function DK(){try{const e=new URLSearchParams(window.location.search),t=e.get("t
             if (b.getWriteBusy?.()) { kickSync(); return; }
             void pullStudioRtdbFast();
             if (typeof window.__gsTriggerAdminResync === 'function') window.__gsTriggerAdminResync();
-          }, 220);
+          }, 80);
         };
         rtTables.forEach(tbl => { state.unsubs.push(window.SupabaseCompat.subscribeTable(tbl, kickSync)); });
       } else if (typeof b.getRtdbBase === 'function' && b.getRtdbBase() && typeof EventSource !== 'undefined') {
