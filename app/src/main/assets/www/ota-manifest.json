@@ -1,5 +1,5 @@
 {
-  "version": "3.0.2",
+  "version": "3.0.3",
   "minNativeVersionCode": 3,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
@@ -7,6 +7,6 @@
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v3.0.2 • Fix Telepon & Popup Berulang",
-  "message": "Perbaikan error telepon suara (createAnswer signaling state & pertukaran ICE candidate) serta pencegahan popup/modal order muncul berulang setelah diterima."
+  "title": "Gageh Surian v3.0.3 • Fix Modal, Laci & Order Aktif",
+  "message": "Audit & perbaikan penuh lifecycle modal/laci, filter status terminal, pencegahan popup berulang, pembersihan cache order lama, serta reset tombol loading otomatis."
 }

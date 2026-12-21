@@ -2793,7 +2793,10 @@
         };
         window.openModal = function(id) {
             const el = document.getElementById(id);
-            if (el) el.classList.remove('hidden');
+            if (el) {
+                el.classList.remove('hidden');
+                if (el.style.display === 'none') el.style.display = '';
+            }
             if (id === 'modal-account-history') {
                 window.syncMerchantSettingsMenuButton();
             }
@@ -2812,16 +2815,38 @@
         };
         window.closeModal = function(id) {
             const el = document.getElementById(id);
-            if (el) el.classList.add('hidden');
+            if (el) {
+                el.classList.add('hidden');
+                el.classList.remove('active', 'open', 'show', 'drawer-dragging');
+                el.style.display = '';
+                el.style.transform = '';
+            }
             if (id === 'modal-active-detail') {
                 const chatEl = document.getElementById('modal-chat-drawer');
                 if (chatEl) {
                     chatEl.classList.add('hidden');
+                    chatEl.classList.remove('active', 'open', 'show', 'drawer-dragging');
+                    chatEl.style.display = '';
                     chatEl.style.transform = '';
                 }
+                if (typeof stopPartnerLiveLocationListener === 'function') stopPartnerLiveLocationListener();
                 if (typeof resetChatUnreadCount === 'function') resetChatUnreadCount();
             }
-            if (id === 'modal-dialog' || id === 'modal-merchant-order-popup') {
+            if (id === 'modal-merchant-order-drawer') {
+                const sheet = document.getElementById('merch-drawer-sheet');
+                if (sheet) sheet.style.transform = '';
+                if (typeof activeMerchantDrawerTrxId !== 'undefined') activeMerchantDrawerTrxId = null;
+            }
+            if (id === 'modal-merchant-order-popup') {
+                if (typeof activeMerchantPopupOrder !== 'undefined' && activeMerchantPopupOrder?.trxId && typeof markOrderDismissedLocally === 'function') {
+                    markOrderDismissedLocally(activeMerchantPopupOrder.trxId, 'merchant_popup');
+                }
+                if (typeof activeMerchantPopupOrder !== 'undefined') activeMerchantPopupOrder = null;
+            }
+            if (id === 'modal-incoming-order') {
+                if (typeof stopIncomingOfferCountdown === 'function') stopIncomingOfferCountdown();
+            }
+            if (id === 'modal-dialog' || id === 'modal-merchant-order-popup' || id === 'modal-incoming-order') {
                 const incOpen = !document.getElementById('modal-incoming-order')?.classList.contains('hidden');
                 const callBtnVisible = !document.getElementById('modal-voice-call')?.classList.contains('hidden') &&
                     !document.getElementById('btn-answer-call')?.classList.contains('hidden');
@@ -2910,9 +2935,16 @@
                 const labelText = opts.loadingText || btn.innerText.trim() || 'Menghubungkan...';
                 btn.innerHTML = `<span class="inline-flex items-center justify-center gap-2"><i class="fas fa-circle-notch fa-spin"></i><span>${labelText}</span></span>`;
             }
+            const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 25000;
+            let timeoutTimer = null;
             try {
-                return await asyncTask();
+                const taskPromise = Promise.resolve().then(() => asyncTask());
+                const timeoutPromise = new Promise((_, reject) => {
+                    timeoutTimer = setTimeout(() => reject(new Error('Waktu koneksi habis. Periksa internet Anda lalu coba lagi.')), timeoutMs);
+                });
+                return await Promise.race([taskPromise, timeoutPromise]);
             } finally {
+                if (timeoutTimer) clearTimeout(timeoutTimer);
                 delete btn.dataset.fbLoading;
                 btn.innerHTML = prevHtml;
                 btn.disabled = prevDisabled;
@@ -7560,6 +7592,143 @@
             } catch (_) {}
         };
 
+        const TERMINAL_ORDER_STATUSES = new Set([
+            'cancelled', 'canceled', 'dibatalkan',
+            'completed', 'selesai',
+            'rejected', 'ditolak',
+            'no_driver'
+        ]);
+        const ACTIVE_ORDER_STATUSES = new Set(['searching', 'accepted', 'arrived']);
+        const PROCESSED_ORDERS_STORAGE_KEY = 'gageh_processed_order_ids_v1';
+        const DISMISSED_ORDERS_STORAGE_KEY = 'gageh_dismissed_order_ids_v1';
+        const processedOrderIdsMem = new Map();
+        const dismissedOrderIdsMem = new Map();
+
+        function normalizeOrderStatus(status) {
+            return String(status || '').trim().toLowerCase();
+        }
+        function isTerminalOrderStatus(status) {
+            const st = normalizeOrderStatus(status);
+            return Boolean(st) && (TERMINAL_ORDER_STATUSES.has(st) || st.startsWith('cancelled') || st.startsWith('canceled'));
+        }
+        function isActiveOrderStatus(status) {
+            return ACTIVE_ORDER_STATUSES.has(normalizeOrderStatus(status));
+        }
+        function isCancelledLikeStatus(status) {
+            const st = normalizeOrderStatus(status);
+            return st === 'cancelled' || st === 'canceled' || st === 'dibatalkan' || st === 'rejected' || st === 'ditolak' || st.startsWith('cancelled');
+        }
+        function isCompletedLikeStatus(status) {
+            const st = normalizeOrderStatus(status);
+            return st === 'completed' || st === 'selesai';
+        }
+        function readBoundedIdMap(storageKey, targetMap) {
+            try {
+                const raw = localStorage.getItem(storageKey);
+                if (raw) {
+                    const obj = JSON.parse(raw);
+                    if (obj && typeof obj === 'object') {
+                        Object.entries(obj).forEach(([k, v]) => {
+                            if (k && !targetMap.has(k)) targetMap.set(k, Number(v || Date.now()));
+                        });
+                    }
+                }
+            } catch (_) {}
+            return targetMap;
+        }
+        function writeBoundedIdMap(storageKey, targetMap, maxEntries = 140) {
+            try {
+                while (targetMap.size > maxEntries) {
+                    const oldest = targetMap.keys().next().value;
+                    if (oldest === undefined) break;
+                    targetMap.delete(oldest);
+                }
+                const obj = {};
+                targetMap.forEach((v, k) => { obj[k] = v; });
+                localStorage.setItem(storageKey, JSON.stringify(obj));
+            } catch (_) {}
+        }
+        function markOrderProcessedLocally(trxId, reason = 'done', ts = Date.now()) {
+            const key = String(trxId || '').trim();
+            if (!key) return;
+            readBoundedIdMap(PROCESSED_ORDERS_STORAGE_KEY, processedOrderIdsMem);
+            processedOrderIdsMem.set(key, Number(ts || Date.now()));
+            processedOrderIdsMem.set(`${key}::${reason}`, Number(ts || Date.now()));
+            writeBoundedIdMap(PROCESSED_ORDERS_STORAGE_KEY, processedOrderIdsMem);
+        }
+        function getProcessedOrderTimestamp(trxId) {
+            const key = String(trxId || '').trim();
+            if (!key) return 0;
+            readBoundedIdMap(PROCESSED_ORDERS_STORAGE_KEY, processedOrderIdsMem);
+            return Number(processedOrderIdsMem.get(key) || 0);
+        }
+        function markOrderDismissedLocally(trxId, scope = 'global') {
+            const key = String(trxId || '').trim();
+            if (!key) return;
+            readBoundedIdMap(DISMISSED_ORDERS_STORAGE_KEY, dismissedOrderIdsMem);
+            dismissedOrderIdsMem.set(`${scope}::${key}`, Date.now());
+            writeBoundedIdMap(DISMISSED_ORDERS_STORAGE_KEY, dismissedOrderIdsMem);
+        }
+        function isOrderDismissedLocally(trxId, scope = 'global') {
+            const key = String(trxId || '').trim();
+            if (!key) return false;
+            readBoundedIdMap(DISMISSED_ORDERS_STORAGE_KEY, dismissedOrderIdsMem);
+            return dismissedOrderIdsMem.has(`${scope}::${key}`);
+        }
+        function clearLocalActiveOrderState(opts = {}) {
+            const oldId = String(opts.trxId || appState.activeOrderId || '').trim();
+            if (typeof stopPassengerOfferWatchdog === 'function') stopPassengerOfferWatchdog();
+            if (typeof stopFoodPaymentCountdown === 'function') stopFoodPaymentCountdown();
+            if (typeof stopIncomingOfferCountdown === 'function') stopIncomingOfferCountdown();
+            if (typeof stopRingtoneIfNotInCall === 'function') stopRingtoneIfNotInCall();
+            if (opts.unsubscribeOrder !== false && typeof unsubOrders !== 'undefined' && unsubOrders) {
+                try { unsubOrders(); } catch (_) {}
+                unsubOrders = null;
+            }
+            if (typeof unsubGlobalActiveChat !== 'undefined' && unsubGlobalActiveChat) {
+                try { unsubGlobalActiveChat(); } catch (_) {}
+                unsubGlobalActiveChat = null;
+            }
+            if (typeof unsubCalls !== 'undefined' && unsubCalls) {
+                try { unsubCalls(); } catch (_) {}
+                unsubCalls = null;
+            }
+            if (typeof stopPartnerLiveLocationListener === 'function') stopPartnerLiveLocationListener();
+            if (typeof currentWatchedCallTrxId !== 'undefined') currentWatchedCallTrxId = null;
+            if (oldId && opts.markProcessed) {
+                markOrderProcessedLocally(oldId, opts.reason || 'ended', opts.processedAt || Date.now());
+            }
+            appState.activeOrderId = null;
+            appState.activeOrderData = null;
+            if (appState.uiState) {
+                appState.uiState.activeDetailOpen = false;
+                appState.uiState.chatDrawerOpen = false;
+            }
+            if (appState.userData && appState.role === 'driver' && opts.clearDriverBusy !== false) {
+                appState.userData.isBusy = false;
+                appState.userData.activeOrderId = null;
+            }
+            document.getElementById('pax-searching-box')?.classList.add('hidden');
+            document.getElementById('active-order-drawer')?.classList.add('hidden');
+            const modalsToClose = opts.closeFoodModals === false
+                ? ['modal-active-detail', 'modal-chat-drawer']
+                : ['modal-active-detail', 'modal-chat-drawer', 'modal-food-driver-found', 'modal-food-qris', 'modal-food-progress'];
+            modalsToClose.forEach(id => {
+                if (typeof closeModal === 'function') closeModal(id);
+                else {
+                    const el = document.getElementById(id);
+                    if (el) { el.classList.add('hidden'); el.classList.remove('active', 'open', 'show'); el.style.display = ''; el.style.transform = ''; }
+                }
+            });
+            if (opts.clearIncoming && appState.incomingOrderData) {
+                appState.incomingOrderData = null;
+                if (typeof closeModal === 'function') closeModal('modal-incoming-order');
+            }
+            if (typeof saveSessionState === 'function') saveSessionState();
+            if (typeof syncActiveTransactionLockUI === 'function') syncActiveTransactionLockUI();
+            if (typeof syncFloatingCsVisibility === 'function') syncFloatingCsVisibility();
+        }
+
         function saveSessionState() { window.persistFullAppState(); if (typeof syncActiveTransactionLockUI === 'function') syncActiveTransactionLockUI(); }
 
         function applyParsedSession(parsed) {
@@ -7586,24 +7755,44 @@
             appState.incomingOrderData = parsed.incomingOrderData || null;
             appState.uiState = parsed.uiState || { activeDetailOpen: false, scrollY: 0 };
             appState.lastSavedAt = parsed.savedAt || 0;
-            if (appState.role === 'passenger' && appState.activeOrderId) {
+            if (appState.activeOrderId) {
                 const ord = appState.activeOrderData;
+                const ordId = String(ord?.trxId || appState.activeOrderId).trim();
+                const ordStatus = normalizeOrderStatus(ord?.status);
+                const ordFoodStatus = normalizeOrderStatus(ord?.foodStatus);
                 const isFood = ord && (Boolean(ord.isFoodOrder) || String(ord.serviceType || '').trim().toLowerCase() === 'food');
-                const finishedFoodCached = isFood && (
-                    ['completed', 'cancelled', 'no_driver'].includes(ord.status) ||
-                    Boolean(ord.foodBuyerConfirmedAt) ||
-                    (ord.status === 'completed' && hasPersistentSeenEvent(`food-finished-${appState.activeOrderId}`))
-                );
-                if (finishedFoodCached) {
-                    if (ord.status === 'completed' && ord.foodBuyerConfirmedAt) {
-                        markPersistentSeenEvent(`food-finished-${appState.activeOrderId}`);
+                const reactivatedAt = Number(ord?.reactivatedByAdminAt || 0);
+                const processedAt = getProcessedOrderTimestamp(ordId);
+                const isProcessedAndNotReactivated = processedAt > 0 && reactivatedAt <= processedAt;
+                const foodAwaitingBuyerConfirm = appState.role === 'passenger' && isFood && isCompletedLikeStatus(ordStatus) && !ord?.foodBuyerConfirmedAt && !hasPersistentSeenEvent(`food-finished-${ordId}`);
+                const shouldClearCachedOrder =
+                    isProcessedAndNotReactivated ||
+                    (isFood && (Boolean(ord?.foodBuyerConfirmedAt) || isTerminalOrderStatus(ordFoodStatus))) ||
+                    (isTerminalOrderStatus(ordStatus) && !foodAwaitingBuyerConfirm) ||
+                    (ord && !ordStatus);
+                if (shouldClearCachedOrder) {
+                    if (isFood && isCompletedLikeStatus(ordStatus) && ord?.foodBuyerConfirmedAt) {
+                        markPersistentSeenEvent(`food-finished-${ordId}`);
                     }
+                    markOrderProcessedLocally(ordId, 'session_cleanup', Math.max(Date.now(), Number(ord?.completedAt || ord?.cancelledAt || 0)));
                     appState.activeOrderId = null;
                     appState.activeOrderData = null;
+                    if (appState.role === 'driver' && appState.userData) {
+                        appState.userData.isBusy = false;
+                        appState.userData.activeOrderId = null;
+                    }
                     if (appState.uiState) {
                         appState.uiState.activeDetailOpen = false;
                         appState.uiState.chatDrawerOpen = false;
                     }
+                }
+            }
+            if (appState.incomingOrderData) {
+                const inc = appState.incomingOrderData;
+                const incId = String(inc?.trxId || '').trim();
+                const incSt = normalizeOrderStatus(inc?.status);
+                if (!incId || isTerminalOrderStatus(incSt) || (incSt && incSt !== 'searching') || isOrderDismissedLocally(incId, 'incoming_offer')) {
+                    appState.incomingOrderData = null;
                 }
             }
             return true;
@@ -8732,35 +8921,41 @@
             syncAccountTelemetryToAdmin(true);
             if (appState.activeOrderId && appState.activeOrderData) {
                 const actOrd = appState.activeOrderData;
-                const isFinishedFoodOnOpen = isFoodOrderService(actOrd) && (
-                    Boolean(actOrd.foodBuyerConfirmedAt) ||
-                    ['cancelled', 'no_driver'].includes(actOrd.status) ||
-                    (actOrd.status === 'completed' && hasPersistentSeenEvent(`food-finished-${actOrd.trxId || appState.activeOrderId}`))
-                );
-                if (isFinishedFoodOnOpen) {
-                    if (actOrd.status === 'completed' && actOrd.foodBuyerConfirmedAt) {
-                        markPersistentSeenEvent(`food-finished-${actOrd.trxId || appState.activeOrderId}`);
+                const actId = String(actOrd.trxId || appState.activeOrderId).trim();
+                const actSt = normalizeOrderStatus(actOrd.status);
+                const actFs = normalizeOrderStatus(actOrd.foodStatus);
+                const isFoodAct = isFoodOrderService(actOrd);
+                const reactAt = Number(actOrd.reactivatedByAdminAt || 0);
+                const procAt = getProcessedOrderTimestamp(actId);
+                const foodAwaitingBuyer = isFoodAct && isCompletedLikeStatus(actSt) && !actOrd.foodBuyerConfirmedAt && !hasPersistentSeenEvent(`food-finished-${actId}`);
+                const isTerminalOnOpen =
+                    (procAt > 0 && reactAt <= procAt) ||
+                    (isFoodAct && (Boolean(actOrd.foodBuyerConfirmedAt) || isTerminalOrderStatus(actFs))) ||
+                    (isTerminalOrderStatus(actSt) && !foodAwaitingBuyer) ||
+                    (!actSt);
+                if (isTerminalOnOpen) {
+                    if (isFoodAct && isCompletedLikeStatus(actSt) && actOrd.foodBuyerConfirmedAt) {
+                        markPersistentSeenEvent(`food-finished-${actId}`);
                     }
-                    appState.activeOrderId = null;
-                    appState.activeOrderData = null;
-                    saveSessionState();
-                    document.getElementById('pax-searching-box')?.classList.add('hidden');
-                    document.getElementById('active-order-drawer')?.classList.add('hidden');
-                    ['modal-food-driver-found', 'modal-food-qris', 'modal-food-progress', 'modal-active-detail'].forEach(id => closeModal(id));
-                } else if (actOrd.status === 'searching') {
-                    document.getElementById('pax-searching-box').classList.remove('hidden');
+                    clearLocalActiveOrderState({ trxId: actId, markProcessed: true, reason: 'dashboard_terminal_cleanup' });
+                } else if (actSt === 'searching') {
+                    document.getElementById('pax-searching-box')?.classList.remove('hidden');
                     startPassengerOfferWatchdog(actOrd);
-                } else if (['accepted', 'arrived'].includes(actOrd.status)) {
+                } else if (['accepted', 'arrived'].includes(actSt) || foodAwaitingBuyer) {
                     updateActiveDrawerUI(actOrd);
-                    startGlobalActiveChatNotificationListener(appState.activeOrderId);
-                    listenIncomingCalls(appState.activeOrderId);
-                    if (isFoodOrderService(actOrd) && typeof syncPassengerFoodModalForOrder === 'function') {
+                    if (!foodAwaitingBuyer) {
+                        startGlobalActiveChatNotificationListener(appState.activeOrderId);
+                        listenIncomingCalls(appState.activeOrderId);
+                    }
+                    if (isFoodAct && typeof syncPassengerFoodModalForOrder === 'function') {
                         syncPassengerFoodModalForOrder(actOrd, false);
                         if (typeof syncFoodPaymentCountdown === 'function') syncFoodPaymentCountdown(actOrd);
                     } else if (!window.__openedFromNotifClick && appState.uiState && appState.uiState.activeDetailOpen) {
                         openActiveOrderDetail();
                     }
                 }
+            } else if (appState.activeOrderId && !appState.activeOrderData && getProcessedOrderTimestamp(appState.activeOrderId) > 0) {
+                clearLocalActiveOrderState({ trxId: appState.activeOrderId });
             }
             const hasLocPerm = !hasNativeAndroidBridge() ||
                 (typeof window.AndroidBridge.hasLocationPermission === 'function' && window.AndroidBridge.hasLocationPermission());
@@ -8783,11 +8978,17 @@
         function hasOngoingOrderTransaction() {
             if (!appState.activeOrderId) return false;
             const o = appState.activeOrderData;
-            const st = o?.status;
-            if (o && isFoodOrderService(o) && st === 'completed' && !o.foodBuyerConfirmedAt && !hasPersistentSeenEvent(`food-finished-${o.trxId || appState.activeOrderId}`) && appState.role === 'passenger') {
+            if (!o) return false;
+            const oid = String(o.trxId || appState.activeOrderId).trim();
+            const st = normalizeOrderStatus(o.status);
+            const fs = normalizeOrderStatus(o.foodStatus);
+            const procAt = getProcessedOrderTimestamp(oid);
+            if (procAt > 0 && Number(o.reactivatedByAdminAt || 0) <= procAt) return false;
+            if (isFoodOrderService(o) && isCompletedLikeStatus(st) && !o.foodBuyerConfirmedAt && !hasPersistentSeenEvent(`food-finished-${oid}`) && appState.role === 'passenger') {
                 return true;
             }
-            return !st || ['searching', 'accepted', 'arrived'].includes(st);
+            if (isTerminalOrderStatus(st) || (isFoodOrderService(o) && isTerminalOrderStatus(fs))) return false;
+            return isActiveOrderStatus(st);
         }
 
         function syncActiveTransactionLockUI() {
@@ -9388,11 +9589,16 @@
                     let liveOrder = null;
                     snap.forEach((docSnap) => {
                         const o = { ...(docSnap.data() || {}), trxId: docSnap.data()?.trxId || docSnap.id };
-                        if (['searching', 'accepted', 'arrived'].includes(o.status)) {
-                            const ts = Number(o.reactivatedByAdminAt || o.offerSentAt || o.createdAt || 0);
-                            const bestTs = liveOrder ? Number(liveOrder.reactivatedByAdminAt || liveOrder.offerSentAt || liveOrder.createdAt || 0) : -1;
-                            if (!liveOrder || ts >= bestTs) liveOrder = o;
-                        }
+                        const st = normalizeOrderStatus(o.status);
+                        const fs = normalizeOrderStatus(o.foodStatus);
+                        const procAt = getProcessedOrderTimestamp(o.trxId);
+                        const reactAt = Number(o.reactivatedByAdminAt || 0);
+                        if (!isActiveOrderStatus(st)) return;
+                        if (isFoodOrderService(o) && (o.foodBuyerConfirmedAt || isTerminalOrderStatus(fs) || hasPersistentSeenEvent(`food-finished-${o.trxId}`))) return;
+                        if (procAt > 0 && reactAt <= procAt) return;
+                        const ts = Number(o.reactivatedByAdminAt || o.offerSentAt || o.createdAt || 0);
+                        const bestTs = liveOrder ? Number(liveOrder.reactivatedByAdminAt || liveOrder.offerSentAt || liveOrder.createdAt || 0) : -1;
+                        if (!liveOrder || ts >= bestTs) liveOrder = o;
                     });
                     if (!liveOrder) return;
                     appState.activeOrderId = liveOrder.trxId;
@@ -9459,17 +9665,19 @@
                 const isFood = isFoodOrderService(order);
                 appState.activeOrderData = order;
                 saveSessionState();
-                if (order.status === 'searching') {
-                    document.getElementById('pax-searching-box').classList.remove('hidden');
+                const normStatus = normalizeOrderStatus(order.status);
+                const normFoodStatus = normalizeOrderStatus(order.foodStatus);
+                if (normStatus === 'searching') {
+                    document.getElementById('pax-searching-box')?.classList.remove('hidden');
                     startPassengerOfferWatchdog(order);
-                } else if (order.status === 'accepted' || order.status === 'arrived') {
+                } else if (normStatus === 'accepted' || normStatus === 'arrived') {
                     stopPassengerOfferWatchdog();
-                    document.getElementById('pax-searching-box').classList.add('hidden');
+                    document.getElementById('pax-searching-box')?.classList.add('hidden');
                     updateActiveDrawerUI(order);
                     startGlobalActiveChatNotificationListener(order.trxId);
                     listenIncomingCalls(order.trxId);
                     if (isFood) {
-                        if (prevStatus !== order.status && order.status === 'accepted') {
+                        if (prevStatus !== order.status && normStatus === 'accepted') {
                             const statusKey = `pax-status-${order.trxId}-accepted${roundTag}`;
                             if (!hasPersistentSeenEvent(statusKey)) {
                                 markPersistentSeenEvent(statusKey);
@@ -9490,27 +9698,27 @@
                             syncFoodPaymentCountdown(order);
                         }
                     } else if (prevStatus !== order.status) {
-                        const statusKey = `pax-status-${order.trxId}-${order.status}${roundTag}`;
+                        const statusKey = `pax-status-${order.trxId}-${normStatus}${roundTag}`;
                         const alreadyNotified = hasPersistentSeenEvent(statusKey);
                         markPersistentSeenEvent(statusKey);
-                        const notifTitle = order.status === 'accepted' ? 'Driver Ditemukan!' : 'Driver Sudah Sampai!';
-                        const notifMsg = order.status === 'accepted'
+                        const notifTitle = normStatus === 'arrived' ? 'Driver Sudah Sampai!' : 'Driver Ditemukan!';
+                        const notifMsg = normStatus === 'accepted'
                             ? `Driver ${order.driverName} (${order.driverPlat}) sedang menuju titik jemput Anda.`
                             : `Driver ${order.driverName} (${order.driverPlat}) sudah tiba di titik penjemputan!`;
                         if (!alreadyNotified) {
                             startContinuousRing();
                             sendAndroidSystemNotification(notifTitle, notifMsg, statusKey, true, order);
-                            showDialog(order.status === 'arrived' ? 'Driver Sudah Sampai!' : 'Driver Ditemukan!', notifMsg);
+                            showDialog(normStatus === 'arrived' ? 'Driver Sudah Sampai!' : 'Driver Ditemukan!', notifMsg);
                         }
                     }
-                    if (!document.getElementById('modal-active-detail').classList.contains('hidden')) renderActiveDetailModal(order);
-                } else if (['cancelled', 'no_driver', 'completed'].includes(order.status)) {
-                    if (order.status === 'no_driver' && (order.continuousRandomLoop || order.reactivatedByAdminAt) && !order.cancelledBy) {
+                    if (!document.getElementById('modal-active-detail')?.classList.contains('hidden')) renderActiveDetailModal(order);
+                } else if (isTerminalOrderStatus(normStatus) || (isFood && isTerminalOrderStatus(normFoodStatus))) {
+                    if (normStatus === 'no_driver' && (order.continuousRandomLoop || order.reactivatedByAdminAt) && !order.cancelledBy) {
                         document.getElementById('pax-searching-box')?.classList.remove('hidden');
                         advanceOrderToNextDriver({ ...order, status: 'searching' }, { forceRestartLoop: true }).catch(() => {});
                         return;
                     }
-                    if (isFood && order.status === 'completed' && !order.foodBuyerConfirmedAt && !hasPersistentSeenEvent(`food-finished-${order.trxId}`)) {
+                    if (isFood && isCompletedLikeStatus(normStatus) && !order.foodBuyerConfirmedAt && !hasPersistentSeenEvent(`food-finished-${order.trxId}`)) {
                         stopPassengerOfferWatchdog();
                         if (typeof stopRingtoneIfNotInCall === 'function') stopRingtoneIfNotInCall();
                         document.getElementById('pax-searching-box')?.classList.add('hidden');
@@ -9533,29 +9741,19 @@
                         }
                         return;
                     }
-                    stopPassengerOfferWatchdog();
-                    if (typeof stopFoodPaymentCountdown === 'function') stopFoodPaymentCountdown();
-                    if (typeof stopRingtoneIfNotInCall === 'function') stopRingtoneIfNotInCall();
-                    if (unsubGlobalActiveChat) { unsubGlobalActiveChat(); unsubGlobalActiveChat = null; }
-                    if (unsubCalls) { unsubCalls(); unsubCalls = null; }
-                    stopPartnerLiveLocationListener();
-                    currentWatchedCallTrxId = null;
-                    if (unsubOrders) { unsubOrders(); unsubOrders = null; }
-                    document.getElementById('pax-searching-box').classList.add('hidden');
-                    document.getElementById('active-order-drawer').classList.add('hidden');
-                    closeModal('modal-active-detail');
-                    if (isFood) {
-                        ['modal-food-driver-found', 'modal-food-qris', 'modal-food-progress'].forEach(id => closeModal(id));
-                    }
-                    appState.activeOrderId = null; appState.activeOrderData = null;
-                    saveSessionState();
-                    syncActiveTransactionLockUI();
+                    clearLocalActiveOrderState({
+                        trxId: order.trxId,
+                        markProcessed: true,
+                        reason: normStatus || normFoodStatus || 'terminal',
+                        processedAt: Math.max(Date.now(), Number(order.completedAt || order.cancelledAt || order.updatedAt || 0)),
+                        closeFoodModals: isFood
+                    });
                     listenPassengerReactivatedOrders();
-                    if (order.status === 'cancelled') {
+                    if (isCancelledLikeStatus(normStatus) || isCancelledLikeStatus(normFoodStatus)) {
                         const cancelKey = `pax-cancel-${order.trxId}${roundTag}`;
                         const alreadyNotified = hasPersistentSeenEvent(cancelKey);
                         markPersistentSeenEvent(cancelKey);
-                        const isPayTimeout = order.foodStatus === 'cancelled_payment_timeout' || order.cancelledBy === 'system_payment_timeout';
+                        const isPayTimeout = normFoodStatus === 'cancelled_payment_timeout' || order.cancelledBy === 'system_payment_timeout';
                         const cancelTitle = isPayTimeout ? 'Pesanan Dibatalkan Otomatis' : 'Orderan Dibatalkan';
                         const cancelMsg = isPayTimeout
                             ? 'Batas waktu pembayaran QRIS (5 menit) telah habis sehingga pesanan Food dibatalkan otomatis.'
@@ -9565,7 +9763,7 @@
                             sendAndroidSystemNotification(cancelTitle, cancelMsg, cancelKey, true, order);
                             showDialog(cancelTitle, cancelMsg, 'error');
                         }
-                    } else if (order.status === 'no_driver') {
+                    } else if (normStatus === 'no_driver') {
                         const noDrvKey = `pax-nodrv-${order.trxId}${roundTag}`;
                         const alreadyNotified = hasPersistentSeenEvent(noDrvKey);
                         markPersistentSeenEvent(noDrvKey);
@@ -9575,7 +9773,7 @@
                             sendAndroidSystemNotification('Belum Ada Driver', noDrvMsg, noDrvKey, false, order);
                             showDialog('Belum Ada Driver', noDrvMsg, 'error');
                         }
-                    } else if (!isFood) {
+                    } else if (!isFood && isCompletedLikeStatus(normStatus)) {
                         const doneKey = `pax-done-${order.trxId}${roundTag}`;
                         const alreadyNotified = hasPersistentSeenEvent(doneKey);
                         markPersistentSeenEvent(doneKey);
@@ -9595,14 +9793,19 @@
             const cancellingId = appState.activeOrderId;
             await window.withFirebaseButtonLoading(btnEl, async () => {
                 stopPassengerOfferWatchdog();
+                let cancelOk = false;
                 try {
-                    await writeOrderDocFast(cancellingId, { status: 'cancelled', targetDriverId: null }, true, 3500);
-                } catch (e) {}
-                appState.activeOrderId = null; appState.activeOrderData = null;
-                saveSessionState();
-                syncActiveTransactionLockUI();
-                listenPassengerReactivatedOrders();
-                document.getElementById('pax-searching-box').classList.add('hidden');
+                    await writeOrderDocFast(cancellingId, { status: 'cancelled', cancelledBy: 'passenger', cancelledAt: Date.now(), targetDriverId: null }, true, 5000);
+                    cancelOk = true;
+                } catch (err) {
+                    showDialog('Gagal Membatalkan di Server', `Status belum tersimpan di server: ${err?.message || 'Periksa koneksi internet Anda.'}`, 'error');
+                    return;
+                } finally {
+                    if (cancelOk) {
+                        clearLocalActiveOrderState({ trxId: cancellingId, markProcessed: true, reason: 'passenger_cancelled' });
+                        listenPassengerReactivatedOrders();
+                    }
+                }
             }, { fallbackId: 'btn-cancel-search', loadingText: 'Membatalkan...' });
         };
 
@@ -11289,7 +11492,9 @@
                 let hasIncoming = false, activeOrderStillValid = false, sawActiveOrderEnded = false;
 
                 assignedDocs.forEach((order) => {
-                    if (order.driverId === driverId && ['accepted', 'arrived'].includes(order.status)) {
+                    const ordSt = normalizeOrderStatus(order.status);
+                    const ordFs = normalizeOrderStatus(order.foodStatus);
+                    if (order.driverId === driverId && ['accepted', 'arrived'].includes(ordSt) && !isTerminalOrderStatus(ordFs)) {
                         activeOrderStillValid = true;
                         appState.activeOrderId = order.trxId;
                         appState.activeOrderData = order;
@@ -11297,39 +11502,33 @@
                         updateActiveDrawerUI(order);
                         startGlobalActiveChatNotificationListener(order.trxId);
                         listenIncomingCalls(order.trxId);
-                        if (!document.getElementById('modal-active-detail').classList.contains('hidden')) renderActiveDetailModal(order);
+                        if (!document.getElementById('modal-active-detail')?.classList.contains('hidden')) renderActiveDetailModal(order);
                         if (typeof syncFoodPaymentCountdown === 'function') syncFoodPaymentCountdown(order);
                     }
-                    if (appState.activeOrderId && order.trxId === appState.activeOrderId && ['cancelled', 'completed'].includes(order.status)) {
+                    if (appState.activeOrderId && order.trxId === appState.activeOrderId && (isTerminalOrderStatus(ordSt) || isTerminalOrderStatus(ordFs))) {
                         sawActiveOrderEnded = true;
-                    }
-                    if (appState.activeOrderId && order.trxId === appState.activeOrderId && order.status === 'cancelled') {
                         activeOrderStillValid = false;
-                        if (typeof stopFoodPaymentCountdown === 'function') stopFoodPaymentCountdown();
-                        if (unsubGlobalActiveChat) { unsubGlobalActiveChat(); unsubGlobalActiveChat = null; }
-                        if (unsubCalls) { unsubCalls(); unsubCalls = null; }
-                        stopPartnerLiveLocationListener();
-                        currentWatchedCallTrxId = null;
-                        appState.activeOrderId = null;
-                        appState.activeOrderData = null;
-                        appState.userData.isBusy = false;
-                        appState.userData.activeOrderId = null;
                         writeDriverDocSafe(driverId, { isBusy: false, activeOrderId: null }, true).catch(() => {});
-                        saveSessionState();
-                        document.getElementById('active-order-drawer').classList.add('hidden');
-                        closeModal('modal-active-detail');
-                        const drvRoundTag = order.offerRound ? `-r${order.offerRound}` : '';
-                        const drvCancelKey = `drv-cancel-${order.trxId}${drvRoundTag}`;
-                        if (!hasPersistentSeenEvent(drvCancelKey)) {
-                            markPersistentSeenEvent(drvCancelKey);
-                            const isPayTimeoutDrv = order.foodStatus === 'cancelled_payment_timeout' || order.cancelledBy === 'system_payment_timeout';
-                            const drvCancelTitle = isPayTimeoutDrv ? 'Order Food Batal Otomatis' : 'Orderan Dibatalkan';
-                            const drvCancelMsg = isPayTimeoutDrv
-                                ? 'Pesanan Food dibatalkan otomatis karena pembeli tidak membayar QRIS dalam 5 menit.'
-                                : 'Pesanan aktif Anda telah dibatalkan.';
-                            triggerFeedback('notify');
-                            sendAndroidSystemNotification(drvCancelTitle, drvCancelMsg, drvCancelKey, true, order);
-                            showDialog(drvCancelTitle, drvCancelMsg, 'error');
+                        clearLocalActiveOrderState({
+                            trxId: order.trxId,
+                            markProcessed: true,
+                            reason: ordSt || ordFs || 'driver_terminal',
+                            unsubscribeOrder: false
+                        });
+                        if (isCancelledLikeStatus(ordSt) || isCancelledLikeStatus(ordFs)) {
+                            const drvRoundTag = order.offerRound ? `-r${order.offerRound}` : '';
+                            const drvCancelKey = `drv-cancel-${order.trxId}${drvRoundTag}`;
+                            if (!hasPersistentSeenEvent(drvCancelKey)) {
+                                markPersistentSeenEvent(drvCancelKey);
+                                const isPayTimeoutDrv = ordFs === 'cancelled_payment_timeout' || order.cancelledBy === 'system_payment_timeout';
+                                const drvCancelTitle = isPayTimeoutDrv ? 'Order Food Batal Otomatis' : 'Orderan Dibatalkan';
+                                const drvCancelMsg = isPayTimeoutDrv
+                                    ? 'Pesanan Food dibatalkan otomatis karena pembeli tidak membayar QRIS dalam 5 menit.'
+                                    : 'Pesanan aktif Anda telah dibatalkan.';
+                                triggerFeedback('notify');
+                                sendAndroidSystemNotification(drvCancelTitle, drvCancelMsg, drvCancelKey, true, order);
+                                showDialog(drvCancelTitle, drvCancelMsg, 'error');
+                            }
                         }
                     }
                 });
@@ -11435,7 +11634,7 @@
                         assignedDocs.set(targetOrderId, d);
                     }
                     processDriverOrderMaps();
-                    if (!snap.exists || ['completed', 'cancelled', 'no_driver'].includes(d?.status)) {
+                    if (!snap.exists || isTerminalOrderStatus(d?.status) || isTerminalOrderStatus(d?.foodStatus)) {
                         if (unsubDriverAssignedOrders) { unsubDriverAssignedOrders(); unsubDriverAssignedOrders = null; }
                         watchedAssignedOrderId = null;
                     }
@@ -11651,6 +11850,10 @@
 
         function showIncomingOrderPopup(order, skipSystemNotif = false, fromNotifClick = false) {
             if (!order || !order.trxId) return;
+            const incSt = normalizeOrderStatus(order.status);
+            if (isTerminalOrderStatus(incSt) || (incSt && incSt !== 'searching') || isOrderDismissedLocally(order.trxId, 'incoming_offer')) {
+                return;
+            }
             if (isAcceptingIncomingOrder || isOfferDismissedLocally(order) || appState.activeOrderId === order.trxId) {
                 return;
             }
@@ -11826,22 +12029,28 @@
             const order = appState.incomingOrderData;
             if (typeof clearNativeOrderNotificationSafe === 'function') clearNativeOrderNotificationSafe(order.trxId);
             markOfferDismissedLocally(order);
+            markOrderDismissedLocally(order.trxId, 'incoming_offer');
             const advanceOpts = btnEl
                 ? { explicitDriverReject: true, observedAt: capturedObservedAt }
                 : { explicitDriverReject: false, observedAt: capturedObservedAt };
-            if (btnEl) {
-                await window.withFirebaseButtonLoading(btnEl, async () => {
-                    try {
-                        await ensureFirebaseAuth();
-                        await Promise.race([advanceOrderToNextDriver(order, advanceOpts), new Promise(r => setTimeout(r, 5000))]);
-                    } catch (e) {}
-                }, { fallbackId: 'btn-reject-order', loadingText: 'Menolak...' });
-            } else {
-                advanceOrderToNextDriver(order, advanceOpts).catch(() => {});
+            try {
+                if (btnEl) {
+                    await window.withFirebaseButtonLoading(btnEl, async () => {
+                        try {
+                            await ensureFirebaseAuth();
+                            await Promise.race([advanceOrderToNextDriver(order, advanceOpts), new Promise(r => setTimeout(r, 5000))]);
+                        } catch (e) {
+                            console.warn('Reject order advance warning:', e?.message || e);
+                        }
+                    }, { fallbackId: 'btn-reject-order', loadingText: 'Menolak...' });
+                } else {
+                    advanceOrderToNextDriver(order, advanceOpts).catch(() => {});
+                }
+            } finally {
+                appState.incomingOrderData = null;
+                saveSessionState();
+                closeModal('modal-incoming-order');
             }
-            appState.incomingOrderData = null;
-            saveSessionState();
-            closeModal('modal-incoming-order');
         };
 
         window.openTopupModal = () => {
@@ -12688,10 +12897,13 @@
 
         window.confirmDriverCancelOrder = () => {
             const order = appState.activeOrderData;
-            if (!order || order.status !== 'accepted') return;
+            if (!order || !isActiveOrderStatus(order.status) || normalizeOrderStatus(order.status) !== 'accepted') return;
             showDialog('Batalkan Orderan?', 'Apakah Anda yakin ingin membatalkan orderan ini? Pesanan akan dibatalkan dan ditutup.', 'confirm', async () => {
+                const cancelBtn = document.getElementById('btn-driver-cancel-order');
+                if (cancelBtn) cancelBtn.disabled = true;
                 try {
-                    await writeOrderDocFast(order.trxId, { status: 'cancelled', cancelledBy: 'driver', cancelledAt: Date.now() }, true, 5500);
+                    const cancelNow = Date.now();
+                    await writeOrderDocFast(order.trxId, { status: 'cancelled', cancelledBy: 'driver', cancelledAt: cancelNow, targetDriverId: null }, true, 6500);
                     resolvePartnerFcmToken(order, 'pax').then(paxToken => {
                         if (paxToken) {
                             sendNativeFcmPush(
@@ -12703,22 +12915,20 @@
                             );
                         }
                     });
-                } catch (e) {}
-                if (appState.userData?.id) {
-                    appState.userData.isBusy = false;
-                    appState.userData.activeOrderId = null;
-                    await writeDriverDocSafe(appState.userData.id, { isBusy: false, activeOrderId: null }, true).catch(() => {});
+                    if (appState.userData?.id) {
+                        appState.userData.isBusy = false;
+                        appState.userData.activeOrderId = null;
+                        await writeDriverDocSafe(appState.userData.id, { isBusy: false, activeOrderId: null }, true).catch(() => {});
+                    }
+                    clearLocalActiveOrderState({ trxId: order.trxId, markProcessed: true, reason: 'driver_cancelled', processedAt: cancelNow });
+                    triggerFeedback('notify');
+                    showDialog('Orderan Dibatalkan', 'Anda telah membatalkan orderan tersebut.');
+                } catch (err) {
+                    showDialog('Gagal Membatalkan Order', `Tidak dapat membatalkan pesanan di server: ${err?.message || 'Periksa koneksi internet Anda.'}`, 'error');
+                    throw err;
+                } finally {
+                    if (cancelBtn) cancelBtn.disabled = false;
                 }
-                if (unsubGlobalActiveChat) { unsubGlobalActiveChat(); unsubGlobalActiveChat = null; }
-                stopPartnerLiveLocationListener();
-                appState.activeOrderId = null; appState.activeOrderData = null;
-                saveSessionState();
-                syncActiveTransactionLockUI();
-                document.getElementById('active-order-drawer').classList.add('hidden');
-                closeModal('modal-active-detail');
-                syncFloatingCsVisibility();
-                triggerFeedback('notify');
-                showDialog('Orderan Dibatalkan', 'Anda telah membatalkan orderan tersebut.');
             });
         };
 
@@ -13549,8 +13759,6 @@
                     );
                 }
             });
-            if (unsubGlobalActiveChat) { unsubGlobalActiveChat(); unsubGlobalActiveChat = null; }
-            stopPartnerLiveLocationListener();
             appState.userData.balance = newBalance;
             appState.userData.isBusy = false;
             appState.userData.activeOrderId = null;
@@ -13558,12 +13766,7 @@
                 appState.userData.isOnline = false;
                 updateDriverUI(appState.userData);
             }
-            appState.activeOrderId = null; appState.activeOrderData = null;
-            saveSessionState();
-            syncActiveTransactionLockUI();
-            document.getElementById('active-order-drawer').classList.add('hidden');
-            closeModal('modal-active-detail');
-            syncFloatingCsVisibility();
+            clearLocalActiveOrderState({ trxId: order.trxId, markProcessed: true, reason: 'driver_completed', processedAt: Date.now() });
             showDialog(
                 'Orderan Selesai — Tagih Ongkos!',
                 `${isFood ? 'Pengantaran Food' : (isDelivery ? 'Pengantaran Delivery' : 'Perjalanan')} dengan ${order.paxName || 'Penumpang'} selesai! Jangan lupa tagih ongkos kirim CASH sebesar Rp ${formatRupiah(fareVal)} kepada pembeli.\n\nSaldo Anda otomatis terpotong Rp 1.500 (Sisa Saldo: Rp ${formatRupiah(newBalance)}).`,
@@ -18009,39 +18212,52 @@
             closeModal('modal-food-progress');
         };
 
-        window.finishCompletedFoodOrder = async () => {
+        let isFinishingCompletedFoodOrder = false;
+        window.finishCompletedFoodOrder = async (btnEl = null) => {
+            if (isFinishingCompletedFoodOrder) return;
+            isFinishingCompletedFoodOrder = true;
             const o = appState.activeOrderData;
-            const trxId = o?.trxId || appState.activeOrderId || '';
-            if (trxId) markPersistentSeenEvent(`food-finished-${trxId}`);
-            ['modal-food-progress', 'modal-food-qris', 'modal-food-driver-found', 'modal-active-detail'].forEach(id => closeModal(id));
-            document.getElementById('active-order-drawer')?.classList.add('hidden');
-            document.getElementById('pax-searching-box')?.classList.add('hidden');
-            appState.activeOrderId = null;
-            appState.activeOrderData = null;
-            if (appState.uiState) {
-                appState.uiState.activeDetailOpen = false;
-                appState.uiState.chatDrawerOpen = false;
+            const trxId = String(o?.trxId || appState.activeOrderId || '').trim();
+            const runFinish = async () => {
+                const confirmedAt = Date.now();
+                if (trxId) markPersistentSeenEvent(`food-finished-${trxId}`);
+                if (trxId) clearNativeOrderNotificationSafe(trxId);
+                clearLocalActiveOrderState({
+                    trxId,
+                    markProcessed: true,
+                    reason: 'food_buyer_confirmed',
+                    processedAt: confirmedAt,
+                    closeFoodModals: true
+                });
+                listenPassengerReactivatedOrders();
+                if (trxId) {
+                    try {
+                        await writeOrderDocFast(trxId, {
+                            foodBuyerConfirmedAt: confirmedAt,
+                            status: 'completed'
+                        }, true, 6000);
+                    } catch (err) {
+                        console.warn('Food buyer confirm sync warning:', err?.message || err);
+                    }
+                }
+                showDialog('Pesanan Selesai', 'Terima kasih telah memesan melalui Gageh Food Surian!', 'info');
+            };
+            try {
+                if (btnEl && typeof window.withFirebaseButtonLoading === 'function') {
+                    await window.withFirebaseButtonLoading(btnEl, runFinish, { loadingText: 'Menyelesaikan...' });
+                } else {
+                    await runFinish();
+                }
+            } finally {
+                isFinishingCompletedFoodOrder = false;
             }
-            saveSessionState();
-            syncActiveTransactionLockUI();
-            if (unsubOrders) { unsubOrders(); unsubOrders = null; }
-            if (unsubGlobalActiveChat) { unsubGlobalActiveChat(); unsubGlobalActiveChat = null; }
-            if (unsubCalls) { unsubCalls(); unsubCalls = null; }
-            listenPassengerReactivatedOrders();
-            if (trxId) clearNativeOrderNotificationSafe(trxId);
-            if (trxId) {
-                writeOrderDocFast(trxId, {
-                    foodBuyerConfirmedAt: Date.now(),
-                    status: 'completed'
-                }, true, 5500).catch(() => {});
-            }
-            showDialog('Pesanan Selesai', 'Terima kasih telah memesan melalui Gageh Food Surian!', 'info');
         };
 
         function syncPassengerFoodModalForOrder(order, justAccepted = false) {
             if (!order || !isFoodOrderService(order) || appState.role !== 'passenger') return;
-            const fsRaw = String(order.foodStatus || '');
-            if (order.foodBuyerConfirmedAt || hasPersistentSeenEvent(`food-finished-${order.trxId}`) || ['cancelled', 'no_driver'].includes(order.status) || ['cancelled', 'cancelled_payment_timeout'].includes(fsRaw)) {
+            const fsRaw = normalizeOrderStatus(order.foodStatus);
+            const stRaw = normalizeOrderStatus(order.status);
+            if (order.foodBuyerConfirmedAt || hasPersistentSeenEvent(`food-finished-${order.trxId}`) || (isTerminalOrderStatus(stRaw) && !isCompletedLikeStatus(stRaw)) || isTerminalOrderStatus(fsRaw)) {
                 stopFoodPaymentCountdown();
                 ['modal-food-driver-found', 'modal-food-qris', 'modal-food-progress'].forEach(id => closeModal(id));
                 return;
@@ -19516,8 +19732,9 @@
 
         function getMerchantActiveOrdersList() {
             return merchantActiveOrdersCache.filter((o) =>
-                ['admin_approved_preparing', 'courier_delivering'].includes(String(o.foodStatus || '')) &&
-                !['cancelled', 'completed'].includes(o.status)
+                ['admin_approved_preparing', 'courier_delivering'].includes(normalizeOrderStatus(o.foodStatus)) &&
+                !isTerminalOrderStatus(o.status) &&
+                !isTerminalOrderStatus(o.foodStatus)
             );
         }
 
@@ -19637,11 +19854,18 @@
         window.closeMerchantTransactionDrawerAnimated = () => {
             const drawerModal = document.getElementById('modal-merchant-order-drawer');
             const sheet = document.getElementById('merch-drawer-sheet');
-            if (!drawerModal || drawerModal.classList.contains('hidden')) return;
             activeMerchantDrawerTrxId = null;
+            if (!drawerModal) return;
+            if (drawerModal.classList.contains('hidden')) {
+                if (sheet) sheet.style.transform = '';
+                drawerModal.classList.remove('active', 'open', 'show');
+                return;
+            }
             if (sheet) sheet.style.transform = 'translateY(100%)';
             setTimeout(() => {
                 drawerModal.classList.add('hidden');
+                drawerModal.classList.remove('active', 'open', 'show');
+                drawerModal.style.display = '';
                 if (sheet) sheet.style.transform = '';
                 if (typeof window.syncFloatingCsVisibility === 'function') window.syncFloatingCsVisibility();
             }, 260);
@@ -19897,16 +20121,23 @@
             }, order, 'drawer');
         }
 
+        const inFlightMerchantSwipeSet = new Set();
+
         async function handleMerchantOrderSwipeConfirm(order, source = 'popup') {
             if (!order || !order.trxId || !appState.userData?.id) return;
+            const trxKey = String(order.trxId).trim();
+            if (inFlightMerchantSwipeSet.has(trxKey)) return;
+            inFlightMerchantSwipeSet.add(trxKey);
             stopContinuousRing();
-            clearNativeOrderNotificationSafe(order.trxId);
+            clearNativeOrderNotificationSafe(trxKey);
             const isStage2 = Boolean(order.merchantPreparedAt);
+            let swipeSucceeded = false;
             try {
                 if (!isStage2) {
                     const nowMs = Date.now();
-                    await writeOrderDocFast(order.trxId, { merchantPreparedAt: nowMs }, true, 5500);
+                    await writeOrderDocFast(trxKey, { merchantPreparedAt: nowMs }, true, 6500);
                     const updated = { ...order, merchantPreparedAt: nowMs };
+                    merchantActiveOrdersCache = merchantActiveOrdersCache.map((x) => x.trxId === trxKey ? { ...x, merchantPreparedAt: nowMs } : x);
                     if (activeMerchantPopupOrder && activeMerchantPopupOrder.trxId === updated.trxId) {
                         activeMerchantPopupOrder = updated;
                         setupMerchantPopupSwipe(updated);
@@ -19914,18 +20145,27 @@
                     if (activeMerchantDrawerTrxId === updated.trxId) {
                         renderMerchantTransactionDrawer(updated);
                     }
+                    renderMerchantActiveOrders();
+                    swipeSucceeded = true;
                     triggerFeedback('notify');
                     return;
                 }
 
-                // Stage 2: Serahkan ke Kurir -> baca & potong saldo merchant Rp 1.500 di Firestore (Single Source of Truth)
+                // Stage 2: Serahkan ke Kurir -> baca & potong saldo merchant Rp 1.500 di server
                 const nowMs = Date.now();
                 await ensureFirebaseAuth();
-                const liveOrder = await fetchOrderSnapshotSafe(order.trxId);
-                if (liveOrder && liveOrder.foodStatus === 'courier_delivering') return;
+                const liveOrder = await fetchOrderSnapshotSafe(trxKey);
+                if (liveOrder && (liveOrder.foodStatus === 'courier_delivering' || isTerminalOrderStatus(liveOrder.status))) {
+                    markOrderDismissedLocally(trxKey, 'merchant_popup');
+                    closeModal('modal-merchant-order-popup');
+                    activeMerchantPopupOrder = null;
+                    renderMerchantActiveOrders();
+                    swipeSucceeded = true;
+                    return;
+                }
                 window.__lastMerchSelfDeductAt = Date.now();
                 window.__merchLocalHandoffSet = window.__merchLocalHandoffSet || new Set();
-                window.__merchLocalHandoffSet.add(order.trxId);
+                window.__merchLocalHandoffSet.add(trxKey);
                 const finalMerchBal = await adjustFirestoreAccountBalance('merchants', appState.userData.id, -1500);
                 lastKnownMerchantBalance = finalMerchBal;
                 const handoffPatch = {
@@ -19933,7 +20173,9 @@
                     merchantHandedOverAt: nowMs,
                     merchantFeeDeducted: 1500
                 };
-                await writeOrderDocFast(order.trxId, handoffPatch, true, 5500);
+                await writeOrderDocFast(trxKey, handoffPatch, true, 6500);
+                merchantActiveOrdersCache = merchantActiveOrdersCache.map((x) => x.trxId === trxKey ? { ...x, ...handoffPatch } : x);
+                markOrderDismissedLocally(trxKey, 'merchant_popup');
                 if (appState.userData) {
                     appState.userData.balance = finalMerchBal;
                     if (finalMerchBal < 1500) {
@@ -19946,20 +20188,28 @@
 
                 closeModal('modal-merchant-order-popup');
                 activeMerchantPopupOrder = null;
-                if (source === 'drawer' && activeMerchantDrawerTrxId === order.trxId) {
-                    renderMerchantTransactionDrawer({ ...order, foodStatus: 'courier_delivering', merchantHandedOverAt: nowMs });
+                if (source === 'drawer' && activeMerchantDrawerTrxId === trxKey) {
+                    renderMerchantTransactionDrawer({ ...order, ...handoffPatch });
                 }
+                renderMerchantActiveOrders();
+                swipeSucceeded = true;
                 triggerFeedback('notify');
                 showDialog('Diserahkan ke Kurir', 'Pesanan diserahkan ke driver untuk diantar ke pembeli. Saldo Merchant dipotong Rp 1.500.', 'info');
 
                 resolvePartnerFcmToken(order, 'pax').then((tok) => {
-                    if (tok) sendNativeFcmPush(tok, 'Pesanan Dibawa Kurir!', `Pesanan Anda dari ${order.merchantName || 'Merchant'} sedang diantar driver ke alamat Anda.`, 'food_verified', order.trxId);
+                    if (tok) sendNativeFcmPush(tok, 'Pesanan Dibawa Kurir!', `Pesanan Anda dari ${order.merchantName || 'Merchant'} sedang diantar driver ke alamat Anda.`, 'food_verified', trxKey);
                 }).catch(() => {});
                 resolvePartnerFcmToken(order, 'driver').then((tok) => {
-                    if (tok) sendNativeFcmPush(tok, 'Pesanan Siap Diantar!', `Merchant telah menyerahkan pesanan ${order.trxId}. Segera antar ke ${order.destination || 'pembeli'}.`, 'food_verified', order.trxId);
+                    if (tok) sendNativeFcmPush(tok, 'Pesanan Siap Diantar!', `Merchant telah menyerahkan pesanan ${trxKey}. Segera antar ke ${order.destination || 'pembeli'}.`, 'food_verified', trxKey);
                 }).catch(() => {});
             } catch (err) {
                 showDialog('Gagal Memproses', `Terjadi kendala: ${err?.message || 'Periksa koneksi.'}`, 'error');
+            } finally {
+                inFlightMerchantSwipeSet.delete(trxKey);
+                if (!swipeSucceeded) {
+                    if (source === 'drawer') setupMerchantDrawerSwipe(order);
+                    else setupMerchantPopupSwipe(order);
+                }
             }
         }
 
@@ -20032,12 +20282,12 @@
 
                 const tid = String(sanitized.trxId || '').trim();
                 if (!tid) return;
-                const fs = String(sanitized.foodStatus || '');
-                const st = String(sanitized.status || '');
+                const fs = normalizeOrderStatus(sanitized.foodStatus);
+                const st = normalizeOrderStatus(sanitized.status);
                 const prev = merchantOrderPrevStateMap.get(tid);
 
                 // 1. Orderan baru masuk menunggu verifikasi pembayaran oleh Admin
-                if (fs === 'waiting_admin_verify' && !['cancelled', 'completed'].includes(st)) {
+                if (fs === 'waiting_admin_verify' && !isTerminalOrderStatus(st) && !isTerminalOrderStatus(fs)) {
                     const waitKey = `merch-wait-${tid}-${sanitized.foodPaymentSubmittedAt || sanitized.createdAt || 0}`;
                     if (!hasPersistentSeenEvent(waitKey)) {
                         markPersistentSeenEvent(waitKey);
@@ -20053,10 +20303,10 @@
                 }
 
                 // 2. Orderan sudah terverifikasi Admin & siap diproses Merchant
-                if (fs === 'admin_approved_preparing' && !['cancelled', 'completed'].includes(st) && !sanitized.merchantPreparedAt) {
+                if (fs === 'admin_approved_preparing' && !isTerminalOrderStatus(st) && !isTerminalOrderStatus(fs) && !sanitized.merchantPreparedAt) {
                     const key = `${tid}_${sanitized.adminVerifiedAt || 0}_${sanitized.reactivatedByAdminAt || 0}_${sanitized.offerRound || 0}`;
                     const persistMerchKey = `merch-popup-${key}`;
-                    if (!seenMerchantVerifiedTrx.has(key) && !hasPersistentSeenEvent(persistMerchKey)) {
+                    if (!seenMerchantVerifiedTrx.has(key) && !hasPersistentSeenEvent(persistMerchKey) && !isOrderDismissedLocally(tid, 'merchant_popup')) {
                         seenMerchantVerifiedTrx.add(key);
                         markPersistentSeenEvent(persistMerchKey);
                         const popupHidden = document.getElementById('modal-merchant-order-popup')?.classList.contains('hidden') !== false;
@@ -20075,7 +20325,7 @@
                 }
 
                 // 3. Kurir/Driver tiba di gerai Merchant
-                if ((Boolean(sanitized.driverAtMerchantAt) || st === 'arrived') && !['cancelled', 'completed'].includes(st)) {
+                if ((Boolean(sanitized.driverAtMerchantAt) || st === 'arrived') && !isTerminalOrderStatus(st) && !isTerminalOrderStatus(fs)) {
                     const arrKey = `merch-drv-arr-${tid}-${sanitized.driverAtMerchantAt || 1}`;
                     if (!hasPersistentSeenEvent(arrKey)) {
                         markPersistentSeenEvent(arrKey);
@@ -20091,7 +20341,7 @@
                 }
 
                 // 4. Pesanan mulai diantar ke pembeli (jika berubah dari luar perangkat ini)
-                if (fs === 'courier_delivering' && !['cancelled', 'completed'].includes(st) && !isInitialSnap && prev && prev.foodStatus !== 'courier_delivering') {
+                if (fs === 'courier_delivering' && !isTerminalOrderStatus(st) && !isTerminalOrderStatus(fs) && !isInitialSnap && prev && prev.foodStatus !== 'courier_delivering') {
                     if (!window.__merchLocalHandoffSet?.has(tid)) {
                         const hoKey = `merch-handoff-${tid}`;
                         if (!hasPersistentSeenEvent(hoKey)) {
@@ -20109,9 +20359,16 @@
                 }
 
                 // 5. Pesanan Food selesai diterima pembeli
-                if (st === 'completed' || fs === 'arrived') {
+                if (isCompletedLikeStatus(st) || fs === 'arrived') {
+                    if (activeMerchantPopupOrder?.trxId === tid) {
+                        activeMerchantPopupOrder = null;
+                        closeModal('modal-merchant-order-popup');
+                    }
+                    if (activeMerchantDrawerTrxId === tid) {
+                        closeMerchantTransactionDrawerAnimated();
+                    }
                     const recentlyCompleted = Number(sanitized.completedAt || sanitized.foodArrivedAt || 0) > (nowMs - 3600000);
-                    if ((prev && prev.status !== 'completed' && prev.foodStatus !== 'arrived') || (!isInitialSnap && recentlyCompleted)) {
+                    if ((prev && !isCompletedLikeStatus(prev.status) && prev.foodStatus !== 'arrived') || (!isInitialSnap && recentlyCompleted)) {
                         const doneKey = `merch-done-${tid}`;
                         if (!hasPersistentSeenEvent(doneKey)) {
                             markPersistentSeenEvent(doneKey);
@@ -20128,15 +20385,19 @@
                     }
                 }
 
-                // 6. Pesanan Food dibatalkan (hentikan dering & bersihkan popup/notifikasi)
-                if (st === 'cancelled' || fs === 'cancelled') {
+                // 6. Pesanan Food dibatalkan (hentikan dering & bersihkan popup/laci/notifikasi)
+                if (isCancelledLikeStatus(st) || isCancelledLikeStatus(fs)) {
                     clearNativeOrderNotificationSafe(tid);
+                    markOrderDismissedLocally(tid, 'merchant_popup');
                     if (activeMerchantPopupOrder?.trxId === tid) {
                         activeMerchantPopupOrder = null;
                         closeModal('modal-merchant-order-popup');
                     }
+                    if (activeMerchantDrawerTrxId === tid) {
+                        closeMerchantTransactionDrawerAnimated();
+                    }
                     const recentlyCancelled = Number(sanitized.cancelledAt || 0) > (nowMs - 3600000);
-                    if ((prev && prev.status !== 'cancelled' && prev.foodStatus !== 'cancelled') || (!isInitialSnap && recentlyCancelled)) {
+                    if ((prev && !isCancelledLikeStatus(prev.status) && !isCancelledLikeStatus(prev.foodStatus)) || (!isInitialSnap && recentlyCancelled)) {
                         const cancelKey = `merch-cancel-${tid}-${sanitized.cancelledAt || ''}`;
                         if (!hasPersistentSeenEvent(cancelKey)) {
                             markPersistentSeenEvent(cancelKey);
