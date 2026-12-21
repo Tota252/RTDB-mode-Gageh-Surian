@@ -139,51 +139,7 @@ object BackgroundFirestorePoller {
         }
 
         val appCtx = context.applicationContext
-        val authToken = getOrFetchAnonymousToken(appCtx)
-        val nowMs = System.currentTimeMillis()
-
-        // Mirror token into RTDB so partner devices / reads always get fresh token without Firestore reads
-        patchRtdbNode(
-            appCtx,
-            "rtdb_users/$cleanCol/$cleanId",
-            JSONObject().apply {
-                put("fcmToken", cleanToken)
-                put("fcmTokenUpdatedAt", nowMs)
-            },
-            authToken
-        )
-
-        val url = "$FIRESTORE_BASE/$cleanCol/$cleanId" +
-            "?updateMask.fieldPaths=fcmToken&updateMask.fieldPaths=fcmTokenUpdatedAt"
-        val body = JSONObject().apply {
-            put("fields", JSONObject().apply {
-                put("fcmToken", JSONObject().put("stringValue", cleanToken))
-                put("fcmTokenUpdatedAt", JSONObject().put("integerValue", nowMs.toString()))
-            })
-        }.toString()
-        var currentToken = authToken
-        for (attempt in 0..1) {
-            val reqBuilder = Request.Builder().url(url).patch(body.toRequestBody(JSON_MEDIA))
-            if (!currentToken.isNullOrBlank()) reqBuilder.header("Authorization", "Bearer $currentToken")
-            val outcome = try {
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                    if (resp.code == 401 && attempt == 0) {
-                        cachedIdToken = null
-                        SessionPrefs.clearCachedAuthToken(appCtx)
-                        currentToken = getOrFetchAnonymousToken(appCtx, forceRefresh = true)
-                        null
-                    } else if (resp.isSuccessful) {
-                        true to "HTTP ${resp.code} OK"
-                    } else {
-                        false to "HTTP ${resp.code}"
-                    }
-                }
-            } catch (e: Exception) {
-                false to "Network error: ${e.message ?: "unknown"}"
-            }
-            if (outcome != null) return outcome
-        }
-        return false to "auth_retry_failed"
+        return SupabaseClient.patchFcmToken(appCtx, cleanCol, cleanId, cleanToken)
     }
 
     suspend fun pollOnce(context: Context) {
@@ -205,6 +161,106 @@ object BackgroundFirestorePoller {
             lastQueryError = ""
             lastOrderPollNote = ""
 
+            if (!SupabaseClient.isConfigured()) {
+                SessionPrefs.recordBgPoll(appCtx, "[SB] Belum dikonfigurasi (isi Secrets panel)")
+                return
+            }
+
+            // Supabase lightweight background check (zero Firestore/RTDB requests)
+            var sbNote = "[SB] OK"
+            runCatching {
+                if ((nowMs - lastAppConfigPollMs) >= 120_000L) {
+                    lastAppConfigPollMs = nowMs
+                    val cfgArr = SupabaseClient.restGetArray(
+                        appCtx,
+                        "app_config?id=eq.web_ota&select=id,data",
+                        requireAuth = false
+                    )
+                    val cfgData = cfgArr?.optJSONObject(0)?.optJSONObject("data")
+                    if (cfgData != null) {
+                        val htmlUrl = cfgData.optString("otaHtmlUrl").ifBlank { cfgData.optString("htmlUrl") }
+                        val manifestUrl = cfgData.optString("otaManifestUrl").ifBlank { cfgData.optString("manifestUrl") }
+                        val otaVer = cfgData.optString("otaVersion").ifBlank { cfgData.optString("version") }
+                        val otaUpd = cfgData.optLong("otaUpdatedAt", cfgData.optLong("updatedAt", 0L))
+                        val otaTitle = cfgData.optString("otaTitle")
+                        val otaMsg = cfgData.optString("otaMessage")
+                        if (htmlUrl.isNotBlank() || otaVer.isNotBlank()) {
+                            val changed = OtaWebUpdateManager.onRemoteConfigHint(
+                                context = appCtx,
+                                htmlUrl = htmlUrl,
+                                manifestUrl = manifestUrl,
+                                otaVersion = otaVer,
+                                otaUpdatedAt = otaUpd,
+                                customTitle = otaTitle,
+                                customMessage = otaMsg
+                            )
+                            if (changed) {
+                                OtaWebUpdateManager.checkAndApplyUpdateIfDue(appCtx, force = true)
+                            }
+                        }
+                    }
+                }
+                val tokenReady = SupabaseClient.getValidAccessToken(appCtx) != null
+                if (tokenReady && (nowMs - lastAdminNotifPollMs) >= 60_000L) {
+                    lastAdminNotifPollMs = nowMs
+                    val uidEnc = java.net.URLEncoder.encode(session.userId, "UTF-8")
+                    val notifs = SupabaseClient.restGetArray(
+                        appCtx,
+                        "status_notifications?target_id=eq.$uidEnc&order=created_at.desc&limit=5&select=id,data"
+                    )
+                    if (notifs != null) {
+                        for (i in 0 until notifs.length()) {
+                            val item = notifs.optJSONObject(i) ?: continue
+                            val nid = item.optString("id")
+                            val nd = item.optJSONObject("data") ?: continue
+                            val key = "sb_notif_$nid"
+                            if (nid.isNotBlank() && !SessionPrefs.hasSeenEvent(appCtx, key)) {
+                                SessionPrefs.markEventSeen(appCtx, key)
+                                val title = nd.optString("title", "Info Gageh Surian")
+                                val msg = nd.optString("message", nd.optString("body", ""))
+                                if (msg.isNotBlank()) {
+                                    GagehNotificationEngine.notify(appCtx, title, msg, key, urgent = false)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (tokenReady && (nowMs - lastDriverTopupPollMs) >= 90_000L) {
+                    lastDriverTopupPollMs = nowMs
+                    val uidEnc = java.net.URLEncoder.encode(session.userId, "UTF-8")
+                    val topups = SupabaseClient.restGetArray(
+                        appCtx,
+                        "topups?account_id=eq.$uidEnc&order=updated_at.desc&limit=5&select=id,status,amount,reject_reason"
+                    )
+                    if (topups != null) {
+                        for (i in 0 until topups.length()) {
+                            val t = topups.optJSONObject(i) ?: continue
+                            val tid = t.optString("id")
+                            val st = t.optString("status").lowercase()
+                            val prev = SessionPrefs.getTopupStatus(appCtx, tid)
+                            if (tid.isNotBlank() && prev == "pending" && (st == "approved" || st == "rejected")) {
+                                SessionPrefs.setTopupStatus(appCtx, tid, st)
+                                val amt = t.optLong("amount", 0L)
+                                val amtStr = NumberFormat.getNumberInstance(Locale("id", "ID")).format(amt)
+                                val title = if (st == "approved") "Top Up Disetujui" else "Top Up Ditolak"
+                                val body = if (st == "approved") {
+                                    "Saldo Anda telah ditambahkan sebesar Rp $amtStr."
+                                } else {
+                                    t.optString("reject_reason").ifBlank { "Silakan cek kembali bukti transfer Anda." }
+                                }
+                                GagehNotificationEngine.notify(appCtx, title, body, "sb_topup_${tid}_$st", urgent = true)
+                            }
+                        }
+                    }
+                }
+                if (!tokenReady) sbNote = "[SB] Menunggu sesi login"
+            }.onFailure { err ->
+                sbNote = "[SB] err: ${err.javaClass.simpleName}"
+            }
+            SessionPrefs.recordBgPoll(appCtx, sbNote)
+            return
+
+            @Suppress("UNREACHABLE_CODE")
             val token = getOrFetchAnonymousToken(appCtx)
             val rtdbBase = resolveRtdbBaseUrl(appCtx, token)
             val rtdbReady = rtdbBase != null

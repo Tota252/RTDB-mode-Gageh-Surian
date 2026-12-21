@@ -2977,9 +2977,7 @@
         };
     </script>
 
-    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
+    <script src="supabase-compat.js"></script>
 
     <script>
         const firebaseConfig = {
@@ -5249,6 +5247,9 @@
         }
 
         async function rtdbRequest(path, method = 'GET', bodyObj = null, timeoutMs = 4500) {
+            if (window.SupabaseCompat && typeof window.SupabaseCompat.rtdbRequest === 'function') {
+                return await window.SupabaseCompat.rtdbRequest(path, method, bodyObj, timeoutMs);
+            }
             if (RTDB_DISABLED) return { ok: false, disabled: true, notProvisioned: true, data: null };
             const base = await resolveActiveRtdbBaseUrl(2600);
             if (!base) return { ok: false, notProvisioned: true, data: null };
@@ -5549,7 +5550,21 @@
 
             let reconnectDelayMs = 1200;
             const connectSse = async (doCatchUp = false) => {
-                if (closed || typeof EventSource !== 'function') return;
+                if (closed) return;
+                if (window.SupabaseCompat && typeof window.SupabaseCompat.subscribeTable === 'function') {
+                    const seg0 = String(cleanPath || '').split('/')[0] || '';
+                    const tbl = seg0.replace(/^rtdb_/, '');
+                    const targetTbl = tbl === 'sync_ver' ? 'orders' : (tbl === 'users' ? (String(cleanPath).split('/')[1] || 'drivers') : (tbl === 'public_catalog' ? 'food_menus' : tbl));
+                    const unsub = window.SupabaseCompat.subscribeTable(targetTbl, () => {
+                        if (closed) return;
+                        lastSseEventAt = Date.now();
+                        void pollOnce(true);
+                    });
+                    if (doCatchUp) void pollOnce(true);
+                    es = { close: () => { try { unsub(); } catch (_) {} } };
+                    return;
+                }
+                if (typeof EventSource !== 'function') return;
                 const base = await resolveActiveRtdbBaseUrl(2600).catch(() => '');
                 if (closed || !base) return;
                 const idToken = getFastCachedFirebaseIdToken() || await getOptionalFirebaseIdToken().catch(() => '');
@@ -5944,6 +5959,17 @@
 
         async function fetchFirestoreDocViaRestSafe(colName, docId, timeoutMs = 4500, fieldPaths = null, signalNotFound = false) {
             if (!colName || !docId) return null;
+            if (window.SupabaseCompat && window.SupabaseCompat.isConfigured && window.SupabaseCompat.isConfigured()) {
+                try {
+                    const doc = await window.SupabaseCompat.getDocRaw(String(colName).trim(), String(docId).trim());
+                    if (!doc) return signalNotFound ? { __notFound: true } : null;
+                    if (!doc.id) doc.id = String(docId).trim();
+                    if (String(colName).trim() === 'orders' && !doc.trxId) doc.trxId = String(docId).trim();
+                    return doc;
+                } catch (_) {
+                    return null;
+                }
+            }
             if (isFirestoreQuotaCoolingDown()) return null;
             const col = String(colName).trim();
             const id = String(docId).trim();
@@ -9923,6 +9949,10 @@
         }
 
         async function writeDriverDocSafe(driverId, payloadObj, isMerge = false) {
+            if (window.SupabaseCompat && window.SupabaseCompat.isConfigured && window.SupabaseCompat.isConfigured()) {
+                await window.SupabaseCompat.writeDocRaw('drivers', String(driverId), payloadObj || {}, Boolean(isMerge));
+                return;
+            }
             const rtdbPayload = { ...payloadObj };
             delete rtdbPayload.balance;
             delete rtdbPayload.__allowRtdbBalanceWrite;
@@ -10052,6 +10082,23 @@
         async function runFirestoreQueryViaRest(collectionId, fieldPath, op, restValue, limit = 120, timeoutMs = 5000, selectFields = null) {
             const col = String(collectionId || '').trim();
             if (!col) return [];
+            if (window.SupabaseCompat && window.SupabaseCompat.isConfigured && window.SupabaseCompat.isConfigured()) {
+                const unwrapRestVal = (v) => {
+                    if (v === null || v === undefined || typeof v !== 'object') return v;
+                    if ('stringValue' in v) return String(v.stringValue);
+                    if ('booleanValue' in v) return Boolean(v.booleanValue);
+                    if ('integerValue' in v) return Number(v.integerValue);
+                    if ('doubleValue' in v) return Number(v.doubleValue);
+                    if ('nullValue' in v) return null;
+                    if (v.arrayValue && Array.isArray(v.arrayValue.values)) return v.arrayValue.values.map(unwrapRestVal);
+                    return v;
+                };
+                const wheres = [];
+                if (fieldPath && restValue !== undefined) {
+                    wheres.push({ field: fieldPath, op: op === 'IN' ? 'in' : '==', value: unwrapRestVal(restValue) });
+                }
+                return await window.SupabaseCompat.fsRestRunQuery(col, wheres, [], Math.max(1, Number(limit) || 120));
+            }
             if (isFirestoreQuotaCoolingDown()) throw createFirestoreQuotaError();
             const structuredQuery = {
                 from: [{ collectionId: col }],
@@ -10131,6 +10178,10 @@
         }
 
         async function writeOrderDocFast(trxId, orderPayload, isMerge = false, timeoutMs = 5500) {
+            if (window.SupabaseCompat && window.SupabaseCompat.isConfigured && window.SupabaseCompat.isConfigured()) {
+                await window.SupabaseCompat.writeDocRaw('orders', String(trxId), orderPayload || {}, Boolean(isMerge));
+                return true;
+            }
             const fields = {};
             Object.keys(orderPayload).forEach((k) => {
                 if (orderPayload[k] !== undefined) fields[k] = encodeFirestoreRestValue(orderPayload[k]);
@@ -10516,20 +10567,43 @@
 
         async function syncWebFirebaseAuthWithGoogle(gRes) {
             try {
-                if (auth && gRes?.idToken && typeof firebase !== 'undefined' && firebase.auth?.GoogleAuthProvider) {
-                    const cred = firebase.auth.GoogleAuthProvider.credential(gRes.idToken);
-                    const signed = await withTimeoutPromise(auth.signInWithCredential(cred), 4000, 'Web Google auth timeout').catch(() => null);
-                    if (signed?.user) {
-                        currentUserAuth = signed.user;
-                        return currentUserAuth;
+                if (window.SupabaseCompat && gRes?.supabaseAccessToken) {
+                    const sess = window.SupabaseCompat.persistSession({
+                        accessToken: gRes.supabaseAccessToken,
+                        refreshToken: gRes.supabaseRefreshToken || '',
+                        expiresAtMs: Number(gRes.supabaseExpiresAtMs || (Date.now() + 3600000)),
+                        userId: gRes.supabaseUserId || '',
+                        email: gRes.email || '',
+                        displayName: gRes.displayName || '',
+                        photoUrl: gRes.photoUrl || ''
+                    });
+                    if (gRes.email) {
+                        window.SupabaseCompat.linkAuthUidBestEffort(gRes.email).catch(() => {});
                     }
-                    if (auth.currentUser) {
-                        currentUserAuth = auth.currentUser;
+                    if (sess) {
+                        currentUserAuth = {
+                            uid: sess.userId,
+                            email: sess.email,
+                            displayName: sess.displayName,
+                            photoURL: sess.photoUrl,
+                            getIdToken: async () => await window.SupabaseCompat.getValidAccessToken()
+                        };
                         return currentUserAuth;
                     }
                 }
+                if (window.SupabaseCompat && window.SupabaseCompat.loadSession()) {
+                    const existing = window.SupabaseCompat.loadSession();
+                    currentUserAuth = {
+                        uid: existing.userId,
+                        email: existing.email,
+                        displayName: existing.displayName,
+                        photoURL: existing.photoUrl,
+                        getIdToken: async () => await window.SupabaseCompat.getValidAccessToken()
+                    };
+                    return currentUserAuth;
+                }
             } catch (_) {}
-            return await withTimeoutPromise(ensureFirebaseAuth(), 3500, 'Auth timeout').catch(() => null);
+            return currentUserAuth || { uid: 'guest-' + Date.now() };
         }
 
         async function findDriverByGoogleAccount(uid, email, gRes = null) {
@@ -15602,6 +15676,10 @@
 
         async function writeGenericDocSafe(colName, docId, payloadObj, isMerge = false) {
             const cleanCol = String(colName || '').trim();
+            if (window.SupabaseCompat && window.SupabaseCompat.isConfigured && window.SupabaseCompat.isConfigured()) {
+                await window.SupabaseCompat.writeDocRaw(cleanCol, String(docId), payloadObj || {}, Boolean(isMerge));
+                return true;
+            }
             const shouldMirrorRtdb = ['drivers', 'merchants', 'passengers', 'food_menus', 'orders', 'topups', 'cs_reports', 'account_locations', 'device_locations', 'app_config', 'server_configs', 'broadcasts', 'status_notifications'].includes(cleanCol);
 
             if (isFirestoreQuotaCoolingDown() && shouldMirrorRtdb) {

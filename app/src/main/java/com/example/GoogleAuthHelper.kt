@@ -24,6 +24,7 @@ import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
@@ -52,8 +53,16 @@ object GoogleAuthHelper {
     ) {
         val mySeq = attemptSeqCounter.incrementAndGet()
         val appCtx = activity.applicationContext
-        if (!FcmTokenManager.ensureFirebaseInitialized(appCtx)) {
-            deliverResult(mySeq, onResultJson, errorJson(cancelled = false, message = "Firebase belum siap di perangkat ini."))
+        if (!SupabaseClient.isConfigured()) {
+            deliverResult(
+                mySeq,
+                onResultJson,
+                errorJson(
+                    cancelled = false,
+                    message = "Konfigurasi SUPABASE_URL atau SUPABASE_PUBLISHABLE_KEY belum diisi di panel Secrets AI Studio.",
+                    detail = "SUPABASE_NOT_CONFIGURED"
+                )
+            )
             return
         }
 
@@ -71,8 +80,11 @@ object GoogleAuthHelper {
         }
 
         activeSignInJob?.cancel()
+        val (rawNonce, hashedNonce) = SupabaseClient.generateNoncePair()
         val credentialManager = CredentialManager.create(activity)
-        val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
+        val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId)
+            .setNonce(hashedNonce)
+            .build()
         val request = GetCredentialRequest.Builder()
             .addCredentialOption(signInOption)
             .build()
@@ -92,29 +104,51 @@ object GoogleAuthHelper {
                         )
                         return@launch
                     }
-                    val firebaseCredential = GoogleAuthProvider.getCredential(idToken, null)
-                    val authUser = withTimeout(FIREBASE_AUTH_TIMEOUT_MS) {
-                        signInFirebaseCredential(firebaseCredential)
-                    }
-                    val email = (authUser?.email ?: googleCred.id).trim().lowercase()
-                    val displayName = (authUser?.displayName ?: googleCred.displayName ?: "").trim()
-                    val photoUrl = (authUser?.photoUrl?.toString() ?: googleCred.profilePictureUri?.toString() ?: "").trim()
-                    val uid = authUser?.uid?.trim().orEmpty()
-
-                    val valid = uid.isNotBlank() && email.isNotBlank()
-                    val json = JSONObject().apply {
-                        put("ok", valid)
-                        put("cancelled", false)
-                        put("uid", uid)
-                        put("email", email)
-                        put("displayName", displayName)
-                        put("photoUrl", photoUrl)
-                        put("idToken", idToken)
-                        if (!valid) {
-                            put("error", "Data akun Google (UID/Email) tidak lengkap setelah autentikasi.")
+                    val sbResult = withTimeout(FIREBASE_AUTH_TIMEOUT_MS) {
+                        withContext(Dispatchers.IO) {
+                            SupabaseClient.exchangeGoogleIdToken(appCtx, idToken, rawNonce)
                         }
-                    }.toString()
-                    deliverResult(mySeq, onResultJson, json)
+                    }
+                    when (sbResult) {
+                        is SupabaseAuthResult.Error -> {
+                            deliverResult(
+                                mySeq,
+                                onResultJson,
+                                errorJson(
+                                    cancelled = false,
+                                    message = sbResult.message,
+                                    detail = sbResult.detail
+                                )
+                            )
+                        }
+                        is SupabaseAuthResult.Success -> {
+                            val s = sbResult.session
+                            val email = s.email.ifBlank { googleCred.id }.trim().lowercase()
+                            val displayName = s.displayName.ifBlank { googleCred.displayName.orEmpty() }.trim()
+                            val photoUrl = s.photoUrl.ifBlank { googleCred.profilePictureUri?.toString().orEmpty() }.trim()
+                            val uid = s.userId
+                            val valid = uid.isNotBlank() && email.isNotBlank()
+                            val json = JSONObject().apply {
+                                put("ok", valid)
+                                put("cancelled", false)
+                                put("uid", uid)
+                                put("email", email)
+                                put("displayName", displayName)
+                                put("photoUrl", photoUrl)
+                                put("idToken", idToken)
+                                put("supabaseUserId", s.userId)
+                                put("supabaseAccessToken", s.accessToken)
+                                put("supabaseRefreshToken", s.refreshToken)
+                                put("supabaseExpiresAtMs", s.expiresAtMs)
+                                put("supabaseUrl", SupabaseClient.getUrl())
+                                put("supabasePublishableKey", SupabaseClient.getPublishableKey())
+                                if (!valid) {
+                                    put("error", "Data akun Google (UID/Email) tidak lengkap setelah autentikasi Supabase.")
+                                }
+                            }.toString()
+                            deliverResult(mySeq, onResultJson, json)
+                        }
+                    }
                 } else {
                     deliverResult(
                         mySeq,
@@ -233,6 +267,8 @@ object GoogleAuthHelper {
     fun signOut(context: Context, scope: CoroutineScope) {
         val appCtx = context.applicationContext
         val credentialManager = CredentialManager.create(appCtx)
+        val prevToken = SessionPrefs.getSupabaseSession(appCtx).accessToken
+        SessionPrefs.clearSupabaseSession(appCtx)
         scope.launch {
             withContext(NonCancellable) {
                 runCatching {
@@ -240,10 +276,8 @@ object GoogleAuthHelper {
                 }.onFailure { err ->
                     Log.w(TAG, "Failed to clear credential state: ${err.message}")
                 }
-                runCatching {
-                    if (FcmTokenManager.ensureFirebaseInitialized(appCtx)) {
-                        Firebase.auth.signOut()
-                    }
+                withContext(Dispatchers.IO) {
+                    SupabaseClient.signOutRemote(prevToken)
                 }
             }
         }

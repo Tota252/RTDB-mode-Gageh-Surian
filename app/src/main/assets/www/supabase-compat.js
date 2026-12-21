@@ -1,0 +1,1691 @@
+/* ============================================================================
+ * GAGEH SURIAN — Supabase Compatibility Layer (Zero External Dependency)
+ * Drop-in replacement for Firebase Firestore, RTDB, Auth & Storage.
+ * - Uses Supabase PostgREST + Phoenix Realtime WebSocket + Storage + Auth
+ * - Works offline-friendly inside Android WebView (no CDN required)
+ * - Syncs Google Sign-In session with native AndroidBridge
+ * - Supports Google OAuth redirect for standalone Admin Kontrol HTML
+ * ============================================================================ */
+(function (global) {
+  'use strict';
+
+  const DEFAULT_SUPABASE_URL = 'https://okjabddqnquodfobqtoj.supabase.co';
+  const STORAGE_URL_KEY = 'gageh_supabase_url_v1';
+  const STORAGE_KEY_KEY = 'gageh_supabase_publishable_key_v1';
+  const STORAGE_SESSION_KEY = 'gageh_supabase_session_v1';
+  const PUBLIC_BUCKET = 'gageh-public';
+  const PRIVATE_BUCKET = 'gageh-private';
+
+  const KNOWN_TABLES = new Set([
+    'drivers',
+    'passengers',
+    'merchants',
+    'food_menus',
+    'orders',
+    'order_messages',
+    'topups',
+    'account_locations',
+    'cs_reports',
+    'app_config',
+    'server_configs',
+    'status_notifications',
+    'broadcasts',
+    'deleted_accounts',
+    'calls',
+    'call_candidates',
+    'admin_users',
+  ]);
+
+  const PRIVATE_FIELD_RE = /ktp|sim|stnk|proof|bukti|verif|forwardedpayment/i;
+  const PRIVATE_PATH_PREFIXES = ['migrated/', 'admin/'];
+
+  const isUuidPrefix = (s) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\//i.test(s);
+
+  function hasNativeBridge() {
+    return !!(global.AndroidBridge && typeof global.AndroidBridge.isNativeAndroidApp === 'function');
+  }
+
+  function safeGetStorage(key) {
+    try { return String(localStorage.getItem(key) || '').trim(); } catch (_) { return ''; }
+  }
+  function safeSetStorage(key, val) {
+    try {
+      if (val === null || val === undefined || val === '') localStorage.removeItem(key);
+      else localStorage.setItem(key, String(val));
+    } catch (_) {}
+  }
+
+  function getConfig() {
+    let url = '';
+    let key = '';
+    if (global.__GAGEH_SUPABASE_CONFIG__) {
+      url = String(global.__GAGEH_SUPABASE_CONFIG__.url || '').trim();
+      key = String(global.__GAGEH_SUPABASE_CONFIG__.publishableKey || global.__GAGEH_SUPABASE_CONFIG__.anonKey || '').trim();
+    }
+    if (!url && hasNativeBridge() && typeof global.AndroidBridge.getSupabaseUrl === 'function') {
+      try { url = String(global.AndroidBridge.getSupabaseUrl() || '').trim(); } catch (_) {}
+    }
+    if (!key && hasNativeBridge() && typeof global.AndroidBridge.getSupabasePublishableKey === 'function') {
+      try { key = String(global.AndroidBridge.getSupabasePublishableKey() || '').trim(); } catch (_) {}
+    }
+    if (!url) url = safeGetStorage(STORAGE_URL_KEY) || DEFAULT_SUPABASE_URL;
+    if (!key) key = safeGetStorage(STORAGE_KEY_KEY);
+    return {
+      url: url.replace(/\/+$/, ''),
+      publishableKey: key,
+    };
+  }
+
+  function setConfig(url, publishableKey) {
+    if (url) safeSetStorage(STORAGE_URL_KEY, String(url).trim().replace(/\/+$/, ''));
+    if (publishableKey !== undefined) safeSetStorage(STORAGE_KEY_KEY, String(publishableKey || '').trim());
+    if (realtimeSocket) {
+      try { realtimeSocket.close(); } catch (_) {}
+      realtimeSocket = null;
+    }
+    return isConfigured();
+  }
+
+  function isConfigured() {
+    const c = getConfig();
+    return Boolean(c.url && c.url.startsWith('https://') && c.publishableKey);
+  }
+
+  // -------------------------------------------------------------------------
+  // AUTH & SESSION
+  // -------------------------------------------------------------------------
+  let memorySession = null;
+  let refreshPromise = null;
+  const authListeners = new Set();
+
+  function parseJwtPayload(token) {
+    try {
+      const part = String(token || '').split('.')[1];
+      if (!part) return null;
+      const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
+      const json = decodeURIComponent(atob(b64).split('').map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2)).join(''));
+      return JSON.parse(json);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function normalizeSession(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const accessToken = String(raw.accessToken || raw.access_token || '').trim();
+    const refreshToken = String(raw.refreshToken || raw.refresh_token || '').trim();
+    if (!accessToken) return null;
+    const jwt = parseJwtPayload(accessToken) || {};
+    const expiresAtMs = Number(
+      raw.expiresAtMs ||
+      (raw.expires_at ? Number(raw.expires_at) * 1000 : 0) ||
+      (raw.expires_in ? Date.now() + Number(raw.expires_in) * 1000 : 0) ||
+      (jwt.exp ? Number(jwt.exp) * 1000 : Date.now() + 3600000)
+    );
+    const userObj = raw.user || {};
+    const userId = String(raw.userId || userObj.id || jwt.sub || '').trim();
+    const email = String(raw.email || userObj.email || jwt.email || '').trim().toLowerCase();
+    const displayName = String(
+      raw.displayName || userObj.user_metadata?.full_name || userObj.user_metadata?.name || jwt.user_metadata?.full_name || ''
+    ).trim();
+    const photoUrl = String(
+      raw.photoUrl || userObj.user_metadata?.avatar_url || userObj.user_metadata?.picture || jwt.user_metadata?.avatar_url || ''
+    ).trim();
+    return {
+      accessToken,
+      refreshToken,
+      expiresAtMs,
+      userId,
+      email,
+      displayName,
+      photoUrl,
+    };
+  }
+
+  function loadSession() {
+    if (memorySession && memorySession.accessToken) return memorySession;
+    if (hasNativeBridge() && typeof global.AndroidBridge.getSupabaseSessionJson === 'function') {
+      try {
+        const raw = global.AndroidBridge.getSupabaseSessionJson();
+        if (raw) {
+          const norm = normalizeSession(JSON.parse(raw));
+          if (norm) { memorySession = norm; return norm; }
+        }
+      } catch (_) {}
+    }
+    const stored = safeGetStorage(STORAGE_SESSION_KEY);
+    if (stored) {
+      try {
+        const norm = normalizeSession(JSON.parse(stored));
+        if (norm) { memorySession = norm; return norm; }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function persistSession(sess) {
+    memorySession = sess ? normalizeSession(sess) : null;
+    if (!memorySession) {
+      safeSetStorage(STORAGE_SESSION_KEY, '');
+      if (hasNativeBridge() && typeof global.AndroidBridge.clearSupabaseSession === 'function') {
+        try { global.AndroidBridge.clearSupabaseSession(); } catch (_) {}
+      }
+      emitAuthState();
+      pushRealtimeAccessToken('');
+      return null;
+    }
+    const json = JSON.stringify(memorySession);
+    safeSetStorage(STORAGE_SESSION_KEY, json);
+    if (hasNativeBridge() && typeof global.AndroidBridge.saveSupabaseSessionJson === 'function') {
+      try { global.AndroidBridge.saveSupabaseSessionJson(json); } catch (_) {}
+    }
+    emitAuthState();
+    pushRealtimeAccessToken(memorySession.accessToken);
+    return memorySession;
+  }
+
+  function consumeOAuthHashIfPresent() {
+    try {
+      const hash = String(global.location?.hash || '');
+      if (!hash || (!hash.includes('access_token=') && !hash.includes('error_description='))) return null;
+      const params = new URLSearchParams(hash.replace(/^#/, ''));
+      const errDesc = params.get('error_description') || params.get('error');
+      if (errDesc) {
+        console.warn('Supabase OAuth error:', errDesc);
+        return { error: errDesc };
+      }
+      const accessToken = params.get('access_token');
+      if (!accessToken) return null;
+      const sess = persistSession({
+        access_token: accessToken,
+        refresh_token: params.get('refresh_token') || '',
+        expires_in: Number(params.get('expires_in') || 3600),
+      });
+      try {
+        global.history.replaceState(null, '', global.location.pathname + global.location.search);
+      } catch (_) {}
+      return sess;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function toCompatUser(sess) {
+    if (!sess) return null;
+    return {
+      uid: sess.userId,
+      email: sess.email,
+      displayName: sess.displayName,
+      photoURL: sess.photoUrl,
+      isAnonymous: false,
+      emailVerified: true,
+      getIdToken: async (forceRefresh) => {
+        const tok = await getValidAccessToken(Boolean(forceRefresh));
+        return tok || '';
+      },
+      providerData: [{
+        providerId: 'google.com',
+        uid: sess.userId,
+        email: sess.email,
+        displayName: sess.displayName,
+        photoURL: sess.photoUrl,
+      }],
+    };
+  }
+
+  function emitAuthState() {
+    const u = toCompatUser(loadSession());
+    authListeners.forEach((cb) => {
+      try { cb(u); } catch (_) {}
+    });
+  }
+
+  async function refreshAccessToken() {
+    const sess = loadSession();
+    const cfg = getConfig();
+    if (!sess || !sess.refreshToken || !cfg.url || !cfg.publishableKey) return null;
+    if (refreshPromise) return refreshPromise;
+    refreshPromise = (async () => {
+      try {
+        const resp = await fetch(`${cfg.url}/auth/v1/token?grant_type=refresh_token`, {
+          method: 'POST',
+          headers: {
+            'apikey': cfg.publishableKey,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ refresh_token: sess.refreshToken }),
+        });
+        if (!resp.ok) return null;
+        const json = await resp.json();
+        return persistSession({
+          access_token: json.access_token,
+          refresh_token: json.refresh_token || sess.refreshToken,
+          expires_in: json.expires_in || 3600,
+          user: json.user,
+        });
+      } catch (_) {
+        return null;
+      } finally {
+        refreshPromise = null;
+      }
+    })();
+    return refreshPromise;
+  }
+
+  async function getValidAccessToken(forceRefresh = false) {
+    const sess = loadSession();
+    if (!sess) return '';
+    if (!forceRefresh && sess.expiresAtMs - Date.now() > 60000) return sess.accessToken;
+    const refreshed = await refreshAccessToken();
+    return refreshed ? refreshed.accessToken : (sess.expiresAtMs > Date.now() ? sess.accessToken : '');
+  }
+
+  function startGoogleOAuth(redirectTo) {
+    const cfg = getConfig();
+    if (!cfg.url) throw new Error('Supabase URL belum dikonfigurasi.');
+    const target = redirectTo || (global.location.href.split('#')[0]);
+    const authUrl = `${cfg.url}/auth/v1/authorize?provider=google&redirect_to=${encodeURIComponent(target)}`;
+    global.location.href = authUrl;
+  }
+
+  async function signOut() {
+    const sess = loadSession();
+    const cfg = getConfig();
+    if (sess && sess.accessToken && cfg.url && cfg.publishableKey) {
+      try {
+        await fetch(`${cfg.url}/auth/v1/logout`, {
+          method: 'POST',
+          headers: {
+            'apikey': cfg.publishableKey,
+            'Authorization': `Bearer ${sess.accessToken}`,
+          },
+        });
+      } catch (_) {}
+    }
+    persistSession(null);
+  }
+
+  async function checkIsAdmin() {
+    const tok = await getValidAccessToken();
+    if (!tok) return false;
+    try {
+      const res = await rpc('is_admin', {});
+      return res === true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function linkAuthUidBestEffort(email) {
+    const sess = loadSession();
+    const targetEmail = String(email || sess?.email || '').trim().toLowerCase();
+    if (!sess?.userId || !targetEmail) return;
+    const tok = await getValidAccessToken();
+    if (!tok) return;
+    const cfg = getConfig();
+    const hdr = {
+      'apikey': cfg.publishableKey,
+      'Authorization': `Bearer ${tok}`,
+      'Content-Type': 'application/json',
+      'Prefer': 'return=minimal',
+    };
+    for (const tbl of ['drivers', 'passengers', 'merchants']) {
+      try {
+        await fetch(`${cfg.url}/rest/v1/${tbl}?email=ilike.${encodeURIComponent(targetEmail)}&auth_uid=is.null`, {
+          method: 'PATCH',
+          headers: hdr,
+          body: JSON.stringify({ auth_uid: sess.userId }),
+        });
+      } catch (_) {}
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // LOW-LEVEL REST / RPC / STORAGE
+  // -------------------------------------------------------------------------
+  async function apiHeaders(extra = {}, requireAuth = false) {
+    const cfg = getConfig();
+    const tok = await getValidAccessToken();
+    const authBearer = tok || (requireAuth ? '' : cfg.publishableKey);
+    const hdr = {
+      'apikey': cfg.publishableKey,
+      ...extra,
+    };
+    if (authBearer) hdr['Authorization'] = `Bearer ${authBearer}`;
+    return hdr;
+  }
+
+  async function restFetch(path, options = {}, timeoutMs = 9000) {
+    const cfg = getConfig();
+    if (!cfg.url || !cfg.publishableKey) {
+      throw new Error('Konfigurasi Supabase (URL / Publishable Key) belum diatur.');
+    }
+    const hdr = await apiHeaders(options.headers || {});
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const tid = ac ? setTimeout(() => { try { ac.abort(); } catch (_) {} }, timeoutMs) : null;
+    try {
+      const resp = await fetch(`${cfg.url}/rest/v1/${path}`, {
+        ...options,
+        headers: hdr,
+        signal: ac ? ac.signal : undefined,
+        cache: 'no-store',
+      });
+      if (!resp.ok) {
+        let msg = `Supabase HTTP ${resp.status}`;
+        try {
+          const errBody = await resp.json();
+          if (errBody?.message) msg = errBody.message;
+          else if (errBody?.hint) msg = errBody.hint;
+        } catch (_) {}
+        const err = new Error(msg);
+        err.httpStatus = resp.status;
+        throw err;
+      }
+      if (resp.status === 204) return null;
+      const text = await resp.text();
+      return text ? JSON.parse(text) : null;
+    } finally {
+      if (tid) clearTimeout(tid);
+    }
+  }
+
+  async function rpc(fnName, args = {}, timeoutMs = 10000) {
+    return await restFetch(`rpc/${encodeURIComponent(fnName)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(args || {}),
+    }, timeoutMs);
+  }
+
+  // Storage helpers with signed URL cache
+  const signedUrlCache = new Map(); // path -> { url, expMs }
+
+  function sanitizeStorageSegment(s) {
+    return String(s || 'item').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+  }
+
+  function dataUrlToBlob(dataUrl) {
+    const m = String(dataUrl || '').match(/^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (!m) return null;
+    const mimeRaw = m[1].toLowerCase();
+    const mime = mimeRaw === 'image/jpg' ? 'image/jpeg' : mimeRaw;
+    const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : mime === 'image/gif' ? 'gif' : 'jpg';
+    const bin = atob(m[2].replace(/\s+/g, ''));
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return { blob: new Blob([arr], { type: mime }), mime, ext };
+  }
+
+  async function uploadDataUrl(dataUrl, bucket, objectPath) {
+    const parsed = dataUrlToBlob(dataUrl);
+    if (!parsed) return dataUrl;
+    const cfg = getConfig();
+    if (!cfg.url || !cfg.publishableKey) return dataUrl;
+    const tok = await getValidAccessToken();
+    const cleanPath = String(objectPath || '').replace(/^\/+/, '');
+    const fullPath = cleanPath.endsWith(`.${parsed.ext}`) ? cleanPath : `${cleanPath}.${parsed.ext}`;
+    const hdr = {
+      'apikey': cfg.publishableKey,
+      'Authorization': `Bearer ${tok || cfg.publishableKey}`,
+      'Content-Type': parsed.mime,
+      'x-upsert': 'true',
+      'cache-control': bucket === PUBLIC_BUCKET ? '31536000' : '3600',
+    };
+    const resp = await fetch(`${cfg.url}/storage/v1/object/${bucket}/${fullPath}`, {
+      method: 'POST',
+      headers: hdr,
+      body: parsed.blob,
+    });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => '');
+      throw new Error(`Upload foto gagal (${resp.status}): ${txt.slice(0, 120)}`);
+    }
+    if (bucket === PUBLIC_BUCKET) {
+      return `${cfg.url}/storage/v1/object/public/${PUBLIC_BUCKET}/${fullPath}`;
+    }
+    return fullPath;
+  }
+
+  async function signPrivatePath(objectPath, expiresIn = 3600) {
+    const cleanPath = String(objectPath || '').replace(/^\/+/, '').replace(/^sb-private:\/\//, '');
+    if (!cleanPath) return '';
+    if (/^https?:\/\//i.test(cleanPath) || cleanPath.startsWith('data:')) return cleanPath;
+    const cached = signedUrlCache.get(cleanPath);
+    if (cached && cached.expMs > Date.now() + 60000) return cached.url;
+    const cfg = getConfig();
+    const tok = await getValidAccessToken();
+    if (!cfg.url || !cfg.publishableKey || !tok) return '';
+    try {
+      const resp = await fetch(`${cfg.url}/storage/v1/object/sign/${PRIVATE_BUCKET}/${cleanPath}`, {
+        method: 'POST',
+        headers: {
+          'apikey': cfg.publishableKey,
+          'Authorization': `Bearer ${tok}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ expiresIn }),
+      });
+      if (!resp.ok) return '';
+      const json = await resp.json();
+      const signedPath = String(json?.signedURL || json?.signedUrl || '');
+      if (!signedPath) return '';
+      const fullUrl = signedPath.startsWith('http')
+        ? signedPath
+        : `${cfg.url}/storage/v1${signedPath.startsWith('/') ? '' : '/'}${signedPath}`;
+      signedUrlCache.set(cleanPath, { url: fullUrl, expMs: Date.now() + (expiresIn - 120) * 1000 });
+      return fullUrl;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function looksLikePrivateStoragePath(val, fieldName = '') {
+    if (typeof val !== 'string') return false;
+    const s = val.trim();
+    if (!s || s.startsWith('http://') || s.startsWith('https://') || s.startsWith('data:') || s.startsWith('blob:')) return false;
+    if (s.startsWith('sb-private://')) return true;
+    if (PRIVATE_PATH_PREFIXES.some(p => s.startsWith(p)) || isUuidPrefix(s)) {
+      if (PRIVATE_FIELD_RE.test(fieldName) || s.includes('/orders/') || s.includes('/topups/') || s.includes('/proof') || s.includes('/messages/')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function resolveMediaUrl(val, fieldName = '') {
+    if (looksLikePrivateStoragePath(val, fieldName)) {
+      const signed = await signPrivatePath(val);
+      return signed || val;
+    }
+    return val;
+  }
+
+  async function scrubDataUrlsForWrite(table, docId, obj, prefix = '') {
+    if (obj === null || obj === undefined) return obj;
+    if (typeof obj === 'string') {
+      if (obj.startsWith('data:image/')) {
+        const sess = loadSession();
+        const folder = sess?.userId || 'anon';
+        const sensitive = PRIVATE_FIELD_RE.test(prefix) || table === 'topups' || table === 'order_messages' || (table === 'orders' && /proof|bukti/i.test(prefix));
+        const bucket = sensitive ? PRIVATE_BUCKET : PUBLIC_BUCKET;
+        const cleanField = sanitizeStorageSegment(prefix || 'img');
+        const path = `${folder}/${sanitizeStorageSegment(table)}/${sanitizeStorageSegment(docId)}/${cleanField}_${Date.now()}`;
+        try {
+          return await uploadDataUrl(obj, bucket, path);
+        } catch (err) {
+          console.warn('Supabase image upload fallback:', err?.message || err);
+          return obj;
+        }
+      }
+      return obj;
+    }
+    if (Array.isArray(obj)) {
+      const out = [];
+      for (let i = 0; i < obj.length; i++) {
+        out.push(await scrubDataUrlsForWrite(table, docId, obj[i], `${prefix}_${i}`));
+      }
+      return out;
+    }
+    if (typeof obj === 'object' && obj.constructor === Object) {
+      const out = {};
+      for (const [k, v] of Object.entries(obj)) {
+        out[k] = await scrubDataUrlsForWrite(table, docId, v, prefix ? `${prefix}_${k}` : k);
+      }
+      return out;
+    }
+    return obj;
+  }
+
+  async function hydratePrivateMediaInDoc(table, doc) {
+    if (!doc || typeof doc !== 'object') return doc;
+    const targets = [];
+    if (table === 'topups') targets.push('proofImage', 'proof_path', 'proofUrl');
+    if (table === 'orders') targets.push('buyerPaymentProofUrl', 'adminToMerchantProofUrl', 'forwardedPaymentProofUrl', 'buyer_payment_proof_path', 'admin_to_merchant_proof_path');
+    if (table === 'order_messages') targets.push('image', 'imageUrl', 'photo', 'photoUrl', 'mediaUrl', 'image_path');
+    if (table === 'drivers' || table === 'merchants') targets.push('ktpPhoto', 'simPhoto', 'stnkPhoto');
+    await Promise.all(targets.map(async (f) => {
+      if (looksLikePrivateStoragePath(doc[f], f)) {
+        const signed = await signPrivatePath(doc[f]);
+        if (signed) {
+          doc[`__raw_${f}`] = doc[f];
+          doc[f] = signed;
+        }
+      }
+    }));
+    return doc;
+  }
+
+  // -------------------------------------------------------------------------
+  // FIELD VALUE SENTINELS & PATH HELPERS
+  // -------------------------------------------------------------------------
+  const SENTINEL_KEY = '__sbFv';
+
+  const FieldValue = {
+    serverTimestamp: () => ({ [SENTINEL_KEY]: 'serverTimestamp' }),
+    delete: () => ({ [SENTINEL_KEY]: 'delete' }),
+    increment: (n) => ({ [SENTINEL_KEY]: 'increment', n: Number(n) || 0 }),
+    arrayUnion: (...els) => ({ [SENTINEL_KEY]: 'arrayUnion', els }),
+    arrayRemove: (...els) => ({ [SENTINEL_KEY]: 'arrayRemove', els }),
+  };
+
+  function makeTimestamp(ms) {
+    const t = Number.isFinite(Number(ms)) ? Number(ms) : Date.now();
+    return {
+      seconds: Math.floor(t / 1000),
+      nanoseconds: (t % 1000) * 1e6,
+      toMillis: () => t,
+      toDate: () => new Date(t),
+      valueOf: () => t,
+    };
+  }
+  const Timestamp = {
+    now: () => makeTimestamp(Date.now()),
+    fromMillis: (ms) => makeTimestamp(ms),
+    fromDate: (d) => makeTimestamp(d instanceof Date ? d.getTime() : Date.now()),
+  };
+
+  function setDotPath(target, path, value) {
+    const parts = String(path || '').split('.');
+    let cur = target;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const k = parts[i];
+      if (!cur[k] || typeof cur[k] !== 'object' || Array.isArray(cur[k])) cur[k] = {};
+      cur = cur[k];
+    }
+    const leaf = parts[parts.length - 1];
+    applySentinelValue(cur, leaf, value);
+  }
+
+  function applySentinelValue(obj, key, val) {
+    if (val && typeof val === 'object' && val[SENTINEL_KEY]) {
+      const kind = val[SENTINEL_KEY];
+      if (kind === 'serverTimestamp') obj[key] = Date.now();
+      else if (kind === 'delete') delete obj[key];
+      else if (kind === 'increment') obj[key] = (Number(obj[key]) || 0) + val.n;
+      else if (kind === 'arrayUnion') {
+        const base = Array.isArray(obj[key]) ? obj[key].slice() : [];
+        val.els.forEach((e) => {
+          const sig = JSON.stringify(e);
+          if (!base.some(x => JSON.stringify(x) === sig)) base.push(e);
+        });
+        obj[key] = base;
+      } else if (kind === 'arrayRemove') {
+        const rem = new Set(val.els.map(e => JSON.stringify(e)));
+        obj[key] = (Array.isArray(obj[key]) ? obj[key] : []).filter(x => !rem.has(JSON.stringify(x)));
+      }
+      return;
+    }
+    if (val && typeof val === 'object' && typeof val.toMillis === 'function') {
+      obj[key] = val.toMillis();
+      return;
+    }
+    if (val instanceof Date) {
+      obj[key] = val.getTime();
+      return;
+    }
+    if (Array.isArray(val)) {
+      obj[key] = val.map((v) => {
+        if (v && typeof v === 'object' && v[SENTINEL_KEY] === 'serverTimestamp') return Date.now();
+        if (v && typeof v === 'object' && typeof v.toMillis === 'function') return v.toMillis();
+        return v;
+      });
+      return;
+    }
+    if (val && typeof val === 'object' && val.constructor === Object) {
+      const merged = (obj[key] && typeof obj[key] === 'object' && !Array.isArray(obj[key])) ? { ...obj[key] } : {};
+      for (const [k, v] of Object.entries(val)) applySentinelValue(merged, k, v);
+      obj[key] = merged;
+      return;
+    }
+    obj[key] = val;
+  }
+
+  function mergeDocData(base, patch, merge = true) {
+    const out = merge && base && typeof base === 'object' ? JSON.parse(JSON.stringify(base)) : {};
+    if (!patch || typeof patch !== 'object') return out;
+    for (const [k, v] of Object.entries(patch)) {
+      if (k.includes('.')) setDotPath(out, k, v);
+      else applySentinelValue(out, k, v);
+    }
+    return out;
+  }
+
+  function getByPath(obj, fieldPath) {
+    if (!obj || !fieldPath) return undefined;
+    if (fieldPath === '__name__') return obj.id;
+    const parts = String(fieldPath).split('.');
+    let cur = obj;
+    for (const p of parts) {
+      if (cur === null || cur === undefined || typeof cur !== 'object') return undefined;
+      cur = cur[p];
+    }
+    return cur;
+  }
+
+  // -------------------------------------------------------------------------
+  // COLLECTION / PATH MAPPING & ROW <-> DOC HYDRATION
+  // -------------------------------------------------------------------------
+  function parseFirestorePath(rawPath) {
+    const segs = String(rawPath || '').replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+    if (segs.length === 0) return { table: '', docId: '', parentCol: '', parentId: '' };
+    if (segs[0] === 'orders' && segs[2] === 'messages') {
+      return { table: 'order_messages', docId: segs[3] || '', parentCol: 'orders', parentId: segs[1] || '' };
+    }
+    if (segs[0] === 'calls' && segs[2] === 'candidates') {
+      return { table: 'call_candidates', docId: segs[3] || '', parentCol: 'calls', parentId: segs[1] || '' };
+    }
+    if (segs[0] === 'device_locations') {
+      return { table: 'account_locations', docId: segs[1] || '', parentCol: '', parentId: '' };
+    }
+    return { table: segs[0], docId: segs[1] || '', parentCol: '', parentId: '' };
+  }
+
+  function toIso(v) {
+    if (!v) return new Date().toISOString();
+    if (typeof v === 'string' && !Number.isNaN(Date.parse(v))) return new Date(v).toISOString();
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) return new Date(n < 1e12 ? n * 1000 : n).toISOString();
+    return new Date().toISOString();
+  }
+
+  function toMs(v) {
+    if (!v) return 0;
+    if (typeof v === 'number' && Number.isFinite(v)) return v < 1e12 ? v * 1000 : v;
+    if (typeof v === 'string') {
+      const t = Date.parse(v);
+      return Number.isNaN(t) ? 0 : t;
+    }
+    if (typeof v?.toMillis === 'function') return v.toMillis();
+    return 0;
+  }
+
+  function mapRowToDoc(table, row) {
+    if (!row || typeof row !== 'object') return null;
+    const d = (row.data && typeof row.data === 'object') ? { ...row.data } : {};
+    d.id = row.id || d.id || '';
+    if (table === 'drivers') {
+      if (row.email && !d.email) d.email = row.email;
+      if (row.name && !d.name) d.name = row.name;
+      if (row.phone && !d.phone && !d.wa) d.phone = row.phone;
+      if (row.status !== undefined) d.status = row.status;
+      if (row.is_online !== undefined) d.isOnline = Boolean(row.is_online);
+      if (row.balance !== undefined) d.balance = Number(row.balance) || 0;
+      if (row.suspended_balance !== undefined) d.suspendedBalance = Number(row.suspended_balance) || 0;
+      if (row.photo_url) { d.photo = d.photo || row.photo_url; d.photoUrl = d.photoUrl || row.photo_url; d.formalPhoto = d.formalPhoto || row.photo_url; }
+      if (row.fcm_token) d.fcmToken = row.fcm_token;
+      if (row.auth_uid) d.authUid = row.auth_uid;
+    } else if (table === 'passengers') {
+      if (row.email && !d.email) d.email = row.email;
+      if (row.name && !d.name) d.name = row.name;
+      if (row.phone && !d.phone && !d.wa) d.phone = row.phone;
+      if (row.status !== undefined) d.status = row.status;
+      if (row.photo_url) { d.photo = d.photo || row.photo_url; d.photoUrl = d.photoUrl || row.photo_url; }
+      if (row.fcm_token) d.fcmToken = row.fcm_token;
+      if (row.auth_uid) d.authUid = row.auth_uid;
+    } else if (table === 'merchants') {
+      if (row.email && !d.email) d.email = row.email;
+      if (row.name && !d.name) d.name = row.name;
+      if (row.store_name && !d.storeName && !d.merchantName) { d.storeName = row.store_name; d.merchantName = row.store_name; }
+      if (row.phone && !d.phone && !d.wa) d.phone = row.phone;
+      if (row.status !== undefined) d.status = row.status;
+      if (row.is_online !== undefined) d.isOnline = Boolean(row.is_online);
+      if (row.balance !== undefined) d.balance = Number(row.balance) || 0;
+      if (row.suspended_balance !== undefined) d.suspendedBalance = Number(row.suspended_balance) || 0;
+      if (row.owner_photo_url) { d.ownerPhoto = d.ownerPhoto || row.owner_photo_url; d.photo = d.photo || row.owner_photo_url; }
+      if (row.store_front_photo_url) { d.storeFrontPhoto = d.storeFrontPhoto || row.store_front_photo_url; d.frontPhoto = d.frontPhoto || row.store_front_photo_url; }
+      if (row.store_side_photo_url) { d.storeSidePhoto = d.storeSidePhoto || row.store_side_photo_url; d.sidePhoto = d.sidePhoto || row.store_side_photo_url; }
+      if (row.fcm_token) d.fcmToken = row.fcm_token;
+      if (row.auth_uid) d.authUid = row.auth_uid;
+    } else if (table === 'food_menus') {
+      d.docId = d.docId || row.id;
+      if (row.merchant_id) d.merchantId = row.merchant_id;
+      if (row.name !== undefined && !d.name) d.name = row.name;
+      if (row.category !== undefined && !d.category) d.category = row.category;
+      if (row.price !== undefined) d.price = Number(row.price) || 0;
+      if (row.description !== undefined && !d.description) d.description = row.description;
+      if (row.status !== undefined) d.status = row.status;
+      if (row.is_available !== undefined) d.isAvailable = Boolean(row.is_available);
+      if (Array.isArray(row.photo_urls) && row.photo_urls.length) d.photos = row.photo_urls;
+    } else if (table === 'orders') {
+      d.trxId = d.trxId || row.id;
+      if (row.service_type && !d.serviceType) d.serviceType = row.service_type;
+      if (row.status !== undefined) d.status = row.status;
+      if (row.passenger_id) { d.passengerId = row.passenger_id; d.paxId = d.paxId || row.passenger_id; }
+      if (row.driver_id !== undefined && row.driver_id !== null) d.driverId = row.driver_id;
+      if (row.merchant_id !== undefined && row.merchant_id !== null) d.merchantId = row.merchant_id;
+      if (row.target_driver_id !== undefined && row.target_driver_id !== null) d.targetDriverId = row.target_driver_id;
+      if (row.total_price !== undefined && d.totalPrice === undefined) d.totalPrice = Number(row.total_price) || 0;
+      if (row.buyer_payment_proof_path && !d.buyerPaymentProofUrl) d.buyerPaymentProofUrl = row.buyer_payment_proof_path;
+      if (row.admin_to_merchant_proof_path && !d.adminToMerchantProofUrl) {
+        d.adminToMerchantProofUrl = row.admin_to_merchant_proof_path;
+        d.forwardedPaymentProofUrl = d.forwardedPaymentProofUrl || row.admin_to_merchant_proof_path;
+      }
+    } else if (table === 'order_messages') {
+      if (row.order_id) d.orderId = row.order_id;
+      if (row.sender_id && !d.senderId) d.senderId = row.sender_id;
+      if (row.sender_role && !d.senderRole) d.senderRole = row.sender_role;
+      if (row.text !== undefined && !d.text) d.text = row.text;
+      if (row.image_path && !d.image && !d.imageUrl) d.image = row.image_path;
+    } else if (table === 'topups') {
+      d.trxId = d.trxId || row.id;
+      if (row.account_role) d.accountRole = row.account_role;
+      if (row.account_id) {
+        d.accountId = row.account_id;
+        if (row.account_role === 'merchant') d.merchantId = d.merchantId || row.account_id;
+        else d.driverId = d.driverId || row.account_id;
+      }
+      if (row.account_name && !d.accountName) d.accountName = row.account_name;
+      if (row.amount !== undefined) d.amount = Number(row.amount) || 0;
+      if (row.proof_path && !d.proofImage) d.proofImage = row.proof_path;
+      if (row.status !== undefined) d.status = row.status;
+      if (row.reject_reason && !d.rejectReason) d.rejectReason = row.reject_reason;
+    } else if (table === 'account_locations') {
+      if (row.account_role && !d.role) d.role = row.account_role;
+      if (row.lat !== null && row.lat !== undefined) d.lat = Number(row.lat);
+      if (row.lng !== null && row.lng !== undefined) d.lng = Number(row.lng);
+    } else if (table === 'cs_reports') {
+      d.ticketId = d.ticketId || row.id;
+      if (row.account_id && !d.accountId) d.accountId = row.account_id;
+      if (row.account_role && !d.accountRole) d.accountRole = row.account_role;
+      if (row.status !== undefined) d.status = row.status;
+    } else if (table === 'status_notifications') {
+      if (row.target_id && !d.targetId) d.targetId = row.target_id;
+      if (row.target_role && !d.targetRole) d.targetRole = row.target_role;
+      if (row.is_read !== undefined) d.isRead = Boolean(row.is_read);
+    } else if (table === 'calls') {
+      if (row.caller_id && !d.callerId) d.callerId = row.caller_id;
+      if (row.callee_id && !d.calleeId) d.calleeId = row.callee_id;
+      if (row.status !== undefined) d.status = row.status;
+    } else if (table === 'call_candidates') {
+      if (row.call_id) d.callId = row.call_id;
+      if (row.sender_id && !d.senderId) d.senderId = row.sender_id;
+    }
+    if (row.updated_at && !d.updatedAt) d.updatedAt = toMs(row.updated_at);
+    if (row.created_at && !d.createdAt) d.createdAt = toMs(row.created_at);
+    return d;
+  }
+
+  function mapDocToRow(table, id, docData, extraMeta = {}) {
+    const d = { ...(docData || {}) };
+    const sess = loadSession();
+    const nowIso = new Date().toISOString();
+    const cleanEmail = (e) => {
+      const s = String(e || '').trim().toLowerCase();
+      return s || null;
+    };
+    if (table === 'drivers') {
+      const row = {
+        id,
+        email: cleanEmail(d.email),
+        name: String(d.name || d.fullName || ''),
+        phone: d.phone || d.wa || d.no_hp || null,
+        status: String(d.status || (d.isActivated ? 'active' : 'pending')),
+        is_online: Boolean(d.isOnline ?? d.is_online ?? false),
+        balance: Math.round(Number(d.balance) || 0),
+        suspended_balance: Math.round(Number(d.suspendedBalance) || 0),
+        photo_url: d.photoUrl || d.formalPhoto || d.photo || null,
+        fcm_token: d.fcmToken || d.fcm_token || null,
+        data: d,
+        updated_at: toIso(d.updatedAt || nowIso),
+      };
+      if (d.authUid || (sess?.userId && cleanEmail(d.email) === sess.email)) row.auth_uid = d.authUid || sess.userId;
+      return row;
+    }
+    if (table === 'passengers') {
+      const row = {
+        id,
+        email: cleanEmail(d.email),
+        name: String(d.name || d.fullName || ''),
+        phone: d.phone || d.wa || d.no_hp || null,
+        status: String(d.status || 'active'),
+        photo_url: d.photoUrl || d.photo || null,
+        fcm_token: d.fcmToken || d.fcm_token || null,
+        data: d,
+        updated_at: toIso(d.updatedAt || nowIso),
+      };
+      if (d.authUid || (sess?.userId && cleanEmail(d.email) === sess.email)) row.auth_uid = d.authUid || sess.userId;
+      return row;
+    }
+    if (table === 'merchants') {
+      const row = {
+        id,
+        email: cleanEmail(d.email),
+        name: String(d.ownerName || d.name || ''),
+        store_name: String(d.storeName || d.merchantName || d.name || ''),
+        phone: d.phone || d.wa || d.no_hp || null,
+        status: String(d.status || (d.isActivated ? 'active' : 'pending')),
+        is_online: Boolean(d.isOnline ?? d.is_online ?? false),
+        balance: Math.round(Number(d.balance) || 0),
+        suspended_balance: Math.round(Number(d.suspendedBalance) || 0),
+        owner_photo_url: d.ownerPhoto || d.photo || null,
+        store_front_photo_url: d.storeFrontPhoto || d.frontPhoto || null,
+        store_side_photo_url: d.storeSidePhoto || d.sidePhoto || null,
+        fcm_token: d.fcmToken || d.fcm_token || null,
+        data: d,
+        updated_at: toIso(d.updatedAt || nowIso),
+      };
+      if (d.authUid || (sess?.userId && cleanEmail(d.email) === sess.email)) row.auth_uid = d.authUid || sess.userId;
+      return row;
+    }
+    if (table === 'food_menus') {
+      const photos = Array.isArray(d.photos) ? d.photos : (Array.isArray(d.images) ? d.images : []);
+      return {
+        id,
+        merchant_id: String(d.merchantId || d.merchant_id || ''),
+        name: String(d.name || d.title || ''),
+        category: String(d.category || ''),
+        price: Math.round(Number(d.price) || 0),
+        description: String(d.description || d.desc || ''),
+        status: String(d.status || 'pending'),
+        is_available: Boolean(d.isAvailable ?? d.available ?? true),
+        photo_urls: photos,
+        data: d,
+        updated_at: toIso(d.updatedAt || nowIso),
+      };
+    }
+    if (table === 'orders') {
+      return {
+        id,
+        service_type: String(d.serviceType || d.service || 'ride'),
+        status: String(d.status || 'pending'),
+        passenger_id: d.passengerId || d.paxId || null,
+        driver_id: d.driverId || null,
+        merchant_id: d.merchantId || null,
+        target_driver_id: d.targetDriverId || null,
+        total_price: Math.round(Number(d.totalPrice ?? d.price ?? d.fare) || 0),
+        buyer_payment_proof_path: d.__raw_buyerPaymentProofUrl || (typeof d.buyerPaymentProofUrl === 'string' && !d.buyerPaymentProofUrl.includes('/sign/') ? d.buyerPaymentProofUrl : null),
+        admin_to_merchant_proof_path: d.__raw_adminToMerchantProofUrl || (typeof d.adminToMerchantProofUrl === 'string' && !d.adminToMerchantProofUrl.includes('/sign/') ? d.adminToMerchantProofUrl : null),
+        data: d,
+        updated_at: toIso(d.updatedAt || nowIso),
+      };
+    }
+    if (table === 'order_messages') {
+      const oid = extraMeta.parentId || d.orderId || '';
+      return {
+        id: id.includes('__') ? id : `${oid}__${id}`,
+        order_id: oid,
+        sender_id: d.senderId || d.fromId || null,
+        sender_role: d.senderRole || d.role || null,
+        text: String(d.text || d.message || ''),
+        image_path: d.__raw_image || (typeof d.image === 'string' && !d.image.includes('/sign/') ? d.image : null),
+        data: d,
+        created_at: toIso(d.createdAt || d.timestamp || nowIso),
+      };
+    }
+    if (table === 'topups') {
+      const role = String(d.accountRole || '').toLowerCase() === 'merchant' || (!d.driverId && d.merchantId) ? 'merchant' : 'driver';
+      return {
+        id,
+        account_role: role,
+        account_id: String(d.accountId || d.driverId || d.merchantId || ''),
+        account_name: String(d.accountName || d.driverName || d.merchantName || ''),
+        amount: Math.max(0, Math.round(Number(d.amount) || 0)),
+        proof_path: d.__raw_proofImage || (typeof d.proofImage === 'string' && !d.proofImage.includes('/sign/') ? d.proofImage : null),
+        status: String(d.status || 'pending'),
+        reject_reason: d.rejectReason || d.reason || null,
+        data: d,
+        updated_at: toIso(d.updatedAt || nowIso),
+      };
+    }
+    if (table === 'account_locations') {
+      return {
+        id,
+        account_role: d.role || d.accountRole || null,
+        lat: Number.isFinite(Number(d.lat)) ? Number(d.lat) : null,
+        lng: Number.isFinite(Number(d.lng)) ? Number(d.lng) : null,
+        data: d,
+        updated_at: toIso(d.updatedAt || d.timestamp || nowIso),
+      };
+    }
+    if (table === 'cs_reports') {
+      return {
+        id,
+        account_id: d.accountId || d.userId || null,
+        account_role: d.accountRole || d.role || null,
+        status: String(d.status || 'open'),
+        data: d,
+        updated_at: toIso(d.updatedAt || nowIso),
+      };
+    }
+    if (table === 'app_config' || table === 'server_configs') {
+      return { id, data: d, updated_at: toIso(d.updatedAt || nowIso) };
+    }
+    if (table === 'status_notifications') {
+      return {
+        id,
+        target_id: d.targetId || d.accountId || d.userId || null,
+        target_role: d.targetRole || d.role || null,
+        is_read: Boolean(d.isRead ?? d.read ?? false),
+        data: d,
+        created_at: toIso(d.createdAt || nowIso),
+      };
+    }
+    if (table === 'broadcasts') {
+      return { id, data: d, created_at: toIso(d.createdAt || nowIso) };
+    }
+    if (table === 'deleted_accounts') {
+      return { id, account_role: d.role || d.accountRole || null, data: d, deleted_at: toIso(d.deletedAt || nowIso) };
+    }
+    if (table === 'calls') {
+      return {
+        id,
+        caller_id: d.callerId || null,
+        callee_id: d.calleeId || null,
+        status: String(d.status || 'ringing'),
+        data: d,
+        updated_at: toIso(d.updatedAt || nowIso),
+      };
+    }
+    if (table === 'call_candidates') {
+      return {
+        id,
+        call_id: extraMeta.parentId || d.callId || '',
+        sender_id: d.senderId || null,
+        data: d,
+        created_at: toIso(d.createdAt || nowIso),
+      };
+    }
+    return { id, data: d };
+  }
+
+  // Strip internal __raw_* helper properties before sending to DB
+  function stripRawKeys(obj) {
+    if (!obj || typeof obj !== 'object') return obj;
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (k.startsWith('__raw_')) continue;
+      out[k] = v;
+    }
+    return out;
+  }
+
+  // -------------------------------------------------------------------------
+  // CRUD & QUERY ENGINE
+  // -------------------------------------------------------------------------
+  const COLUMN_MAP = {
+    drivers: { email: 'email', status: 'status', isOnline: 'is_online', authUid: 'auth_uid', fcmToken: 'fcm_token' },
+    passengers: { email: 'email', status: 'status', authUid: 'auth_uid', fcmToken: 'fcm_token' },
+    merchants: { email: 'email', status: 'status', isOnline: 'is_online', authUid: 'auth_uid', fcmToken: 'fcm_token' },
+    food_menus: { merchantId: 'merchant_id', status: 'status', isAvailable: 'is_available' },
+    orders: { status: 'status', passengerId: 'passenger_id', paxId: 'passenger_id', driverId: 'driver_id', merchantId: 'merchant_id', targetDriverId: 'target_driver_id', serviceType: 'service_type' },
+    order_messages: { orderId: 'order_id', senderId: 'sender_id' },
+    topups: { status: 'status', accountRole: 'account_role', accountId: 'account_id', driverId: 'account_id', merchantId: 'account_id' },
+    cs_reports: { status: 'status', accountId: 'account_id' },
+    status_notifications: { targetId: 'target_id', targetRole: 'target_role', isRead: 'is_read' },
+    calls: { callerId: 'caller_id', calleeId: 'callee_id', status: 'status' },
+    call_candidates: { callId: 'call_id', senderId: 'sender_id' },
+  };
+
+  function buildPostgrestFilters(table, wheres = []) {
+    const map = COLUMN_MAP[table] || {};
+    const parts = [];
+    for (const w of wheres) {
+      const col = map[w.field];
+      const val = w.value;
+      if (col) {
+        if (w.op === '==') {
+          if (val === null) parts.push(`${col}=is.null`);
+          else parts.push(`${col}=${col === 'email' ? 'ilike' : 'eq'}.${encodeURIComponent(String(val))}`);
+        } else if (w.op === '!=') {
+          parts.push(`${col}=neq.${encodeURIComponent(String(val))}`);
+        } else if (w.op === 'in' && Array.isArray(val) && val.length) {
+          parts.push(`${col}=in.(${val.map(x => encodeURIComponent(String(x))).join(',')})`);
+        }
+      } else {
+        // Fallback filter inside jsonb `data`
+        const safeField = String(w.field || '').replace(/[^a-zA-Z0-9_]/g, '');
+        if (safeField && w.op === '==' && (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean')) {
+          parts.push(`data->>${safeField}=${safeField === 'email' ? 'ilike' : 'eq'}.${encodeURIComponent(String(val))}`);
+        }
+      }
+    }
+    return parts;
+  }
+
+  function applyClientFiltersAndSort(docs, wheres = [], orders = [], lim = 0) {
+    let out = docs.filter((d) => {
+      for (const w of wheres) {
+        const cur = getByPath(d, w.field);
+        const val = w.value;
+        if (w.op === '==') {
+          if (String(w.field).toLowerCase() === 'email') {
+            if (String(cur || '').toLowerCase() !== String(val || '').toLowerCase()) return false;
+          } else if (cur !== val && !(cur == null && val == null)) return false;
+        } else if (w.op === '!=') {
+          if (cur === val) return false;
+        } else if (w.op === '>') {
+          if (!(Number(cur) > Number(val))) return false;
+        } else if (w.op === '>=') {
+          if (!(Number(cur) >= Number(val))) return false;
+        } else if (w.op === '<') {
+          if (!(Number(cur) < Number(val))) return false;
+        } else if (w.op === '<=') {
+          if (!(Number(cur) <= Number(val))) return false;
+        } else if (w.op === 'in') {
+          if (!Array.isArray(val) || !val.includes(cur)) return false;
+        } else if (w.op === 'array-contains') {
+          if (!Array.isArray(cur) || !cur.includes(val)) return false;
+        }
+      }
+      return true;
+    });
+    if (orders.length > 0) {
+      out = out.slice().sort((a, b) => {
+        for (const o of orders) {
+          const av = getByPath(a, o.field);
+          const bv = getByPath(b, o.field);
+          if (av === bv) continue;
+          const an = Number(av), bn = Number(bv);
+          let cmp = 0;
+          if (!Number.isNaN(an) && !Number.isNaN(bn) && typeof av !== 'string' && typeof bv !== 'string') cmp = an - bn;
+          else cmp = String(av ?? '').localeCompare(String(bv ?? ''));
+          if (cmp !== 0) return o.dir === 'desc' ? -cmp : cmp;
+        }
+        return 0;
+      });
+    }
+    if (lim > 0 && out.length > lim) out = out.slice(0, lim);
+    return out;
+  }
+
+  async function selectRaw(table, queryStr = '', timeoutMs = 9000) {
+    if (!KNOWN_TABLES.has(table)) return [];
+    const path = queryStr ? `${table}?${queryStr}` : `${table}?select=*`;
+    const rows = await restFetch(path, { method: 'GET' }, timeoutMs);
+    return Array.isArray(rows) ? rows : [];
+  }
+
+  async function getDocRaw(table, id, parentId = '') {
+    if (!KNOWN_TABLES.has(table) || !id) return null;
+    const targetId = (table === 'order_messages' && parentId && !id.includes('__')) ? `${parentId}__${id}` : id;
+    const rows = await selectRaw(table, `id=eq.${encodeURIComponent(targetId)}&select=*&limit=1`, 7000);
+    if (!rows.length) return null;
+    const doc = mapRowToDoc(table, rows[0]);
+    await hydratePrivateMediaInDoc(table, doc);
+    return doc;
+  }
+
+  async function writeDocRaw(table, id, patchData, merge = true, parentId = '') {
+    if (!KNOWN_TABLES.has(table)) return { id, data: patchData };
+    const targetId = (table === 'order_messages' && parentId && !String(id).includes('__')) ? `${parentId}__${id}` : String(id);
+    let existing = null;
+    if (merge) {
+      try { existing = await getDocRaw(table, targetId, parentId); } catch (_) {}
+    }
+    const scrubbedPatch = await scrubDataUrlsForWrite(table, targetId, patchData);
+    const merged = mergeDocData(existing ? stripRawKeys(existing) : null, scrubbedPatch, merge);
+    // Keep existing raw private paths if UI didn't change them
+    if (existing) {
+      for (const [k, v] of Object.entries(existing)) {
+        if (k.startsWith('__raw_')) {
+          const origKey = k.slice(6);
+          if (merged[origKey] === existing[origKey]) merged[k] = v;
+        }
+      }
+    }
+    const row = mapDocToRow(table, targetId, merged, { parentId });
+    row.data = stripRawKeys(row.data);
+    await restFetch(`${table}?on_conflict=id`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Prefer': 'resolution=merge-duplicates,return=minimal',
+      },
+      body: JSON.stringify(row),
+    }, 12000);
+    return merged;
+  }
+
+  async function deleteDocRaw(table, id, parentId = '') {
+    if (!KNOWN_TABLES.has(table) || !id) return;
+    const targetId = (table === 'order_messages' && parentId && !id.includes('__')) ? `${parentId}__${id}` : id;
+    await restFetch(`${table}?id=eq.${encodeURIComponent(targetId)}`, { method: 'DELETE' }, 8000);
+  }
+
+  // -------------------------------------------------------------------------
+  // SUPABASE REALTIME (Phoenix Channels WebSocket v1)
+  // -------------------------------------------------------------------------
+  let realtimeSocket = null;
+  let realtimeHeartbeatTimer = null;
+  let realtimeReconnectTimer = null;
+  let realtimeRef = 1;
+  let realtimeBackoff = 1500;
+  const tableSubscribers = new Map(); // table -> Set<fn(eventType, newRow, oldRow)>
+  const joinedTopics = new Set();
+
+  function nextRef() { return String(realtimeRef++); }
+
+  function sendWs(msg) {
+    if (realtimeSocket && realtimeSocket.readyState === 1) {
+      try { realtimeSocket.send(JSON.stringify(msg)); } catch (_) {}
+    }
+  }
+
+  function pushRealtimeAccessToken(tok) {
+    const token = tok || loadSession()?.accessToken || '';
+    if (!token) return;
+    joinedTopics.forEach((topic) => {
+      sendWs({ topic, event: 'access_token', payload: { access_token: token }, ref: nextRef() });
+    });
+  }
+
+  function joinTableTopic(table) {
+    const topic = `realtime:public:${table}`;
+    if (joinedTopics.has(topic)) return;
+    if (!realtimeSocket || realtimeSocket.readyState !== 1) return;
+    joinedTopics.add(topic);
+    const tok = loadSession()?.accessToken || getConfig().publishableKey;
+    sendWs({
+      topic,
+      event: 'phx_join',
+      payload: {
+        config: {
+          broadcast: { ack: false, self: false },
+          presence: { key: '' },
+          postgres_changes: [{ event: '*', schema: 'public', table }],
+        },
+        access_token: tok,
+      },
+      ref: nextRef(),
+    });
+  }
+
+  function ensureRealtimeConnected() {
+    if (typeof WebSocket === 'undefined' || !isConfigured()) return;
+    if (realtimeSocket && (realtimeSocket.readyState === 0 || realtimeSocket.readyState === 1)) return;
+    const cfg = getConfig();
+    const wsUrl = cfg.url.replace(/^http/i, 'ws') + `/realtime/v1/websocket?apikey=${encodeURIComponent(cfg.publishableKey)}&vsn=1.0.0`;
+    try {
+      const ws = new WebSocket(wsUrl);
+      realtimeSocket = ws;
+      ws.onopen = () => {
+        realtimeBackoff = 1500;
+        joinedTopics.clear();
+        tableSubscribers.forEach((subs, tbl) => {
+          if (subs.size > 0) joinTableTopic(tbl);
+        });
+        if (realtimeHeartbeatTimer) clearInterval(realtimeHeartbeatTimer);
+        realtimeHeartbeatTimer = setInterval(() => {
+          sendWs({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: nextRef() });
+        }, 25000);
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.event === 'postgres_changes' && msg.payload?.data) {
+            const d = msg.payload.data;
+            const table = d.table || String(msg.topic || '').replace('realtime:public:', '');
+            const subs = tableSubscribers.get(table);
+            if (subs && subs.size > 0) {
+              const evType = String(d.type || '').toUpperCase(); // INSERT | UPDATE | DELETE
+              const newRow = d.record || null;
+              const oldRow = d.old_record || null;
+              subs.forEach((fn) => {
+                try { fn(evType, newRow, oldRow); } catch (_) {}
+              });
+            }
+          }
+        } catch (_) {}
+      };
+      ws.onclose = () => {
+        if (realtimeHeartbeatTimer) { clearInterval(realtimeHeartbeatTimer); realtimeHeartbeatTimer = null; }
+        realtimeSocket = null;
+        joinedTopics.clear();
+        if (tableSubscribers.size > 0 && !realtimeReconnectTimer) {
+          realtimeReconnectTimer = setTimeout(() => {
+            realtimeReconnectTimer = null;
+            realtimeBackoff = Math.min(20000, realtimeBackoff * 1.6);
+            ensureRealtimeConnected();
+          }, realtimeBackoff);
+        }
+      };
+      ws.onerror = () => {};
+    } catch (_) {}
+  }
+
+  function subscribeTable(table, cb) {
+    if (!KNOWN_TABLES.has(table) || typeof cb !== 'function') return () => {};
+    let set = tableSubscribers.get(table);
+    if (!set) { set = new Set(); tableSubscribers.set(table, set); }
+    set.add(cb);
+    ensureRealtimeConnected();
+    joinTableTopic(table);
+    return () => {
+      const s = tableSubscribers.get(table);
+      if (s) {
+        s.delete(cb);
+        if (s.size === 0) {
+          tableSubscribers.delete(table);
+          const topic = `realtime:public:${table}`;
+          joinedTopics.delete(topic);
+          sendWs({ topic, event: 'phx_leave', payload: {}, ref: nextRef() });
+        }
+      }
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // FIRESTORE COMPAT OBJECTS (DocRef, QueryRef, Snapshots, Batch, Transaction)
+  // -------------------------------------------------------------------------
+  function makeDocSnapshot(docRef, data) {
+    const existsBool = data !== null && data !== undefined;
+    const snapData = existsBool ? { ...data } : undefined;
+    return {
+      id: docRef.id,
+      ref: docRef,
+      exists: existsBool,
+      data: () => (existsBool ? { ...snapData } : undefined),
+      get: (f) => (existsBool ? getByPath(snapData, f) : undefined),
+      metadata: { fromCache: false, hasPendingWrites: false },
+    };
+  }
+
+  function makeQuerySnapshot(table, parentId, docs) {
+    const snapDocs = docs.map((d) => {
+      const refPath = parentId && (table === 'order_messages' || table === 'call_candidates')
+        ? `${table === 'order_messages' ? 'orders' : 'calls'}/${parentId}/${table === 'order_messages' ? 'messages' : 'candidates'}/${d.id}`
+        : `${table}/${d.id}`;
+      const docRef = makeDocRef(refPath);
+      return makeDocSnapshot(docRef, d);
+    });
+    return {
+      docs: snapDocs,
+      size: snapDocs.length,
+      empty: snapDocs.length === 0,
+      forEach: (cb) => snapDocs.forEach(cb),
+      docChanges: () => snapDocs.map((doc, i) => ({ type: 'added', doc, oldIndex: -1, newIndex: i })),
+      metadata: { fromCache: false, hasPendingWrites: false },
+    };
+  }
+
+  function makeRandomId() {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    let s = '';
+    for (let i = 0; i < 20; i++) s += chars[Math.floor(Math.random() * chars.length)];
+    return s;
+  }
+
+  function makeDocRef(rawPath) {
+    const info = parseFirestorePath(rawPath);
+    const id = info.docId || makeRandomId();
+    const path = info.docId ? rawPath : `${rawPath}/${id}`;
+    const ref = {
+      id,
+      path,
+      _table: info.table,
+      _parentId: info.parentId,
+      collection: (sub) => makeQueryRef(`${path}/${sub}`),
+      get: async () => {
+        try {
+          const data = await getDocRaw(info.table, id, info.parentId);
+          return makeDocSnapshot(ref, data);
+        } catch (err) {
+          throw err;
+        }
+      },
+      set: async (data, opts) => {
+        const merge = Boolean(opts && (opts.merge || opts.mergeFields));
+        await writeDocRaw(info.table, id, data, merge, info.parentId);
+      },
+      update: async (dataOrField, ...rest) => {
+        let patch = {};
+        if (typeof dataOrField === 'string') {
+          patch[dataOrField] = rest[0];
+          for (let i = 1; i < rest.length; i += 2) patch[rest[i]] = rest[i + 1];
+        } else {
+          patch = dataOrField || {};
+        }
+        await writeDocRaw(info.table, id, patch, true, info.parentId);
+      },
+      delete: async () => {
+        await deleteDocRaw(info.table, id, info.parentId);
+      },
+      onSnapshot: (onNext, onError) => {
+        let active = true;
+        let lastSig = '';
+        const push = async () => {
+          if (!active) return;
+          try {
+            const data = await getDocRaw(info.table, id, info.parentId);
+            const sig = JSON.stringify(data || null);
+            if (active && sig !== lastSig) {
+              lastSig = sig;
+              onNext(makeDocSnapshot(ref, data));
+            }
+          } catch (err) {
+            if (active && typeof onError === 'function') onError(err);
+          }
+        };
+        push();
+        const unsubRt = subscribeTable(info.table, (evType, newRow, oldRow) => {
+          const targetId = (info.table === 'order_messages' && info.parentId && !id.includes('__')) ? `${info.parentId}__${id}` : id;
+          const rid = newRow?.id || oldRow?.id;
+          if (rid && String(rid) !== String(targetId)) return;
+          if (evType === 'DELETE') {
+            lastSig = 'null';
+            if (active) onNext(makeDocSnapshot(ref, null));
+          } else if (newRow) {
+            const doc = mapRowToDoc(info.table, newRow);
+            hydratePrivateMediaInDoc(info.table, doc).finally(() => {
+              if (!active) return;
+              const sig = JSON.stringify(doc || null);
+              if (sig !== lastSig) {
+                lastSig = sig;
+                onNext(makeDocSnapshot(ref, doc));
+              }
+            });
+          } else {
+            push();
+          }
+        });
+        return () => {
+          active = false;
+          unsubRt();
+        };
+      },
+    };
+    return ref;
+  }
+
+  function makeQueryRef(rawPath, wheres = [], orders = [], lim = 0) {
+    const info = parseFirestorePath(rawPath);
+    const parentWheres = info.parentId && info.table === 'order_messages'
+      ? [{ field: 'orderId', op: '==', value: info.parentId }, ...wheres]
+      : info.parentId && info.table === 'call_candidates'
+        ? [{ field: 'callId', op: '==', value: info.parentId }, ...wheres]
+        : wheres;
+
+    const execute = async () => {
+      const filters = buildPostgrestFilters(info.table, parentWheres);
+      const qParts = ['select=*', ...filters];
+      if (lim > 0) qParts.push(`limit=${Math.max(lim, 1)}`);
+      const rows = await selectRaw(info.table, qParts.join('&'), 10000);
+      const docs = rows.map(r => mapRowToDoc(info.table, r)).filter(Boolean);
+      const finalDocs = applyClientFiltersAndSort(docs, parentWheres, orders, lim);
+      await Promise.all(finalDocs.map(d => hydratePrivateMediaInDoc(info.table, d)));
+      return finalDocs;
+    };
+
+    const q = {
+      path: rawPath,
+      _table: info.table,
+      _parentId: info.parentId,
+      _wheres: parentWheres,
+      _orders: orders,
+      _limit: lim,
+      doc: (docId) => makeDocRef(`${rawPath}/${docId || makeRandomId()}`),
+      add: async (data) => {
+        const ref = makeDocRef(`${rawPath}/${makeRandomId()}`);
+        await ref.set(data);
+        return ref;
+      },
+      where: (field, op, value) => makeQueryRef(rawPath, [...wheres, { field, op, value }], orders, lim),
+      orderBy: (field, dir = 'asc') => makeQueryRef(rawPath, wheres, [...orders, { field, dir: String(dir).toLowerCase() === 'desc' ? 'desc' : 'asc' }], lim),
+      limit: (n) => makeQueryRef(rawPath, wheres, orders, Math.max(1, Number(n) || 50)),
+      limitToLast: (n) => makeQueryRef(rawPath, wheres, orders, Math.max(1, Number(n) || 50)),
+      get: async () => {
+        const docs = await execute();
+        return makeQuerySnapshot(info.table, info.parentId, docs);
+      },
+      onSnapshot: (onNext, onError) => {
+        let active = true;
+        let debounceTimer = null;
+        const run = async () => {
+          if (!active) return;
+          try {
+            const docs = await execute();
+            if (active) onNext(makeQuerySnapshot(info.table, info.parentId, docs));
+          } catch (err) {
+            if (active && typeof onError === 'function') onError(err);
+          }
+        };
+        run();
+        const unsubRt = subscribeTable(info.table, (evType, newRow, oldRow) => {
+          if (info.parentId) {
+            const pid = newRow?.order_id || oldRow?.order_id || newRow?.call_id || oldRow?.call_id;
+            if (pid && String(pid) !== String(info.parentId)) return;
+          }
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(run, 180);
+        });
+        return () => {
+          active = false;
+          if (debounceTimer) clearTimeout(debounceTimer);
+          unsubRt();
+        };
+      },
+    };
+    return q;
+  }
+
+  const compatDb = {
+    settings: () => {},
+    collection: (name) => makeQueryRef(name),
+    doc: (path) => makeDocRef(path),
+    batch: () => {
+      const ops = [];
+      const b = {
+        set: (ref, data, opts) => { ops.push(() => ref.set(data, opts)); return b; },
+        update: (ref, data) => { ops.push(() => ref.update(data)); return b; },
+        delete: (ref) => { ops.push(() => ref.delete()); return b; },
+        commit: async () => {
+          for (const op of ops) await op();
+        },
+      };
+      return b;
+    },
+    runTransaction: async (fn) => {
+      const pending = [];
+      const tx = {
+        get: (ref) => ref.get(),
+        set: (ref, data, opts) => { pending.push(() => ref.set(data, opts)); return tx; },
+        update: (ref, data) => { pending.push(() => ref.update(data)); return tx; },
+        delete: (ref) => { pending.push(() => ref.delete()); return tx; },
+      };
+      const result = await fn(tx);
+      for (const op of pending) await op();
+      return result;
+    },
+  };
+
+  function GoogleAuthProvider() {}
+  GoogleAuthProvider.credential = (idToken) => ({ providerId: 'google.com', idToken });
+
+  const compatAuth = {
+    get currentUser() { return toCompatUser(loadSession()); },
+    onAuthStateChanged: (cb) => {
+      authListeners.add(cb);
+      setTimeout(() => { try { cb(toCompatUser(loadSession())); } catch (_) {} }, 0);
+      return () => authListeners.delete(cb);
+    },
+    signInAnonymously: async () => {
+      const u = toCompatUser(loadSession());
+      return { user: u || { uid: 'anon-supabase', isAnonymous: true, getIdToken: async () => '' } };
+    },
+    signInWithCredential: async () => ({ user: toCompatUser(loadSession()) }),
+    signInWithPopup: async () => {
+      startGoogleOAuth();
+      return { user: null };
+    },
+    signOut: async () => { await signOut(); },
+  };
+
+  function compatFirestoreFn() { return compatDb; }
+  compatFirestoreFn.FieldValue = FieldValue;
+  compatFirestoreFn.Timestamp = Timestamp;
+
+  function compatAuthFn() { return compatAuth; }
+  compatAuthFn.GoogleAuthProvider = GoogleAuthProvider;
+
+  const compatFirebase = {
+    apps: [{ name: '[DEFAULT]' }],
+    initializeApp: () => compatFirebase.apps[0],
+    app: () => compatFirebase.apps[0],
+    auth: compatAuthFn,
+    firestore: compatFirestoreFn,
+  };
+
+  // -------------------------------------------------------------------------
+  // LEGACY RTDB PATH TRANSLATOR -> SUPABASE REST
+  // Eliminates 100% of requests to firebasedatabase.app
+  // -------------------------------------------------------------------------
+  function mapRtdbPathToSupabase(rawPath) {
+    const clean = String(rawPath || '').replace(/^\/+|\/+$/g, '');
+    if (!clean) return { ignore: true };
+    const segs = clean.split('/').filter(Boolean);
+    const root = segs[0];
+    if (root === 'gs_rtdb_ping' || root === 'rtdb_sync_ver') return { ignore: true, data: { ok: true, updatedAt: Date.now() } };
+    if (root === 'rtdb_users' && segs[1]) return { table: segs[1], id: segs[2] || '', rest: segs.slice(3) };
+    if (root === 'rtdb_driver_photos') return { table: 'drivers', id: segs[1] || '', rest: ['formalPhoto'] };
+    if (root === 'rtdb_public_catalog') {
+      if (segs[1] === 'menus') return { table: 'food_menus', id: segs[2] || '', rest: segs.slice(3) };
+      if (segs[1] === 'merchants') return { table: 'merchants', id: segs[2] || '', rest: segs.slice(3) };
+      return { ignore: true, data: { updatedAt: Date.now() } };
+    }
+    if (root === 'rtdb_orders_by_pax' && segs[1]) return { table: 'orders', id: segs[2] || '', filterCol: 'passenger_id', filterVal: segs[1] };
+    if (root === 'rtdb_orders_by_driver' && segs[1]) return { table: 'orders', id: segs[2] || '', filterCol: 'driver_id', filterVal: segs[1] };
+    if (root === 'rtdb_orders_by_merchant' && segs[1]) return { table: 'orders', id: segs[2] || '', filterCol: 'merchant_id', filterVal: segs[1] };
+    if (root === 'rtdb_orders_by_target' && segs[1]) return { table: 'orders', id: segs[2] || '', filterCol: 'target_driver_id', filterVal: segs[1] };
+    if (root === 'rtdb_calls_by_user') return { ignore: true, data: null };
+    if (root === 'rtdb_deleted_accounts') return { table: 'deleted_accounts', id: segs[2] || segs[1] || '', rest: [] };
+    if (root === 'rtdb_call_candidates' && segs[1]) return { table: 'call_candidates', id: segs[3] || segs[2] || '', parentId: segs[1] };
+    const stripped = root.startsWith('rtdb_') ? root.slice(5) : root;
+    if (stripped === 'device_locations') return { table: 'account_locations', id: segs[1] || '', rest: segs.slice(2) };
+    if (KNOWN_TABLES.has(stripped)) return { table: stripped, id: segs[1] || '', rest: segs.slice(2) };
+    return { ignore: true, data: null };
+  }
+
+  async function rtdbRequest(path, method = 'GET', bodyObj = null, timeoutMs = 6000) {
+    if (!isConfigured()) return { ok: false, notConfigured: true, data: null };
+    const m = mapRtdbPathToSupabase(path);
+    if (m.ignore) return { ok: true, status: 200, data: m.data ?? null };
+    const verb = String(method || 'GET').toUpperCase();
+    try {
+      if (verb === 'GET' || verb === 'HEAD') {
+        if (m.id) {
+          const doc = await getDocRaw(m.table, m.id, m.parentId || '');
+          if (!doc) return { ok: true, status: 200, data: null };
+          if (m.rest && m.rest.length) {
+            let cur = doc;
+            for (const k of m.rest) cur = cur && typeof cur === 'object' ? cur[k] : undefined;
+            return { ok: true, status: 200, data: cur === undefined ? null : cur };
+          }
+          return { ok: true, status: 200, data: doc };
+        }
+        const q = m.filterCol ? `${m.filterCol}=eq.${encodeURIComponent(m.filterVal)}&select=*` : 'select=*';
+        const rows = await selectRaw(m.table, q, timeoutMs);
+        const map = {};
+        for (const r of rows) {
+          const doc = mapRowToDoc(m.table, r);
+          if (doc && doc.id) map[doc.id] = doc;
+        }
+        return { ok: true, status: 200, data: Object.keys(map).length ? map : null };
+      }
+      if (verb === 'DELETE') {
+        if (m.id) await deleteDocRaw(m.table, m.id, m.parentId || '');
+        else if (m.parentId && m.table === 'call_candidates') {
+          await restFetch(`call_candidates?call_id=eq.${encodeURIComponent(m.parentId)}`, { method: 'DELETE' }, timeoutMs);
+        }
+        return { ok: true, status: 200, data: null };
+      }
+      if (verb === 'PATCH' || verb === 'PUT') {
+        if (m.id && bodyObj && typeof bodyObj === 'object') {
+          const saved = await writeDocRaw(m.table, m.id, bodyObj, verb === 'PATCH', m.parentId || '');
+          return { ok: true, status: 200, data: saved };
+        }
+        return { ok: true, status: 200, data: bodyObj };
+      }
+      return { ok: true, status: 200, data: null };
+    } catch (err) {
+      return { ok: false, status: err?.httpStatus || 0, data: null, error: err?.message || String(err) };
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // ADMIN REST SHIMS (used by admin_kontrol_gageh_surian.html)
+  // -------------------------------------------------------------------------
+  async function fsRestGet(docPath, maskFields = null) {
+    const info = parseFirestorePath(docPath);
+    if (!KNOWN_TABLES.has(info.table) || !info.docId) return { exists: () => false, data: () => undefined, id: info.docId };
+    const doc = await getDocRaw(info.table, info.docId, info.parentId);
+    if (!doc) return { exists: () => false, data: () => undefined, id: info.docId };
+    return { exists: () => true, data: () => ({ ...doc }), id: info.docId };
+  }
+
+  async function fsRestPatch(docPath, fieldsObj, merge = true) {
+    const info = parseFirestorePath(docPath);
+    if (!KNOWN_TABLES.has(info.table) || !info.docId) return true;
+    await writeDocRaw(info.table, info.docId, fieldsObj || {}, merge, info.parentId);
+    return true;
+  }
+
+  async function fsRestPullCol(colName, lim = 1000) {
+    const info = parseFirestorePath(colName);
+    if (!KNOWN_TABLES.has(info.table)) return [];
+    const rows = await selectRaw(info.table, `select=*&limit=${Math.max(1, Number(lim) || 1000)}`, 12000);
+    const docs = rows.map(r => mapRowToDoc(info.table, r)).filter(Boolean);
+    await Promise.all(docs.map(d => hydratePrivateMediaInDoc(info.table, d)));
+    return docs;
+  }
+
+  async function fsRestRunQuery(tableName, wheres = [], orders = [], lim = 500) {
+    const info = parseFirestorePath(tableName);
+    if (!KNOWN_TABLES.has(info.table)) return [];
+    const filters = buildPostgrestFilters(info.table, wheres);
+    const qParts = ['select=*', ...filters];
+    if (lim > 0) qParts.push(`limit=${Math.max(1, Number(lim) || 500)}`);
+    const rows = await selectRaw(info.table, qParts.join('&'), 12000);
+    const docs = rows.map(r => mapRowToDoc(info.table, r)).filter(Boolean);
+    const out = applyClientFiltersAndSort(docs, wheres, orders, lim);
+    await Promise.all(out.map(d => hydratePrivateMediaInDoc(info.table, d)));
+    return out;
+  }
+
+  // Auto-consume OAuth redirect hash on load
+  consumeOAuthHashIfPresent();
+
+  const api = {
+    DEFAULT_SUPABASE_URL,
+    PUBLIC_BUCKET,
+    PRIVATE_BUCKET,
+    getConfig,
+    setConfig,
+    isConfigured,
+    loadSession,
+    persistSession,
+    getValidAccessToken,
+    startGoogleOAuth,
+    signOut,
+    checkIsAdmin,
+    linkAuthUidBestEffort,
+    restFetch,
+    rpc,
+    selectRaw,
+    getDocRaw,
+    writeDocRaw,
+    deleteDocRaw,
+    uploadDataUrl,
+    signPrivatePath,
+    resolveMediaUrl,
+    hydratePrivateMediaInDoc,
+    subscribeTable,
+    mapRowToDoc,
+    mapDocToRow,
+    rtdbRequest,
+    fsRestGet,
+    fsRestPatch,
+    fsRestPullCol,
+    fsRestRunQuery,
+    FieldValue,
+    Timestamp,
+    db: compatDb,
+    auth: compatAuth,
+    firebase: compatFirebase,
+  };
+
+  global.SupabaseCompat = api;
+  // Expose drop-in Firebase compat global so index.html works seamlessly with Supabase
+  if (!global.firebase || global.__FORCE_SUPABASE_COMPAT__) {
+    global.firebase = compatFirebase;
+  }
+})(typeof window !== 'undefined' ? window : globalThis);

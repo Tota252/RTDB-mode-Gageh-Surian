@@ -78,6 +78,13 @@ object SessionPrefs {
     private const val KEY_ONGOING_ORDER_NOTIF_TAGS = "ongoing_order_notif_tags"
     private const val KEY_ONGOING_CALL_NOTIF_TAGS = "ongoing_call_notif_tags"
     private const val KEY_RTDB_BASE_URL = "rtdb_base_url"
+    private const val KEY_SB_ACCESS_TOKEN = "sb_access_token"
+    private const val KEY_SB_REFRESH_TOKEN = "sb_refresh_token"
+    private const val KEY_SB_EXPIRES_AT = "sb_expires_at_ms"
+    private const val KEY_SB_USER_ID = "sb_user_id"
+    private const val KEY_SB_EMAIL = "sb_email"
+    private const val KEY_SB_DISPLAY_NAME = "sb_display_name"
+    private const val KEY_SB_PHOTO_URL = "sb_photo_url"
     private const val MAX_SEEN_KEYS = 400
 
     private const val KEY_DIAG_BG_WAKE_AT = "diag_bg_wake_at"
@@ -264,6 +271,45 @@ object SessionPrefs {
             .remove(KEY_ID_TOKEN)
             .remove(KEY_ID_TOKEN_EXPIRES)
             .apply()
+    }
+
+    @SuppressLint("ApplySharedPref")
+    fun saveSupabaseSession(context: Context, session: SupabaseSession) {
+        ledgerPrefs(context).edit()
+            .putString(KEY_SB_ACCESS_TOKEN, session.accessToken)
+            .putString(KEY_SB_REFRESH_TOKEN, session.refreshToken)
+            .putLong(KEY_SB_EXPIRES_AT, session.expiresAtMs)
+            .putString(KEY_SB_USER_ID, session.userId)
+            .putString(KEY_SB_EMAIL, session.email)
+            .putString(KEY_SB_DISPLAY_NAME, session.displayName)
+            .putString(KEY_SB_PHOTO_URL, session.photoUrl)
+            .commit()
+    }
+
+    fun getSupabaseSession(context: Context): SupabaseSession {
+        val p = ledgerPrefs(context)
+        return SupabaseSession(
+            accessToken = p.getString(KEY_SB_ACCESS_TOKEN, "").orEmpty(),
+            refreshToken = p.getString(KEY_SB_REFRESH_TOKEN, "").orEmpty(),
+            expiresAtMs = p.getLong(KEY_SB_EXPIRES_AT, 0L),
+            userId = p.getString(KEY_SB_USER_ID, "").orEmpty(),
+            email = p.getString(KEY_SB_EMAIL, "").orEmpty(),
+            displayName = p.getString(KEY_SB_DISPLAY_NAME, "").orEmpty(),
+            photoUrl = p.getString(KEY_SB_PHOTO_URL, "").orEmpty()
+        )
+    }
+
+    @SuppressLint("ApplySharedPref")
+    fun clearSupabaseSession(context: Context) {
+        ledgerPrefs(context).edit()
+            .remove(KEY_SB_ACCESS_TOKEN)
+            .remove(KEY_SB_REFRESH_TOKEN)
+            .remove(KEY_SB_EXPIRES_AT)
+            .remove(KEY_SB_USER_ID)
+            .remove(KEY_SB_EMAIL)
+            .remove(KEY_SB_DISPLAY_NAME)
+            .remove(KEY_SB_PHOTO_URL)
+            .commit()
     }
 
     @Synchronized

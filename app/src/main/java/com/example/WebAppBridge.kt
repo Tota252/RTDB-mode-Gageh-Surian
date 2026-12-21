@@ -110,6 +110,42 @@ class WebAppBridge(
     fun getRtdbBaseUrl(): String = SessionPrefs.getRtdbBaseUrl(context)
 
     @JavascriptInterface
+    fun isSupabaseConfigured(): Boolean = SupabaseClient.isConfigured()
+
+    @JavascriptInterface
+    fun getSupabaseUrl(): String = SupabaseClient.getUrl()
+
+    @JavascriptInterface
+    fun getSupabasePublishableKey(): String = SupabaseClient.getPublishableKey()
+
+    @JavascriptInterface
+    fun getSupabaseSessionJson(): String = SessionPrefs.getSupabaseSession(context).toJson().toString()
+
+    @JavascriptInterface
+    fun saveSupabaseSessionJson(json: String) {
+        runCatching {
+            val o = JSONObject(json)
+            val s = SupabaseSession(
+                accessToken = o.optString("accessToken").trim(),
+                refreshToken = o.optString("refreshToken").trim(),
+                expiresAtMs = o.optLong("expiresAtMs", 0L),
+                userId = o.optString("userId").trim(),
+                email = o.optString("email").trim().lowercase(),
+                displayName = o.optString("displayName").trim(),
+                photoUrl = o.optString("photoUrl").trim()
+            )
+            if (s.isValid) {
+                SessionPrefs.saveSupabaseSession(context, s)
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun clearSupabaseSession() {
+        SessionPrefs.clearSupabaseSession(context)
+    }
+
+    @JavascriptInterface
     fun isNotificationSupported(): Boolean = true
 
     @JavascriptInterface
@@ -325,6 +361,7 @@ class WebAppBridge(
     @JavascriptInterface
     fun clearBackgroundSession() {
         SessionPrefs.clearSession(context)
+        SessionPrefs.clearSupabaseSession(context)
         FcmTokenManager.clearSyncMarker(context)
         GagehNotificationEngine.stopRinging(context)
         mainHandler.post {
