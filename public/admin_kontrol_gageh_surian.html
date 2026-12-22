@@ -1380,16 +1380,17 @@
   </head>
   <body class="gs-app-bg text-slate-900 antialiased selection:bg-emerald-500 selection:text-white">
     <div id="gs-sb-bar" style="position:sticky;top:0;z-index:9999;background:#064e3b;color:#ecfdf5;border-bottom:1px solid #059669;font-family:Plus Jakarta Sans,sans-serif;font-size:12px;padding:6px 12px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;justify-content:space-between;">
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;flex:1;">
         <span style="font-weight:800;letter-spacing:0.02em;">⚡ Supabase</span>
-        <span id="gs-sb-status" style="opacity:0.9;">Memeriksa koneksi...</span>
+        <span id="gs-sb-status" style="opacity:0.95;line-height:1.35;">Memeriksa koneksi...</span>
       </div>
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-        <input id="gs-sb-key-input" type="password" placeholder="Tempel Publishable Key (sb_publishable_...)" style="background:#022c22;color:#ecfdf5;border:1px solid #10b981;border-radius:8px;padding:4px 8px;font-size:11px;width:230px;display:none;" />
+        <input id="gs-sb-url-input" type="url" placeholder="URL Project (https://....supabase.co)" style="background:#022c22;color:#ecfdf5;border:1px solid #10b981;border-radius:8px;padding:4px 8px;font-size:11px;width:210px;display:none;" />
+        <input id="gs-sb-key-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Tempel Publishable Key (sb_publishable_...)" style="background:#022c22;color:#ecfdf5;border:1px solid #10b981;border-radius:8px;padding:4px 8px;font-size:11px;width:230px;display:none;" />
         <button id="gs-sb-save-key" type="button" style="background:#10b981;color:#022c22;font-weight:800;border-radius:8px;padding:4px 10px;font-size:11px;cursor:pointer;display:none;">Simpan Kunci</button>
         <button id="gs-sb-login" type="button" style="background:#ffffff;color:#064e3b;font-weight:800;border-radius:8px;padding:4px 10px;font-size:11px;cursor:pointer;display:none;">Masuk Google Admin</button>
         <button id="gs-sb-logout" type="button" style="background:#065f46;color:#ecfdf5;border:1px solid #34d399;font-weight:700;border-radius:8px;padding:4px 10px;font-size:11px;cursor:pointer;display:none;">Keluar</button>
-        <button id="gs-sb-cfg-toggle" type="button" style="background:transparent;color:#a7f3d0;border:1px solid #059669;border-radius:8px;padding:4px 8px;font-size:11px;cursor:pointer;">⚙️</button>
+        <button id="gs-sb-cfg-toggle" type="button" title="Pengaturan URL & Publishable Key" style="background:transparent;color:#a7f3d0;border:1px solid #059669;border-radius:8px;padding:4px 8px;font-size:11px;cursor:pointer;">⚙️</button>
       </div>
     </div>
     <script>
@@ -1397,54 +1398,109 @@
         const sb = window.SupabaseCompat;
         if (!sb) return;
         const stEl = document.getElementById("gs-sb-status");
+        const urlIn = document.getElementById("gs-sb-url-input");
         const keyIn = document.getElementById("gs-sb-key-input");
         const saveBtn = document.getElementById("gs-sb-save-key");
         const loginBtn = document.getElementById("gs-sb-login");
         const logoutBtn = document.getElementById("gs-sb-logout");
         const cfgBtn = document.getElementById("gs-sb-cfg-toggle");
         let showCfg = false;
-        async function refreshBar() {
+        async function refreshBar(triggerResyncOnAdmin) {
           const cfg = sb.getConfig();
           const hasKey = Boolean(cfg.publishableKey);
           const sess = sb.loadSession();
+          urlIn.style.display = showCfg ? "inline-block" : "none";
+          if (showCfg && !urlIn.value) urlIn.value = cfg.url || "";
           keyIn.style.display = (!hasKey || showCfg) ? "inline-block" : "none";
           saveBtn.style.display = (!hasKey || showCfg) ? "inline-block" : "none";
           if (!hasKey) {
-            stEl.textContent = "Masukkan Publishable Key (sb_publishable_...) sekali di browser ini";
+            stEl.textContent = "Masukkan Publishable Key (sb_publishable_...) atau anon key sekali di browser ini";
             loginBtn.style.display = "none";
             logoutBtn.style.display = "none";
             return;
           }
-          if (!sess) {
+          const diag = typeof sb.diagnoseAdminStatus === "function"
+            ? await sb.diagnoseAdminStatus().catch(() => ({ ok: false, reason: "rpc_error" }))
+            : { ok: await sb.checkIsAdmin().catch(() => false), reason: "unknown", email: sess?.email || "" };
+          if (diag.ok) {
+            stEl.textContent = "✅ Admin Aktif: " + (diag.email || sess?.email || "Admin") + " (Supabase Realtime)";
+            loginBtn.style.display = "none";
+            logoutBtn.style.display = "inline-block";
+            if (triggerResyncOnAdmin && typeof window.__gsTriggerAdminResync === "function") {
+              window.__gsTriggerAdminResync();
+            }
+            return;
+          }
+          if (diag.reason === "no_session") {
             stEl.textContent = "Terhubung ke " + cfg.url.replace("https://", "") + " • Belum login Admin";
             loginBtn.style.display = "inline-block";
             logoutBtn.style.display = "none";
             return;
           }
-          const isAdm = await sb.checkIsAdmin().catch(() => false);
-          if (isAdm) {
-            stEl.textContent = "✅ Admin Aktif: " + sess.email + " (Supabase Realtime)";
+          if (diag.reason === "secret_key_in_browser") {
+            showCfg = true;
+            urlIn.style.display = "inline-block";
+            urlIn.value = cfg.url || "";
+            keyIn.style.display = "inline-block";
+            saveBtn.style.display = "inline-block";
+            stEl.textContent = "❌ Jangan pakai Secret Key (sb_secret_/service_role)! Tempel Publishable Key (sb_publishable_...) atau anon key.";
             loginBtn.style.display = "none";
-            logoutBtn.style.display = "inline-block";
-          } else {
-            stEl.textContent = "⚠️ Login sebagai " + sess.email + " (bukan Admin)";
+            logoutBtn.style.display = sess ? "inline-block" : "none";
+            return;
+          }
+          if (diag.reason === "invalid_api_key") {
+            showCfg = true;
+            urlIn.style.display = "inline-block";
+            urlIn.value = cfg.url || "";
+            keyIn.style.display = "inline-block";
+            saveBtn.style.display = "inline-block";
+            stEl.textContent = "❌ API Key ditolak Supabase (" + cfg.url.replace("https://", "") + "). Cek Publishable Key & URL Project di ⚙️.";
+            loginBtn.style.display = "none";
+            logoutBtn.style.display = sess ? "inline-block" : "none";
+            return;
+          }
+          if (diag.reason === "token_expired" || diag.reason === "jwt_invalid") {
+            stEl.textContent = "⚠️ Sesi Google " + (diag.email || sess?.email || "") + " kedaluwarsa — klik Masuk Google Admin lagi";
             loginBtn.style.display = "inline-block";
             logoutBtn.style.display = "inline-block";
+            return;
           }
+          if (diag.reason === "missing_rpc") {
+            stEl.textContent = "❌ Fungsi public.is_admin() belum terpasang di Supabase. Jalankan SQL schema.sql / fix_admin_login.sql.";
+            loginBtn.style.display = "inline-block";
+            logoutBtn.style.display = "inline-block";
+            return;
+          }
+          if (diag.reason === "network_error") {
+            stEl.textContent = "⚠️ Gagal menjangkau server Supabase (" + (diag.detail || "periksa koneksi") + ")";
+            loginBtn.style.display = "inline-block";
+            logoutBtn.style.display = sess ? "inline-block" : "none";
+            return;
+          }
+          stEl.textContent = "⚠️ Login sebagai " + (diag.email || sess?.email || "-") + " (belum terdaftar di public.admin_users atau bukan login Google)";
+          loginBtn.style.display = "inline-block";
+          logoutBtn.style.display = "inline-block";
         }
         saveBtn.onclick = () => {
+          const nextUrl = (urlIn.value || "").trim() || sb.getConfig().url;
           const k = keyIn.value.trim();
-          if (!k) return;
-          sb.setConfig(sb.getConfig().url, k);
+          const curKey = sb.getConfig().publishableKey;
+          const finalKey = k || curKey;
+          if (!finalKey) return;
+          if (typeof sb.inspectApiKey === "function" && sb.inspectApiKey(finalKey).isSecretKey) {
+            stEl.textContent = "❌ Ditolak: Anda menempel Secret Key (sb_secret_/service_role). Gunakan Publishable Key (sb_publishable_...) atau anon public!";
+            return;
+          }
+          sb.setConfig(nextUrl, finalKey);
           keyIn.value = "";
           showCfg = false;
-          refreshBar();
+          refreshBar(true);
           if (typeof window.__gsTriggerAdminResync === "function") window.__gsTriggerAdminResync();
         };
         loginBtn.onclick = () => sb.startGoogleOAuth();
-        logoutBtn.onclick = async () => { await sb.signOut(); refreshBar(); };
-        cfgBtn.onclick = () => { showCfg = !showCfg; refreshBar(); };
-        refreshBar();
+        logoutBtn.onclick = async () => { await sb.signOut(); refreshBar(false); };
+        cfgBtn.onclick = () => { showCfg = !showCfg; refreshBar(false); };
+        refreshBar(true);
       })();
     </script>
     <div id="root"></div>

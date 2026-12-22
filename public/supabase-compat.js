@@ -79,12 +79,39 @@
     };
   }
 
+  function sanitizeConfigKey(rawKey) {
+    return String(rawKey || '').trim().replace(/^['"]+|['"]+$/g, '').replace(/\s+/g, '');
+  }
+
+  function inspectApiKey(rawKey) {
+    const k = sanitizeConfigKey(rawKey);
+    if (!k) return { valid: false, isSecretKey: false, kind: 'empty', key: '' };
+    if (/^sb_secret_/i.test(k)) {
+      return { valid: false, isSecretKey: true, kind: 'sb_secret', key: k };
+    }
+    if (isJwtToken(k)) {
+      const payload = parseJwtPayload(k) || {};
+      const role = String(payload.role || '').toLowerCase();
+      if (role === 'service_role') {
+        return { valid: false, isSecretKey: true, kind: 'service_role', key: k };
+      }
+      return { valid: true, isSecretKey: false, kind: role || 'jwt', key: k };
+    }
+    if (/^sb_publishable_/i.test(k)) {
+      return { valid: true, isSecretKey: false, kind: 'sb_publishable', key: k };
+    }
+    return { valid: true, isSecretKey: false, kind: 'custom', key: k };
+  }
+
   function setConfig(url, publishableKey) {
-    if (url) safeSetStorage(STORAGE_URL_KEY, String(url).trim().replace(/\/+$/, ''));
-    if (publishableKey !== undefined) safeSetStorage(STORAGE_KEY_KEY, String(publishableKey || '').trim());
+    if (url) safeSetStorage(STORAGE_URL_KEY, String(url).trim().replace(/^['"]+|['"]+$/g, '').replace(/\/+$/, ''));
+    if (publishableKey !== undefined) safeSetStorage(STORAGE_KEY_KEY, sanitizeConfigKey(publishableKey));
     if (realtimeSocket) {
       try { realtimeSocket.close(); } catch (_) {}
       realtimeSocket = null;
+    }
+    if (isConfigured()) {
+      setTimeout(() => { try { reconnectRealtimeForAuthChange(); } catch (_) {} }, 50);
     }
     return isConfigured();
   }
@@ -315,15 +342,79 @@
     persistSession(null);
   }
 
-  async function checkIsAdmin() {
-    const tok = await getValidAccessToken();
-    if (!tok) return false;
-    try {
-      const res = await rpc('is_admin', {});
-      return res === true;
-    } catch (_) {
-      return false;
+  async function diagnoseAdminStatus() {
+    const cfg = getConfig();
+    if (!cfg.url || !cfg.url.startsWith('https://')) {
+      return { ok: false, reason: 'invalid_url', email: '', detail: 'URL Supabase tidak valid.' };
     }
+    if (!cfg.publishableKey) {
+      return { ok: false, reason: 'no_key', email: '', detail: 'Publishable Key belum diisi.' };
+    }
+    const keyInfo = inspectApiKey(cfg.publishableKey);
+    if (keyInfo.isSecretKey) {
+      return {
+        ok: false,
+        reason: 'secret_key_in_browser',
+        email: loadSession()?.email || '',
+        detail: 'Anda memasukkan Secret Key / service_role. Browser wajib memakai Publishable Key (sb_publishable_...) atau anon public.',
+      };
+    }
+    const sess = loadSession();
+    if (!sess) {
+      return { ok: false, reason: 'no_session', email: '', detail: 'Belum login Google Admin.' };
+    }
+    const tok = await getValidAccessToken();
+    if (!tok) {
+      return {
+        ok: false,
+        reason: 'token_expired',
+        email: sess.email || '',
+        detail: 'Sesi login Google sudah kedaluwarsa. Klik Masuk Google Admin lagi.',
+      };
+    }
+    try {
+      const res = await restFetch('rpc/is_admin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+        noRetry: true,
+        noAnonFallback: true,
+      }, 9000);
+      if (res === true) {
+        return { ok: true, reason: 'admin', email: sess.email || '', detail: '' };
+      }
+      return {
+        ok: false,
+        reason: 'not_admin',
+        email: sess.email || '',
+        detail: 'Email tidak terdaftar di tabel public.admin_users atau login bukan via Google.',
+      };
+    } catch (err) {
+      const st = Number(err?.httpStatus || 0);
+      const msg = String(err?.message || '');
+      const low = msg.toLowerCase();
+      if (low.includes('secret api key') || low.includes('forbidden use of secret')) {
+        return { ok: false, reason: 'secret_key_in_browser', email: sess.email || '', httpStatus: st, detail: msg };
+      }
+      if ((st === 401 || st === 403) && (low.includes('api key') || low.includes('apikey'))) {
+        return { ok: false, reason: 'invalid_api_key', email: sess.email || '', httpStatus: st, detail: msg };
+      }
+      if (st === 401 || /jwt|expired|session_not_found|session from session_id|invalid claim|bad_jwt/i.test(low)) {
+        return { ok: false, reason: 'jwt_invalid', email: sess.email || '', httpStatus: st, detail: msg };
+      }
+      if (st === 404 || err?.pgCode === 'PGRST202' || low.includes('could not find the function')) {
+        return { ok: false, reason: 'missing_rpc', email: sess.email || '', httpStatus: st, detail: msg };
+      }
+      if (!st) {
+        return { ok: false, reason: 'network_error', email: sess.email || '', httpStatus: 0, detail: msg };
+      }
+      return { ok: false, reason: 'rpc_error', email: sess.email || '', httpStatus: st, detail: msg };
+    }
+  }
+
+  async function checkIsAdmin() {
+    const diag = await diagnoseAdminStatus().catch(() => ({ ok: false }));
+    return Boolean(diag && diag.ok);
   }
 
   async function linkAuthUidBestEffort(email) {
@@ -379,9 +470,16 @@
     const tableName = extractTableFromRestPath(path);
     const maxAttempts = options.noRetry ? 1 : 3;
     let refreshedAuthOnce = false;
+    let anonFallbackUsed = false;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const hdr = await apiHeaders(options.headers || {});
+      const hdr = anonFallbackUsed
+        ? (() => {
+            const h = { 'apikey': cfg.publishableKey, ...(options.headers || {}) };
+            if (isJwtToken(cfg.publishableKey)) h['Authorization'] = `Bearer ${cfg.publishableKey}`;
+            return h;
+          })()
+        : await apiHeaders(options.headers || {});
       const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const tid = ac ? setTimeout(() => { try { ac.abort(); } catch (_) {} }, timeoutMs) : null;
       try {
@@ -409,6 +507,14 @@
             refreshedAuthOnce = true;
             const renewed = await refreshAccessToken().catch(() => null);
             if (renewed?.accessToken) continue;
+          }
+
+          const methodUpper = String(options.method || 'GET').toUpperCase();
+          const isStaleJwtMsg = /jwt|expired|session_not_found|session from session_id|invalid claim|bad_jwt/i.test(msg)
+            && !/api key|apikey|secret/i.test(msg);
+          if (resp.status === 401 && isStaleJwtMsg && methodUpper === 'GET' && !options.noAnonFallback && !anonFallbackUsed && attempt < maxAttempts - 1) {
+            anonFallbackUsed = true;
+            continue;
           }
 
           const isRetryableHttp = resp.status === 408 || resp.status === 429 || (resp.status >= 500 && resp.status <= 599);
@@ -2396,11 +2502,13 @@
     getConfig,
     setConfig,
     isConfigured,
+    inspectApiKey,
     loadSession,
     persistSession,
     getValidAccessToken,
     startGoogleOAuth,
     signOut,
+    diagnoseAdminStatus,
     checkIsAdmin,
     linkAuthUidBestEffort,
     restFetch,

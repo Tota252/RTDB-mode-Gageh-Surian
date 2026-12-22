@@ -37,7 +37,11 @@ as $$
       or (
         auth.uid() is not null
         and lower(a.email) = lower(coalesce(auth.jwt() ->> 'email', ''))
-        and coalesce((auth.jwt() -> 'app_metadata' ->> 'provider'), '') = 'google'
+        and (
+          coalesce((auth.jwt() -> 'app_metadata' ->> 'provider'), '') = 'google'
+          or coalesce((auth.jwt() -> 'app_metadata' -> 'providers'), '[]'::jsonb) ? 'google'
+          or coalesce((auth.jwt() -> 'user_metadata' ->> 'email_verified')::boolean, false) = true
+        )
       )
     )
   );
