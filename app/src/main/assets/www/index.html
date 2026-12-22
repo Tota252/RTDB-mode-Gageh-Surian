@@ -4659,6 +4659,10 @@
                 const drvRes = evaluateUpdateRecord(appState.userData, 'driver_self');
                 if (drvRes) candidates.push(drvRes);
             }
+            if (appState.role === 'merchant' && appState.userData) {
+                const merchRes = evaluateUpdateRecord(appState.userData, 'merchant_self');
+                if (merchRes) candidates.push(merchRes);
+            }
 
             const activeCmd = candidates.find(c => c.blockApp) || candidates[0] || null;
             const landingBtn = document.getElementById('btn-header-update-landing');
