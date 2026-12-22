@@ -1,5 +1,5 @@
 {
-  "version": "3.0.9",
+  "version": "3.1.0",
   "minNativeVersionCode": 3,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
@@ -7,6 +7,6 @@
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v3.0.9 • Fix Laci Aktif & Saldo Driver",
-  "message": "Memperbaiki laci orderan aktif driver agar tidak hilang sendiri saat koneksi tidak stabil atau setelah menerima order, mencegah saldo driver gagal terpotong akibat race patch status/GPS, dan menyinkronkan versi rilis OTA terbaru otomatis di Admin Kontrol."
+  "title": "Gageh Surian v3.1.0 • Fix Audio Call, Laci Aktif & Saldo Otomatis",
+  "message": "Perbaikan permanen: (1) Laci orderan aktif tidak lagi hilang setelah order diaktifkan kembali oleh Admin Kontrol, (2) Suara panggilan WebRTC dua arah lebih jernih dan tetap berjalan putus-putus saat jaringan lemah, (3) Pemotongan saldo otomatis Rp 1.500 via server RPC saat order selesai."
 }

@@ -5510,7 +5510,63 @@
             }
         }
 
-        async function adjustFirestoreAccountBalance(colName, userId, delta, extraPatch = {}) {
+        const PENDING_ORDER_FEE_QUEUE_KEY = 'GAGEH_PENDING_FEE_DEDUCTS_V1';
+
+        function enqueuePendingOrderFeeDeduct(role, accountId, orderId, fee = 1500) {
+            if (!role || !accountId || !orderId) return;
+            try {
+                const raw = localStorage.getItem(PENDING_ORDER_FEE_QUEUE_KEY);
+                const list = raw ? JSON.parse(raw) : [];
+                const next = Array.isArray(list) ? list.filter((x) => !(x && x.orderId === orderId && x.role === role)) : [];
+                next.push({ role, accountId, orderId, fee: Math.abs(Math.round(Number(fee) || 1500)), ts: Date.now() });
+                localStorage.setItem(PENDING_ORDER_FEE_QUEUE_KEY, JSON.stringify(next.slice(-30)));
+            } catch (_) {}
+        }
+
+        function removePendingOrderFeeDeduct(role, orderId) {
+            try {
+                const raw = localStorage.getItem(PENDING_ORDER_FEE_QUEUE_KEY);
+                if (!raw) return;
+                const list = JSON.parse(raw);
+                if (!Array.isArray(list)) return;
+                const next = list.filter((x) => !(x && x.orderId === orderId && x.role === role));
+                if (next.length > 0) localStorage.setItem(PENDING_ORDER_FEE_QUEUE_KEY, JSON.stringify(next));
+                else localStorage.removeItem(PENDING_ORDER_FEE_QUEUE_KEY);
+            } catch (_) {}
+        }
+
+        async function flushPendingOrderFeeDeducts() {
+            if (!window.SupabaseCompat || typeof window.SupabaseCompat.rpc !== 'function') return;
+            let list = [];
+            try {
+                const raw = localStorage.getItem(PENDING_ORDER_FEE_QUEUE_KEY);
+                list = raw ? JSON.parse(raw) : [];
+            } catch (_) { list = []; }
+            if (!Array.isArray(list) || !list.length) return;
+            for (const item of list) {
+                if (!item || !item.role || !item.accountId || !item.orderId) continue;
+                try {
+                    const res = await window.SupabaseCompat.rpc('complete_order_deduct_fee', {
+                        p_role: item.role,
+                        p_account_id: item.accountId,
+                        p_order_id: item.orderId,
+                        p_fee: item.fee || 1500
+                    });
+                    if (res && res.ok === true) {
+                        removePendingOrderFeeDeduct(item.role, item.orderId);
+                        if (appState.userData && appState.userData.id === item.accountId && typeof res.new_balance === 'number') {
+                            appState.userData.balance = res.new_balance;
+                            if (res.new_balance < 1500) appState.userData.isOnline = false;
+                            if (typeof saveSessionState === 'function') saveSessionState();
+                            if (item.role === 'driver' && typeof updateDriverUI === 'function') updateDriverUI(appState.userData);
+                            if (item.role === 'merchant' && typeof updateMerchantUI === 'function') updateMerchantUI(appState.userData);
+                        }
+                    }
+                } catch (_) {}
+            }
+        }
+
+        async function adjustFirestoreAccountBalance(colName, userId, delta, extraPatch = {}, opts = {}) {
             const col = String(colName || '').trim();
             const id = String(userId || '').trim();
             if (!col || !id) throw new Error('Akun tidak valid untuk pembaruan saldo.');
@@ -5518,30 +5574,56 @@
             if (!db) throw new Error('Koneksi database belum tersedia.');
             const docRef = getPublicDoc(col, id);
             const deltaNum = Number(delta || 0);
-            const finalNextBal = await db.runTransaction(async (tx) => {
-                const snap = await tx.get(docRef);
-                const data = snap.exists ? (snap.data() || {}) : {};
-                const rawCur = data.balance ?? data.saldo ?? (appState.userData?.id === id ? appState.userData.balance : 0);
-                const curBal = (typeof parseSafeBalance === 'function')
-                    ? parseSafeBalance(rawCur)
-                    : (Number(rawCur) || 0);
-                const nextBal = Math.max(0, Math.round(curBal + deltaNum));
-                const nowTs = Date.now();
-                const patch = {
-                    ...extraPatch,
-                    balance: nextBal,
-                    updatedAt: nowTs
-                };
-                if (nextBal < 1500) {
-                    patch.isOnline = false;
+            const orderIdForFee = String(opts?.orderId || extraPatch?.orderId || extraPatch?.trxId || appState.activeOrderId || '').trim();
+            let finalNextBal = null;
+
+            if (deltaNum < 0 && (col === 'drivers' || col === 'merchants') && orderIdForFee &&
+                window.SupabaseCompat && typeof window.SupabaseCompat.rpc === 'function') {
+                const rpcRole = col === 'drivers' ? 'driver' : 'merchant';
+                const feeAmount = Math.abs(Math.round(deltaNum));
+                try {
+                    const rpcRes = await window.SupabaseCompat.rpc('complete_order_deduct_fee', {
+                        p_role: rpcRole,
+                        p_account_id: id,
+                        p_order_id: orderIdForFee,
+                        p_fee: feeAmount
+                    });
+                    if (rpcRes && rpcRes.ok === true && typeof rpcRes.new_balance === 'number') {
+                        finalNextBal = Number(rpcRes.new_balance);
+                        removePendingOrderFeeDeduct(rpcRole, orderIdForFee);
+                    }
+                } catch (rpcErr) {
+                    console.warn('[Fee RPC failed, queueing fallback]', rpcErr?.message || rpcErr);
+                    enqueuePendingOrderFeeDeduct(rpcRole, id, orderIdForFee, feeAmount);
                 }
-                if (snap.exists) {
-                    tx.update(docRef, patch);
-                } else {
-                    tx.set(docRef, { id, ...patch }, { merge: true });
-                }
-                return nextBal;
-            });
+            }
+
+            if (finalNextBal === null) {
+                finalNextBal = await db.runTransaction(async (tx) => {
+                    const snap = await tx.get(docRef);
+                    const data = snap.exists ? (snap.data() || {}) : {};
+                    const rawCur = data.balance ?? data.saldo ?? (appState.userData?.id === id ? appState.userData.balance : 0);
+                    const curBal = (typeof parseSafeBalance === 'function')
+                        ? parseSafeBalance(rawCur)
+                        : (Number(rawCur) || 0);
+                    const nextBal = Math.max(0, Math.round(curBal + deltaNum));
+                    const nowTs = Date.now();
+                    const patch = {
+                        ...extraPatch,
+                        balance: nextBal,
+                        updatedAt: nowTs
+                    };
+                    if (nextBal < 1500) {
+                        patch.isOnline = false;
+                    }
+                    if (snap.exists) {
+                        tx.update(docRef, patch);
+                    } else {
+                        tx.set(docRef, { id, ...patch }, { merge: true });
+                    }
+                    return nextBal;
+                });
+            }
             if (col === 'drivers' && deltaNum < 0) {
                 window.__lastLocalBalanceDeductId = id;
                 window.__lastLocalBalanceDeductValue = finalNextBal;
@@ -5609,9 +5691,11 @@
             if (RTDB_DISABLED) return () => {};
             const cleanPath = String(path || '').replace(/^\/+|\/+$/g, '');
             if (!cleanPath || typeof onValue !== 'function') return () => {};
-            const pollMs = Math.max(1800, Number(opts.pollMs || 3500));
+            const minPoll = opts.allowFastPoll ? 550 : 1800;
+            const pollMs = Math.max(minPoll, Number(opts.pollMs || 3500));
             const timeoutMs = Math.max(2000, Number(opts.timeoutMs || 4200));
             const skipUnchanged = opts.skipUnchanged !== false;
+            const forcePollDuringLive = Boolean(opts.forcePollDuringLive);
             let closed = false;
             let es = null;
             let pollTimer = null;
@@ -5642,7 +5726,7 @@
             const pollOnce = async (forceFetch = false) => {
                 if (closed || pollInFlight) return;
                 const sbLive = Boolean(resolvedSupabaseTable && window.SupabaseCompat?.isTableLive?.(resolvedSupabaseTable));
-                if (!forceFetch && (sbLive || (lastSseEventAt > 0 && (Date.now() - lastSseEventAt) < (pollMs * 2)))) return;
+                if (!forceFetch && !forcePollDuringLive && (sbLive || (lastSseEventAt > 0 && (Date.now() - lastSseEventAt) < (pollMs * 2)))) return;
                 pollInFlight = true;
                 try {
                     const fetched = await rtdbFetchNode(cleanPath, timeoutMs).catch(() => undefined);
@@ -6470,25 +6554,30 @@
                         }
                         syncActiveTransactionLockUI();
                     } else if (appState.activeOrderId && role !== 'merchant') {
-                        const directOrder = await fetchOrderSnapshotSafe(appState.activeOrderId).catch(() => null);
-                        const finishedFoodLocal = role === 'passenger' && directOrder && isFoodOrderService(directOrder) && Boolean(directOrder.foodBuyerConfirmedAt);
-                        if ((directOrder && !['searching', 'accepted', 'arrived'].includes(directOrder.status)) || finishedFoodLocal) {
-                            if (directOrder && role === 'passenger' && isFoodOrderService(directOrder) && directOrder.status === 'completed' && directOrder.foodBuyerConfirmedAt) {
-                                markPersistentSeenEvent(`food-finished-${directOrder.trxId || appState.activeOrderId}`);
+                        const recentAcceptGuardSync = role === 'driver' && window.__recentAcceptedOrderId === appState.activeOrderId && (Date.now() - Number(window.__recentAcceptedOrderAt || 0)) < 25000;
+                        if (!recentAcceptGuardSync) {
+                            const directOrder = await fetchOrderSnapshotSafe(appState.activeOrderId).catch(() => null);
+                            const finishedFoodLocal = role === 'passenger' && directOrder && isFoodOrderService(directOrder) && Boolean(directOrder.foodBuyerConfirmedAt);
+                            const stillMyActive = role === 'driver' && directOrder && directOrder.driverId === userId && ['accepted', 'arrived'].includes(normalizeOrderStatus(directOrder.status));
+                            if (directOrder && !stillMyActive && ((!['searching', 'accepted', 'arrived'].includes(directOrder.status)) || finishedFoodLocal)) {
+                                if (role === 'passenger' && isFoodOrderService(directOrder) && directOrder.status === 'completed' && directOrder.foodBuyerConfirmedAt) {
+                                    markPersistentSeenEvent(`food-finished-${directOrder.trxId || appState.activeOrderId}`);
+                                }
+                                if (unsubGlobalActiveChat) { unsubGlobalActiveChat(); unsubGlobalActiveChat = null; }
+                                if (unsubCalls) { unsubCalls(); unsubCalls = null; }
+                                stopPartnerLiveLocationListener();
+                                currentWatchedCallTrxId = null;
+                                appState.activeOrderId = null;
+                                appState.activeOrderData = null;
+                                document.getElementById('pax-searching-box')?.classList.add('hidden');
+                                document.getElementById('active-order-drawer')?.classList.add('hidden');
+                                closeModal('modal-active-detail');
+                                ['modal-food-driver-found', 'modal-food-qris', 'modal-food-progress'].forEach(id => closeModal(id));
+                                syncActiveTransactionLockUI();
                             }
-                            if (unsubGlobalActiveChat) { unsubGlobalActiveChat(); unsubGlobalActiveChat = null; }
-                            if (unsubCalls) { unsubCalls(); unsubCalls = null; }
-                            stopPartnerLiveLocationListener();
-                            currentWatchedCallTrxId = null;
-                            appState.activeOrderId = null;
-                            appState.activeOrderData = null;
-                            document.getElementById('pax-searching-box')?.classList.add('hidden');
-                            document.getElementById('active-order-drawer')?.classList.add('hidden');
-                            closeModal('modal-active-detail');
-                            ['modal-food-driver-found', 'modal-food-qris', 'modal-food-progress'].forEach(id => closeModal(id));
-                            syncActiveTransactionLockUI();
                         }
                     }
+                    void flushPendingOrderFeeDeducts();
 
                     const driverCurrentlyBusy = hasOngoingOrderTransaction() || Boolean(appState.userData?.isBusy) || Boolean(appState.userData?.activeOrderId) || isAcceptingIncomingOrder;
                     if (role === 'driver' && targetedOrdersSnap && !appState.activeOrderId && !driverCurrentlyBusy && appState.userData?.isOnline && !isAccountCurrentlySuspended) {
@@ -8150,20 +8239,32 @@
             if (!oid) return true;
             clearOrderSuppressionIfReactivated(order);
             const incomingTs = getOrderEffectiveTimestamp(order);
+            const incomingSeq = Number(order.dispatchSeq || 0);
             const prev = orderLatestUpdatedAtMem.get(oid);
-            if (prev && incomingTs > 0 && prev.ts > 0 && incomingTs < prev.ts) {
-                if (isTerminalOrderStatus(order.status) && !isTerminalOrderStatus(prev.status)) {
-                    orderLatestUpdatedAtMem.set(oid, { ts: prev.ts, status: order.status });
+            if (prev) {
+                const prevSeq = Number(prev.seq || 0);
+                if (incomingSeq > prevSeq) {
+                    orderLatestUpdatedAtMem.set(oid, { ts: incomingTs || prev.ts, seq: incomingSeq, status: order.status || '' });
                     return true;
                 }
-                if (!isTerminalOrderStatus(order.status) && isTerminalOrderStatus(prev.status) && getOrderReactivationToken(order) > 0) {
-                    orderLatestUpdatedAtMem.set(oid, { ts: incomingTs, status: order.status || '' });
-                    return true;
+                if (incomingSeq < prevSeq) {
+                    return false;
                 }
-                return false;
+                if (incomingTs > 0 && prev.ts > 0 && incomingTs < prev.ts) {
+                    if (isTerminalOrderStatus(order.status) && !isTerminalOrderStatus(prev.status)) {
+                        orderLatestUpdatedAtMem.set(oid, { ts: prev.ts, seq: prevSeq, status: order.status });
+                        return true;
+                    }
+                    if (!isTerminalOrderStatus(order.status) && isTerminalOrderStatus(prev.status) && getOrderReactivationToken(order) > 0) {
+                        orderLatestUpdatedAtMem.set(oid, { ts: incomingTs, seq: incomingSeq, status: order.status || '' });
+                        return true;
+                    }
+                    return false;
+                }
             }
             const nextTs = prev ? Math.max(prev.ts, incomingTs) : incomingTs;
-            orderLatestUpdatedAtMem.set(oid, { ts: nextTs, status: order.status || prev?.status || '' });
+            const nextSeq = prev ? Math.max(Number(prev.seq || 0), incomingSeq) : incomingSeq;
+            orderLatestUpdatedAtMem.set(oid, { ts: nextTs, seq: nextSeq, status: order.status || prev?.status || '' });
             if (orderLatestUpdatedAtMem.size > 200) {
                 const oldest = orderLatestUpdatedAtMem.keys().next().value;
                 if (oldest !== undefined) orderLatestUpdatedAtMem.delete(oldest);
@@ -10208,7 +10309,15 @@
                         nextIdx++;
                     }
                 }
+                const recheckBeforeWrite = async () => {
+                    const latest = await fetchOrderSnapshotSafe(liveOrder.trxId).catch(() => null);
+                    if (!latest) return false;
+                    if (latest.status !== 'searching' || latest.driverId) return false;
+                    if (Number(latest.dispatchSeq || 0) !== Number(liveOrder.dispatchSeq || 0)) return false;
+                    return true;
+                };
                 if (chosenDriverId) {
+                    if (!(await recheckBeforeWrite())) return;
                     await writeOrderDocFast(liveOrder.trxId, { currentDriverIndex: nextIdx, targetDriverId: chosenDriverId, offerSentAt: Date.now() }, true, 4500);
                     const nextToken = (liveOrder.candidateDriverTokens && liveOrder.candidateDriverTokens[chosenDriverId])
                         || await resolvePartnerFcmToken({ ...liveOrder, targetDriverId: chosenDriverId, driverId: null }, 'driver');
@@ -10223,6 +10332,7 @@
                     }
                 } else if (isContinuousLoop) {
                     const freshCtx = await fetchOrderSearchContext(4500).catch(() => null);
+                    if (!(await recheckBeforeWrite())) return;
                     const vehicleNeeded = String(liveOrder.vehicleNeeded || (liveOrder.serviceType === 'Delivery' ? 'Bike' : liveOrder.serviceType) || 'Bike');
                     const paxServer = String(liveOrder.server || DEFAULT_ACCOUNT_SERVER).trim();
                     const paxLat = Number(liveOrder.paxLat) || -1.1167;
@@ -10278,6 +10388,7 @@
                         }, true, 4500);
                     }
                 } else {
+                    if (!(await recheckBeforeWrite())) return;
                     await writeOrderDocFast(liveOrder.trxId, { status: 'no_driver', targetDriverId: null }, true, 4500);
                 }
             } finally {
@@ -12382,15 +12493,20 @@
                         (window.__recentAcceptedOrderId === order.trxId && (Date.now() - Number(window.__recentAcceptedOrderAt || 0)) < 18000)
                     );
                     if (!inRecentAccept && appState.activeOrderId === order.trxId && order.status === 'searching' && !order.driverId && order.targetDriverId === driverId) {
+                        const orderSeq = Number(order.dispatchSeq || 0);
+                        const activeSeq = Number(appState.activeOrderData?.dispatchSeq || 0);
                         const reactTs = Math.max(Number(order.reactivatedAt || 0), Number(order.reactivatedByAdminAt || 0), Number(order.adminRestoredAt || 0));
                         const activeBaseTs = Math.max(Number(appState.activeOrderData?.acceptedAt || 0), Number(appState.activeOrderData?.updatedAt || 0), Number(window.__recentAcceptedOrderAt || 0));
-                        // Jangan hapus laci aktif hanya karena snapshot targetDriverId stale; hanya verifikasi ke server bila memang diaktifkan ulang setelah accept
-                        if (reactTs > 0 && reactTs > activeBaseTs) {
+                        const isNewerDispatch = orderSeq > activeSeq;
+                        if (isNewerDispatch || (orderSeq === activeSeq && reactTs > 0 && reactTs > activeBaseTs + 3000)) {
                             const checkId = String(order.trxId || '').trim();
                             fetchServerOrderByIdDirect(checkId, true).then((srv) => {
                                 if (appState.activeOrderId !== checkId) return;
+                                if (window.__recentAcceptedOrderId === checkId && (Date.now() - Number(window.__recentAcceptedOrderAt || 0)) < 18000) return;
                                 const sSt = normalizeOrderStatus(srv?.status);
-                                if (srv && !srv.__notFound && sSt === 'searching' && !srv.driverId) {
+                                const srvSeq = Number(srv?.dispatchSeq || 0);
+                                const srvReactTs = Math.max(Number(srv?.reactivatedAt || 0), Number(srv?.reactivatedByAdminAt || 0));
+                                if (srv && !srv.__notFound && sSt === 'searching' && !srv.driverId && (srvSeq > activeSeq || srvReactTs > activeBaseTs + 3000)) {
                                     appState.activeOrderId = null;
                                     appState.activeOrderData = null;
                                     appState.userData.isBusy = false;
@@ -12566,6 +12682,18 @@
                     if (d) {
                         const dSt = normalizeOrderStatus(d.status);
                         const dFs = normalizeOrderStatus(d.foodStatus);
+                        const activeLocal = appState.activeOrderData;
+                        const localOwnedActive = Boolean(
+                            activeLocal &&
+                            activeLocal.trxId === targetOrderId &&
+                            activeLocal.driverId === driverId &&
+                            ['accepted', 'arrived'].includes(normalizeOrderStatus(activeLocal.status))
+                        );
+                        const dSeq = Number(d.dispatchSeq || 0);
+                        const localSeq = Number(activeLocal?.dispatchSeq || 0);
+                        if (localOwnedActive && dSt === 'searching' && dSeq <= localSeq && !d.__notFound) {
+                            return;
+                        }
                         const isOwnedActive = d.driverId === driverId && ['accepted', 'arrived'].includes(dSt) && !isTerminalOrderStatus(dFs);
                         if (isOwnedActive || recordAndCheckOrderFreshness(d)) {
                             assignedDocs.clear();
@@ -12870,9 +12998,12 @@
             const drvFcmTokenInit = getNativeFcmToken();
             const isFoodInit = typeof isFoodOrderService === 'function' && isFoodOrderService(order);
             const acceptStartMs = Date.now();
+            const safeInitFoodStatus = (order.foodStatus && !isTerminalOrderStatus(order.foodStatus)) ? order.foodStatus : 'waiting_payment';
             const optimisticAcceptedOrder = {
                 ...order,
                 status: 'accepted',
+                acceptedAt: acceptStartMs,
+                dispatchSeq: Number(order.dispatchSeq || 0),
                 driverId: appState.userData.id,
                 driverName: appState.userData.name || 'Mitra Driver',
                 driverPlat: appState.userData.plat || '-',
@@ -12882,8 +13013,8 @@
                 driverLocUpdatedAt: acceptStartMs,
                 ...(isFoodInit ? {
                     foodDriverFoundAt: acceptStartMs,
-                    foodPaymentDeadlineAt: Number(order.foodPaymentDeadlineAt || 0) > 0 ? Number(order.foodPaymentDeadlineAt) : (acceptStartMs + FOOD_PAYMENT_TIMEOUT_MS),
-                    foodStatus: order.foodStatus || 'waiting_payment'
+                    foodPaymentDeadlineAt: acceptStartMs + FOOD_PAYMENT_TIMEOUT_MS,
+                    foodStatus: safeInitFoodStatus
                 } : {}),
                 ...(drvFcmTokenInit ? { driverFcmToken: drvFcmTokenInit } : {})
             };
@@ -12959,9 +13090,14 @@
                     const drvFormalPhoto = drvFormalPhotoInit;
                     const isFoodAccept = typeof isFoodOrderService === 'function' && isFoodOrderService(liveOrder);
                     const acceptNowMs = Date.now();
-                    const foodAcceptDeadlineMs = Number(liveOrder.foodPaymentDeadlineAt || 0) > 0
-                        ? Number(liveOrder.foodPaymentDeadlineAt)
+                    const prevDeadline = Number(liveOrder.foodPaymentDeadlineAt || 0);
+                    const foodAcceptDeadlineMs = (prevDeadline > acceptNowMs + 30000)
+                        ? prevDeadline
                         : (acceptNowMs + FOOD_PAYMENT_TIMEOUT_MS);
+                    const safeLiveFoodStatus = (liveOrder.foodStatus && !isTerminalOrderStatus(liveOrder.foodStatus) && !isCompletedLikeStatus(liveOrder.foodStatus))
+                        ? liveOrder.foodStatus
+                        : 'waiting_payment';
+                    const liveSeq = Math.max(Number(liveOrder.dispatchSeq || 0), Number(order.dispatchSeq || 0));
                     await writeOrderDocFast(order.trxId, {
                         status: 'accepted',
                         targetDriverId: null,
@@ -12974,7 +13110,8 @@
                         driverLocUpdatedAt: acceptNowMs,
                         acceptedAt: acceptNowMs,
                         updatedAt: acceptNowMs,
-                        ...(isFoodAccept ? { foodDriverFoundAt: acceptNowMs, foodPaymentDeadlineAt: foodAcceptDeadlineMs, foodStatus: liveOrder.foodStatus || 'waiting_payment' } : {}),
+                        ...(liveSeq > 0 ? { dispatchSeq: liveSeq } : {}),
+                        ...(isFoodAccept ? { foodDriverFoundAt: acceptNowMs, foodPaymentDeadlineAt: foodAcceptDeadlineMs, foodStatus: safeLiveFoodStatus } : {}),
                         ...(drvFcmToken ? { driverFcmToken: drvFcmToken } : {})
                     }, true, 6000);
                     writeDriverDocSafe(appState.userData.id, { isBusy: true, activeOrderId: order.trxId, ...buildDriverIdentityPatch(appState.userData) }, true).catch(() => {});
@@ -12986,13 +13123,14 @@
                         status: 'accepted',
                         acceptedAt: acceptNowMs,
                         updatedAt: acceptNowMs,
+                        ...(liveSeq > 0 ? { dispatchSeq: liveSeq } : {}),
                         driverId: appState.userData.id,
                         driverName: appState.userData.name,
                         driverPlat: appState.userData.plat,
                         ...(drvFormalPhoto ? { driverPhoto: drvFormalPhoto } : {}),
                         driverLat: drvLat,
                         driverLng: drvLng,
-                        ...(isFoodAccept ? { foodDriverFoundAt: acceptNowMs, foodPaymentDeadlineAt: foodAcceptDeadlineMs, foodStatus: liveOrder.foodStatus || 'waiting_payment' } : {}),
+                        ...(isFoodAccept ? { foodDriverFoundAt: acceptNowMs, foodPaymentDeadlineAt: foodAcceptDeadlineMs, foodStatus: safeLiveFoodStatus } : {}),
                         ...(drvFcmToken ? { driverFcmToken: drvFcmToken } : {})
                     };
                     window.__recentAcceptedOrderId = order.trxId;
@@ -14751,7 +14889,7 @@
             const newBalance = await adjustFirestoreAccountBalance('drivers', appState.userData.id, -1500, {
                 isBusy: false,
                 activeOrderId: null
-            });
+            }, { orderId: order.trxId });
             const isDelivery = isDeliveryOrderService(order);
             const proofCnt = deliveryProofPhotos.filter(Boolean).length;
             const updatePayload = isFood
@@ -15177,8 +15315,7 @@
                         echoCancellation: true,
                         noiseSuppression: true,
                         autoGainControl: true,
-                        channelCount: 1,
-                        sampleRate: 16000
+                        channelCount: 1
                     },
                     video: false
                 });
@@ -15214,7 +15351,7 @@
                     usedtx: '0',
                     stereo: '0',
                     'sprop-stereo': '0',
-                    maxaveragebitrate: '16000',
+                    maxaveragebitrate: '32000',
                     cbr: '0'
                 };
                 let fmtpIdx = -1;
@@ -15245,7 +15382,7 @@
                 }
                 const audioIdx = lines.findIndex(l => l.startsWith('m=audio '));
                 if (audioIdx !== -1) {
-                    // Jangan batasi b=AS terlalu kecil (mis. 20 kbps) karena header IP+UDP+RTP+SRTP sendiri ~20 kbps dan akan membisukan Opus
+                    // Jangan batasi b=AS terlalu kecil karena header IP+UDP+RTP+SRTP sendiri ~20 kbps
                     const bwIdx = lines.findIndex((l, idx) => idx > audioIdx && idx < audioIdx + 8 && l.startsWith('b=AS:'));
                     if (bwIdx !== -1) {
                         const curBw = parseInt(lines[bwIdx].slice(5), 10);
@@ -15268,7 +15405,8 @@
                 try {
                     const params = sender.getParameters();
                     if (params && Array.isArray(params.encodings) && params.encodings.length > 0) {
-                        params.encodings[0].maxBitrate = 16000;
+                        params.encodings[0].maxBitrate = 32000;
+                        params.encodings[0].networkPriority = 'high';
                         await sender.setParameters(params);
                     }
                 } catch (_) {}
@@ -15276,6 +15414,7 @@
         }
 
         let audioGestureUnlockBound = false;
+        let audioPlayInFlight = false;
         function bindAudioGestureUnlockOnce() {
             if (audioGestureUnlockBound) return;
             audioGestureUnlockBound = true;
@@ -15329,49 +15468,54 @@
         }
 
         let callStatsMonitorTimer = null;
-        let webAudioFallbackSource = null;
+        let callMicRecoverAttempted = false;
 
         function stopCallStatsMonitor() {
             if (callStatsMonitorTimer) {
                 clearInterval(callStatsMonitorTimer);
                 callStatsMonitorTimer = null;
             }
-            if (webAudioFallbackSource) {
-                try { webAudioFallbackSource.disconnect(); } catch (_) {}
-                webAudioFallbackSource = null;
-            }
+            callMicRecoverAttempted = false;
         }
 
-        function attachWebAudioPlaybackFallback(stream) {
-            if (!stream || webAudioFallbackSource) return;
+        function syncRemoteReceiversToAudioEl(pc = peerConnection) {
+            if (!pc || typeof pc.getReceivers !== 'function') return;
             try {
-                if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-                if (audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') {
-                    audioCtx.resume().catch(() => {});
+                const tracks = pc.getReceivers()
+                    .map((r) => r && r.track)
+                    .filter((t) => t && t.kind === 'audio' && t.readyState !== 'ended');
+                if (tracks.length > 0) {
+                    tracks.forEach((t) => { t.enabled = true; });
+                    if (!remoteAudioStream) remoteAudioStream = new MediaStream();
+                    const existingIds = new Set(remoteAudioStream.getAudioTracks().map((t) => t.id));
+                    let added = false;
+                    tracks.forEach((t) => {
+                        if (!existingIds.has(t.id)) {
+                            remoteAudioStream.addTrack(t);
+                            added = true;
+                        }
+                    });
+                    if (added) attachAndPlayRemoteAudio(remoteAudioStream, true);
                 }
-                webAudioFallbackSource = audioCtx.createMediaStreamSource(stream);
-                webAudioFallbackSource.connect(audioCtx.destination);
-                console.warn('[WebRTC Audio] WebAudio fallback diaktifkan untuk output suara');
-            } catch (e) {
-                console.warn('[WebRTC Audio] WebAudio fallback gagal:', e?.message || e);
-            }
+            } catch (_) {}
         }
 
         function startCallStatsMonitor(pc) {
             stopCallStatsMonitor();
             if (!pc || typeof pc.getStats !== 'function') return;
+            let zeroTxTicks = 0;
             callStatsMonitorTimer = setInterval(async () => {
                 if (!peerConnection || peerConnection !== pc || pc.signalingState === 'closed') {
                     stopCallStatsMonitor();
                     return;
                 }
                 try {
-                    // Pastikan track lokal & remote audio selalu enabled (sesuai status mute)
                     if (localAudioStream) {
                         localAudioStream.getAudioTracks().forEach((t) => {
                             if (t.enabled !== !isMicMuted) t.enabled = !isMicMuted;
                         });
                     }
+                    syncRemoteReceiversToAudioEl(pc);
                     const stats = await pc.getStats();
                     let txBytes = 0;
                     let rxBytes = 0;
@@ -15386,22 +15530,39 @@
                     if (dbgEl) {
                         dbgEl.innerText = `ICE: ${pc.iceConnectionState || 'new'} • TX: ${Math.round(txBytes / 1024)}KB • RX: ${Math.round(rxBytes / 1024)}KB`;
                     }
-                    const remoteAudioEl = getRemoteVoiceAudioEl();
-                    if (remoteAudioEl && remoteAudioEl.srcObject) {
-                        if (remoteAudioEl.paused) {
-                            remoteAudioEl.muted = false;
-                            remoteAudioEl.volume = 1.0;
-                            remoteAudioEl.play().catch(() => {
-                                if (rxBytes > 0) attachWebAudioPlaybackFallback(remoteAudioEl.srcObject);
-                            });
+                    if (isPeerMediaConnected(pc) && !isMicMuted && txBytes === 0) {
+                        zeroTxTicks += 1;
+                        if (zeroTxTicks >= 2 && !callMicRecoverAttempted) {
+                            callMicRecoverAttempted = true;
+                            try {
+                                const freshStream = await requestMicrophoneStream();
+                                const newTrack = freshStream && freshStream.getAudioTracks()[0];
+                                if (newTrack && peerConnection === pc && pc.signalingState !== 'closed') {
+                                    newTrack.enabled = !isMicMuted;
+                                    const sender = pc.getSenders().find((s) => s && s.track && s.track.kind === 'audio');
+                                    if (sender && typeof sender.replaceTrack === 'function') {
+                                        await sender.replaceTrack(newTrack);
+                                        if (localAudioStream) {
+                                            localAudioStream.getTracks().forEach((oldT) => { if (oldT !== newTrack) oldT.stop(); });
+                                        }
+                                        localAudioStream = freshStream;
+                                    }
+                                }
+                            } catch (_) {}
                         }
+                    } else if (txBytes > 0) {
+                        zeroTxTicks = 0;
+                    }
+                    const remoteAudioEl = getRemoteVoiceAudioEl();
+                    if (remoteAudioEl && remoteAudioEl.srcObject && remoteAudioEl.paused) {
+                        ensureRemoteAudioPlaying();
                     }
                 } catch (_) {}
             }, 2000);
         }
 
         function setRemoteVoiceConnectedUi() {
-            // Jangan panggil setCallAudioMode(true) berulang karena bisa mereset AudioTrack Chromium di Android 12+
+            syncRemoteReceiversToAudioEl(peerConnection);
             ensureRemoteAudioPlaying();
             if (peerConnection) startCallStatsMonitor(peerConnection);
             const stEl = document.getElementById('call-status-label');
@@ -15415,20 +15576,26 @@
 
         function ensureRemoteAudioPlaying() {
             const remoteAudioEl = getRemoteVoiceAudioEl();
-            if (!remoteAudioEl || !remoteAudioEl.srcObject) return;
+            if (!remoteAudioEl || !remoteAudioEl.srcObject || audioPlayInFlight) return;
             remoteAudioEl.setAttribute('autoplay', '');
             remoteAudioEl.setAttribute('playsinline', '');
             remoteAudioEl.muted = false;
             remoteAudioEl.volume = 1.0;
+            if (!remoteAudioEl.paused && remoteAudioEl.readyState >= 2) return;
+            audioPlayInFlight = true;
             const playPromise = remoteAudioEl.play();
-            if (playPromise && typeof playPromise.catch === 'function') {
-                playPromise.catch((playErr) => {
+            if (playPromise && typeof playPromise.then === 'function') {
+                playPromise.then(() => {
+                    audioPlayInFlight = false;
+                }).catch((playErr) => {
+                    audioPlayInFlight = false;
                     console.warn('[VoiceCall Audio] play() blocked/failed:', playErr?.name || '', playErr?.message || playErr);
                     const hintEl = document.getElementById('call-audio-hint');
                     if (hintEl && peerConnection) hintEl.innerText = 'Ketuk layar untuk mengaktifkan suara panggilan';
-                    attachWebAudioPlaybackFallback(remoteAudioEl.srcObject);
                     bindAudioGestureUnlockOnce();
                 });
+            } else {
+                audioPlayInFlight = false;
             }
         }
 
@@ -15447,18 +15614,18 @@
             let attempts = 0;
             audioPlaybackRetryTimer = setInterval(() => {
                 attempts++;
-                if (!peerConnection || attempts > 12) {
+                if (!peerConnection || attempts > 8) {
                     clearInterval(audioPlaybackRetryTimer);
                     audioPlaybackRetryTimer = null;
                     return;
                 }
                 if (remoteAudioEl.srcObject && remoteAudioEl.paused) {
                     ensureRemoteAudioPlaying();
-                } else if (remoteAudioEl.srcObject && !remoteAudioEl.paused && attempts >= 3) {
+                } else if (remoteAudioEl.srcObject && !remoteAudioEl.paused && attempts >= 2) {
                     clearInterval(audioPlaybackRetryTimer);
                     audioPlaybackRetryTimer = null;
                 }
-            }, 350);
+            }, 600);
         }
 
         function unlockRemoteAudioElement() {
@@ -15469,13 +15636,19 @@
             remoteAudioEl.setAttribute('playsinline', '');
             remoteAudioEl.muted = false;
             remoteAudioEl.volume = 1.0;
-            if (remoteAudioEl.srcObject) {
+            if (remoteAudioEl.srcObject && remoteAudioEl.paused && !audioPlayInFlight) {
+                audioPlayInFlight = true;
                 const playPromise = remoteAudioEl.play();
-                if (playPromise && typeof playPromise.catch === 'function') {
-                    playPromise.catch((e) => {
+                if (playPromise && typeof playPromise.then === 'function') {
+                    playPromise.then(() => {
+                        audioPlayInFlight = false;
+                    }).catch((e) => {
+                        audioPlayInFlight = false;
                         console.warn('[VoiceCall Audio] unlock play failed:', e?.name || '', e?.message || e);
                         bindAudioGestureUnlockOnce();
                     });
+                } else {
+                    audioPlayInFlight = false;
                 }
             }
         }
@@ -15843,7 +16016,7 @@
                         pendingIceCandidates.push(cleanCand);
                     }
                 });
-            }, { pollMs: 1200 });
+            }, { pollMs: 850, allowFastPoll: true, forcePollDuringLive: true });
             if (role === 'caller') unsubCalleeCandidates = unsubRemoteCand;
             else unsubCallerCandidates = unsubRemoteCand;
             return pc;
@@ -15978,6 +16151,11 @@
                 document.getElementById('btn-answer-call').classList.add('hidden');
                 openModal('modal-voice-call');
 
+                if (hasNativeAndroidBridge() && typeof window.AndroidBridge.setCallAudioMode === 'function') {
+                    window.AndroidBridge.setCallAudioMode(true, isSpeakerLoud);
+                    await new Promise((r) => setTimeout(r, 120));
+                }
+
                 try {
                     localAudioStream = await requestMicrophoneStream();
                 } catch (micErr) {
@@ -15994,9 +16172,6 @@
                 }
 
                 try {
-                    if (hasNativeAndroidBridge() && typeof window.AndroidBridge.setCallAudioMode === 'function') {
-                        window.AndroidBridge.setCallAudioMode(true, isSpeakerLoud);
-                    }
                     document.getElementById('call-status-label').innerText = 'Memanggil...';
                     document.getElementById('call-timer').innerText = 'Menunggu jawaban partner...';
                     await ensureFirebaseAuth();
@@ -16278,6 +16453,11 @@
                 unlockRemoteAudioElement();
                 document.getElementById('call-timer').innerText = 'Menyiapkan saluran audio...';
 
+                if (hasNativeAndroidBridge() && typeof window.AndroidBridge.setCallAudioMode === 'function') {
+                    window.AndroidBridge.setCallAudioMode(true, isSpeakerLoud);
+                    await new Promise((r) => setTimeout(r, 120));
+                }
+
                 try {
                     localAudioStream = await requestMicrophoneStream();
                 } catch (micErr) {
@@ -16296,9 +16476,6 @@
                 }
 
                 try {
-                    if (hasNativeAndroidBridge() && typeof window.AndroidBridge.setCallAudioMode === 'function') {
-                        window.AndroidBridge.setCallAudioMode(true, isSpeakerLoud);
-                    }
                     document.getElementById('call-status-label').innerText = 'Menghubungkan Suara...';
                     await ensureFirebaseAuth();
                     let callData = cachedIncomingCallDataMap.get(targetCallId) || null;
@@ -21710,7 +21887,7 @@
                 window.__lastMerchSelfDeductAt = Date.now();
                 window.__merchLocalHandoffSet = window.__merchLocalHandoffSet || new Set();
                 window.__merchLocalHandoffSet.add(trxKey);
-                const finalMerchBal = await adjustFirestoreAccountBalance('merchants', appState.userData.id, -1500);
+                const finalMerchBal = await adjustFirestoreAccountBalance('merchants', appState.userData.id, -1500, {}, { orderId: trxKey });
                 lastKnownMerchantBalance = finalMerchBal;
                 const handoffPatch = {
                     foodStatus: 'courier_delivering',

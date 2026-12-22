@@ -145,6 +145,9 @@ object GagehNotificationEngine {
     private var lastStopRingingMs: Long = 0L
 
     private var ringAudioFocusRequest: AudioFocusRequest? = null
+    private val stopRingGen = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile
+    private var suppressRingFocusAbandonUntilElapsed: Long = 0L
     private val activeCallNotifTags = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     private val audioExecutor = Executors.newSingleThreadExecutor()
@@ -1181,7 +1184,12 @@ object GagehNotificationEngine {
     }
 
     fun stopRinging(context: Context? = null, abandonFocus: Boolean = true) {
+        val gen = stopRingGen.incrementAndGet()
         lastStopRingingMs = System.currentTimeMillis()
+        if (!abandonFocus) {
+            suppressRingFocusAbandonUntilElapsed = android.os.SystemClock.elapsedRealtime() + 4000L
+            ringAudioFocusRequest = null
+        }
         activeRingKind = ""
         activeRingTrxId = ""
         fallbackRingRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -1196,10 +1204,13 @@ object GagehNotificationEngine {
             releaseRingPlayerInternal()
             appCtx?.let {
                 stopVibration(it)
-                if (abandonFocus) {
+                val canAbandon = abandonFocus &&
+                    gen == stopRingGen.get() &&
+                    android.os.SystemClock.elapsedRealtime() >= suppressRingFocusAbandonUntilElapsed
+                if (canAbandon) {
                     val am = it.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
                     abandonRingAudioFocus(am)
-                } else {
+                } else if (!abandonFocus) {
                     ringAudioFocusRequest = null
                 }
             }

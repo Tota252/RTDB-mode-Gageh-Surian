@@ -158,7 +158,9 @@ security definer
 set search_path = public
 as $$
 begin
-  if coalesce(auth.role(), '') in ('anon', 'authenticated') and not public.is_admin() then
+  if coalesce(auth.role(), '') in ('anon', 'authenticated')
+     and not public.is_admin()
+     and coalesce(current_setting('app.allow_fee_deduct', true), '') <> '1' then
     if tg_op = 'UPDATE' then
       new.balance := old.balance;
       new.suspended_balance := old.suspended_balance;
@@ -298,9 +300,58 @@ create index if not exists idx_orders_merchant on public.orders(merchant_id);
 create index if not exists idx_orders_target_driver on public.orders(target_driver_id);
 create index if not exists idx_orders_created_at on public.orders(created_at desc);
 
+create or replace function public.protect_order_state_regression()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_old_seq bigint := coalesce(nullif(old.data ->> 'dispatchSeq', '')::bigint, 0);
+  v_new_seq bigint := coalesce(nullif(new.data ->> 'dispatchSeq', '')::bigint, 0);
+  v_old_react bigint := coalesce(nullif(old.data ->> 'reactivatedAt', '')::bigint, 0);
+  v_new_react bigint := coalesce(nullif(new.data ->> 'reactivatedAt', '')::bigint, 0);
+  v_is_newer_reactivation boolean := (v_new_seq > v_old_seq) or (v_new_react > v_old_react) or (coalesce(new.data ->> '__adminReactivate', 'false') = 'true');
+begin
+  if old.status in ('accepted', 'arrived', 'completed') and not v_is_newer_reactivation then
+    -- Cegah overwrite stale kembali ke searching/pending/no_driver setelah order sudah diterima/selesai
+    if new.status in ('searching', 'pending', 'no_driver') then
+      new.status := old.status;
+      new.driver_id := old.driver_id;
+      new.target_driver_id := old.target_driver_id;
+      if old.data ? 'driverId' then
+        new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{driverId}', old.data -> 'driverId', true);
+      end if;
+      if old.data ? 'driverName' then
+        new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{driverName}', old.data -> 'driverName', true);
+      end if;
+      if old.data ? 'driverPlat' then
+        new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{driverPlat}', old.data -> 'driverPlat', true);
+      end if;
+      new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{status}', to_jsonb(old.status), true);
+    elsif old.status in ('accepted', 'arrived') and coalesce(old.driver_id, '') <> '' and coalesce(new.driver_id, '') <> '' and new.driver_id <> old.driver_id then
+      -- Cegah driver lain menimpa order yang sudah dipegang driver pertama
+      new.driver_id := old.driver_id;
+      new.status := old.status;
+      if old.data ? 'driverId' then
+        new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{driverId}', old.data -> 'driverId', true);
+      end if;
+      if old.data ? 'driverName' then
+        new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{driverName}', old.data -> 'driverName', true);
+      end if;
+    end if;
+  end if;
+  if coalesce(new.data ->> '__adminReactivate', '') <> '' then
+    new.data := coalesce(new.data, '{}'::jsonb) - '__adminReactivate';
+  end if;
+  new.updated_at := now();
+  return new;
+end;
+$$;
+
 drop trigger if exists trg_orders_touch on public.orders;
 create trigger trg_orders_touch before update on public.orders
-for each row execute function public.touch_updated_at();
+for each row execute function public.protect_order_state_regression();
 
 create table if not exists public.order_messages (
   id text primary key default gen_random_uuid()::text,
@@ -446,6 +497,141 @@ begin
 end;
 $$;
 
+-- RPC Pemotongan Biaya Layanan Otomatis (Rp 1.500) Saat Order Selesai (Idempoten & Aman dari Trigger Saldo)
+create or replace function public.complete_order_deduct_fee(
+  p_role text,
+  p_account_id text,
+  p_order_id text,
+  p_fee bigint default 1500
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_role text := lower(trim(coalesce(p_role, '')));
+  v_account_id text := trim(coalesce(p_account_id, ''));
+  v_order_id text := trim(coalesce(p_order_id, ''));
+  v_fee bigint := greatest(1, least(5000, coalesce(p_fee, 1500)));
+  v_cur_balance bigint := 0;
+  v_new_balance bigint := 0;
+  v_drv_online boolean := false;
+  v_drv_data jsonb := '{}'::jsonb;
+  v_order public.orders%rowtype;
+  v_deduct_key text;
+  v_amount_key text;
+  v_now_ms bigint := (extract(epoch from clock_timestamp()) * 1000)::bigint;
+begin
+  if v_role in ('drivers', 'driver') then
+    v_role := 'driver';
+    v_deduct_key := 'driverFeeDeductedAt';
+    v_amount_key := 'driverFeeDeducted';
+  elsif v_role in ('merchants', 'merchant') then
+    v_role := 'merchant';
+    v_deduct_key := 'merchantFeeDeductedAt';
+    v_amount_key := 'merchantFeeDeducted';
+  else
+    raise exception 'Role pemotongan fee tidak valid (%).', p_role;
+  end if;
+
+  if v_account_id = '' or v_order_id = '' then
+    raise exception 'ID akun dan ID order wajib diisi untuk pemotongan biaya layanan.';
+  end if;
+
+  select * into v_order from public.orders where id = v_order_id for update;
+  if not found then
+    raise exception 'Order % tidak ditemukan.', v_order_id;
+  end if;
+
+  if v_role = 'driver' then
+    if coalesce(nullif(v_order.driver_id, ''), nullif(v_order.data ->> 'driverId', ''), v_account_id) <> v_account_id then
+      raise exception 'Order % bukan milik driver %.', v_order_id, v_account_id;
+    end if;
+    select balance, is_online, data into v_cur_balance, v_drv_online, v_drv_data
+    from public.drivers where id = v_account_id for update;
+    if not found then
+      raise exception 'Akun driver % tidak ditemukan.', v_account_id;
+    end if;
+  else
+    if coalesce(nullif(v_order.merchant_id, ''), nullif(v_order.data ->> 'merchantId', ''), v_account_id) <> v_account_id then
+      raise exception 'Order % bukan milik merchant %.', v_order_id, v_account_id;
+    end if;
+    select balance, is_online, data into v_cur_balance, v_drv_online, v_drv_data
+    from public.merchants where id = v_account_id for update;
+    if not found then
+      raise exception 'Akun merchant % tidak ditemukan.', v_account_id;
+    end if;
+  end if;
+
+  -- Idempotensi: jika order ini sudah dipotong fee pada siklus aktif sekarang, jangan potong dua kali
+  if coalesce(v_order.data ->> v_deduct_key, '') ~ '^[0-9]+$'
+     and (v_order.data ->> v_deduct_key)::bigint > 0 then
+    return jsonb_build_object(
+      'ok', true,
+      'already_deducted', true,
+      'new_balance', v_cur_balance,
+      'deducted', 0
+    );
+  end if;
+
+  v_new_balance := greatest(0, coalesce(v_cur_balance, 0) - v_fee);
+  perform set_config('app.allow_fee_deduct', '1', true);
+
+  if v_role = 'driver' then
+    v_drv_data := jsonb_set(coalesce(v_drv_data, '{}'::jsonb), '{balance}', to_jsonb(v_new_balance), true);
+    v_drv_data := jsonb_set(v_drv_data, '{isBusy}', 'false'::jsonb, true);
+    v_drv_data := jsonb_set(v_drv_data, '{activeOrderId}', 'null'::jsonb, true);
+    v_drv_data := jsonb_set(v_drv_data, '{updatedAt}', to_jsonb(v_now_ms), true);
+    if v_new_balance < 1500 then
+      v_drv_data := jsonb_set(v_drv_data, '{isOnline}', 'false'::jsonb, true);
+    end if;
+    update public.drivers
+    set balance = v_new_balance,
+        is_online = case when v_new_balance < 1500 then false else v_drv_online end,
+        data = v_drv_data,
+        updated_at = now()
+    where id = v_account_id;
+  else
+    v_drv_data := jsonb_set(coalesce(v_drv_data, '{}'::jsonb), '{balance}', to_jsonb(v_new_balance), true);
+    v_drv_data := jsonb_set(v_drv_data, '{updatedAt}', to_jsonb(v_now_ms), true);
+    if v_new_balance < 1500 then
+      v_drv_data := jsonb_set(v_drv_data, '{isOnline}', 'false'::jsonb, true);
+    end if;
+    update public.merchants
+    set balance = v_new_balance,
+        is_online = case when v_new_balance < 1500 then false else v_drv_online end,
+        data = v_drv_data,
+        updated_at = now()
+    where id = v_account_id;
+  end if;
+
+  update public.orders
+  set data = jsonb_set(
+        jsonb_set(
+          coalesce(data, '{}'::jsonb),
+          array[v_deduct_key],
+          to_jsonb(v_now_ms),
+          true
+        ),
+        array[v_amount_key],
+        to_jsonb(v_fee),
+        true
+      ),
+      updated_at = now()
+  where id = v_order_id;
+
+  return jsonb_build_object(
+    'ok', true,
+    'already_deducted', false,
+    'new_balance', v_new_balance,
+    'deducted', v_fee
+  );
+end;
+$$;
+
+grant execute on function public.complete_order_deduct_fee(text, text, text, bigint) to anon, authenticated;
+
 -- ----------------------------------------------------------------------------
 -- 6. TABEL PENDUKUNG: LOKASI, CS, KONFIGURASI, NOTIFIKASI, BROADCAST, CALLS
 -- ----------------------------------------------------------------------------
@@ -512,6 +698,64 @@ create table if not exists public.calls (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+create or replace function public.protect_call_signaling()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_same_session boolean := coalesce(old.data ->> 'callSessionId', '') <> ''
+    and coalesce(new.data ->> 'callSessionId', old.data ->> 'callSessionId', '') = coalesce(old.data ->> 'callSessionId', '');
+begin
+  if v_same_session then
+    if old.status = 'ended' and new.status in ('ringing', 'answered', 'connected') then
+      new.status := 'ended';
+      new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{status}', '"ended"'::jsonb, true);
+    elsif old.status in ('answered', 'connected') and new.status = 'ringing' then
+      new.status := old.status;
+      new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{status}', to_jsonb(old.status), true);
+    end if;
+
+    if jsonb_typeof(old.data -> 'offer') = 'object' and (
+      jsonb_typeof(new.data -> 'offer') <> 'object'
+      or coalesce(nullif(new.data ->> 'offerUpdatedAt', '')::bigint, 0) < coalesce(nullif(old.data ->> 'offerUpdatedAt', '')::bigint, 0)
+    ) then
+      new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{offer}', old.data -> 'offer', true);
+      if old.data ? 'offerUpdatedAt' then
+        new.data := jsonb_set(new.data, '{offerUpdatedAt}', old.data -> 'offerUpdatedAt', true);
+      end if;
+    end if;
+
+    if jsonb_typeof(old.data -> 'answer') = 'object' and (
+      jsonb_typeof(new.data -> 'answer') <> 'object'
+      or coalesce(nullif(new.data ->> 'answerUpdatedAt', '')::bigint, 0) < coalesce(nullif(old.data ->> 'answerUpdatedAt', '')::bigint, 0)
+    ) then
+      new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{answer}', old.data -> 'answer', true);
+      if old.data ? 'answerUpdatedAt' then
+        new.data := jsonb_set(new.data, '{answerUpdatedAt}', old.data -> 'answerUpdatedAt', true);
+      end if;
+    end if;
+
+    if jsonb_typeof(old.data -> 'callerIceCandidates') = 'array'
+       and jsonb_array_length(old.data -> 'callerIceCandidates') > coalesce(case when jsonb_typeof(new.data -> 'callerIceCandidates') = 'array' then jsonb_array_length(new.data -> 'callerIceCandidates') else 0 end, 0) then
+      new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{callerIceCandidates}', old.data -> 'callerIceCandidates', true);
+    end if;
+
+    if jsonb_typeof(old.data -> 'calleeIceCandidates') = 'array'
+       and jsonb_array_length(old.data -> 'calleeIceCandidates') > coalesce(case when jsonb_typeof(new.data -> 'calleeIceCandidates') = 'array' then jsonb_array_length(new.data -> 'calleeIceCandidates') else 0 end, 0) then
+      new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{calleeIceCandidates}', old.data -> 'calleeIceCandidates', true);
+    end if;
+  end if;
+  new.updated_at := now();
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_calls_guard on public.calls;
+create trigger trg_calls_guard before update on public.calls
+for each row execute function public.protect_call_signaling();
 
 create table if not exists public.call_candidates (
   id text primary key default gen_random_uuid()::text,

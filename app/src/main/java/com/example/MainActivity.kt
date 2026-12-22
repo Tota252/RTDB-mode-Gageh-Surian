@@ -389,6 +389,7 @@ class MainActivity : ComponentActivity() {
             intent?.getStringExtra(GagehNotificationEngine.EXTRA_NOTIF_TAG).orEmpty()
         }
         if (!viewModel.uiState.value.isInVoiceCall &&
+            !webAppBridge.isCallAudioActiveNow() &&
             (currentTag.isNotBlank() || !GagehNotificationEngine.isCallRingingActive())
         ) {
             GagehNotificationEngine.stopRinging(this)

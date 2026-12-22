@@ -665,19 +665,30 @@ class WebAppBridge(
         val wasInCall = isCallAudioActive
         isCallAudioActive = inCall
         lastSpeakerOn = speakerOn
-        mainHandler.post {
+        if (inCall) {
+            GagehNotificationEngine.stopRinging(context, abandonFocus = false)
+        }
+        val applyTask = Runnable {
             onCallAudioStateChanged(inCall)
-            val am = audioManager ?: return@post
+            val am = audioManager ?: return@Runnable
             try {
                 if (inCall) {
                     GagehNotificationEngine.stopRinging(context, abandonFocus = false)
                     runCatching { am.isMicrophoneMute = false }
                     runCatching {
-                        val curVol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
-                        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
-                        val minVol = (maxVol * 0.6f).toInt().coerceAtLeast(1)
-                        if (curVol < minVol) {
-                            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, minVol, 0)
+                        val curVoice = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+                        val maxVoice = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+                        val targetVoice = (maxVoice * 0.75f).toInt().coerceAtLeast(1)
+                        if (curVoice < targetVoice) {
+                            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, targetVoice, 0)
+                        }
+                    }
+                    runCatching {
+                        val curMusic = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                        val maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                        val minMusic = (maxMusic * 0.55f).toInt().coerceAtLeast(1)
+                        if (curMusic <= 0) {
+                            am.setStreamVolume(AudioManager.STREAM_MUSIC, minMusic, 0)
                         }
                     }
                     if (am.mode != AudioManager.MODE_IN_COMMUNICATION) {
@@ -688,20 +699,22 @@ class WebAppBridge(
                     }
                     applySpeakerRouting(am, lastSpeakerOn)
                     if (!wasInCall) {
-                        mainHandler.postDelayed({
-                            if (isCallAudioActive) {
-                                runCatching {
-                                    am.isMicrophoneMute = false
-                                    if (am.mode != AudioManager.MODE_IN_COMMUNICATION) {
-                                        am.mode = AudioManager.MODE_IN_COMMUNICATION
+                        listOf(280L, 900L).forEach { delayMs ->
+                            mainHandler.postDelayed({
+                                if (isCallAudioActive) {
+                                    runCatching {
+                                        am.isMicrophoneMute = false
+                                        if (am.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                                            am.mode = AudioManager.MODE_IN_COMMUNICATION
+                                        }
+                                        if (!hasCallAudioFocus) {
+                                            requestCallAudioFocus(am)
+                                        }
+                                        applySpeakerRouting(am, lastSpeakerOn)
                                     }
-                                    if (!hasCallAudioFocus) {
-                                        requestCallAudioFocus(am)
-                                    }
-                                    applySpeakerRouting(am, lastSpeakerOn)
                                 }
-                            }
-                        }, 300L)
+                            }, delayMs)
+                        }
                     }
                 } else {
                     clearSpeakerRouting(am)
@@ -710,6 +723,11 @@ class WebAppBridge(
                 }
             } catch (_: Exception) {
             }
+        }
+        if (inCall) {
+            mainHandler.postAtFrontOfQueue(applyTask)
+        } else {
+            mainHandler.post(applyTask)
         }
     }
 
@@ -833,7 +851,7 @@ class WebAppBridge(
     }
 
     private fun requestCallAudioFocus(am: AudioManager) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val focusReq = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -841,14 +859,27 @@ class WebAppBridge(
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
+                .setAcceptsDelayedFocusGain(true)
+                .setOnAudioFocusChangeListener { focusChange ->
+                    if (focusChange == AudioManager.AUDIOFOCUS_GAIN && isCallAudioActive) {
+                        runCatching {
+                            am.isMicrophoneMute = false
+                            if (am.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                            }
+                        }
+                    }
+                }
                 .build()
                 .also { audioFocusRequest = it }
-            am.requestAudioFocus(focusReq)
+            val res = am.requestAudioFocus(focusReq)
+            res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED || res == AudioManager.AUDIOFOCUS_REQUEST_DELAYED
         } else {
             @Suppress("DEPRECATION")
-            am.requestAudioFocus(null, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            val res = am.requestAudioFocus(null, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         }
-        hasCallAudioFocus = true
+        hasCallAudioFocus = granted
     }
 
     private fun abandonCallAudioFocus(am: AudioManager) {

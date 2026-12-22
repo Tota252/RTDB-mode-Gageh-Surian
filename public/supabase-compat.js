@@ -942,10 +942,12 @@
       if (row.passenger_id) { d.passengerId = d.passengerId || row.passenger_id; d.paxId = d.paxId || row.passenger_id; }
       else if (d.passenger_id && !d.paxId) { d.paxId = d.passenger_id; d.passengerId = d.passengerId || d.passenger_id; }
       if (row.driver_id !== undefined && row.driver_id !== null && String(row.driver_id).trim() !== '') d.driverId = row.driver_id;
+      else if (row.driver_id === null && String(row.status || '').trim().toLowerCase() === 'searching') d.driverId = null;
       else if (!d.driverId && d.driver_id && String(d.driver_id).trim() !== '') d.driverId = d.driver_id;
       if (row.merchant_id !== undefined && row.merchant_id !== null && String(row.merchant_id).trim() !== '') d.merchantId = row.merchant_id;
       else if (!d.merchantId && d.merchant_id && String(d.merchant_id).trim() !== '') d.merchantId = d.merchant_id;
       if (row.target_driver_id !== undefined && row.target_driver_id !== null && String(row.target_driver_id).trim() !== '') d.targetDriverId = row.target_driver_id;
+      else if (row.target_driver_id === null) d.targetDriverId = null;
       if (row.total_price !== undefined && d.totalPrice === undefined) d.totalPrice = Number(row.total_price) || 0;
       if (row.buyer_payment_proof_path && !d.buyerPaymentProofUrl) d.buyerPaymentProofUrl = row.buyer_payment_proof_path;
       if (row.admin_to_merchant_proof_path && !d.adminToMerchantProofUrl) {
@@ -1395,6 +1397,7 @@
     const targetId = (table === 'order_messages' && parentId && !String(id).includes('__')) ? `${parentId}__${id}` : String(id);
     const isAccountTable = table === 'drivers' || table === 'merchants' || table === 'passengers';
     const isOrderTable = table === 'orders';
+    const isCallTable = table === 'calls';
     const hasAccountIdentity = (obj) => {
       if (!obj || typeof obj !== 'object') return false;
       if (table === 'merchants') return Boolean(String(obj.storeName || obj.merchantName || obj.name || '').trim());
@@ -1500,6 +1503,23 @@
     const merged = mergeDocData(existing ? stripRawKeys(existing) : null, scrubbedPatch, effectiveMerge);
     // Lindungi field inti order agar patch parsial (seperti FCM token / GPS / foodStatus) tidak pernah menghapus driverId/status/paxId
     if (effectiveMerge && existing && isOrderTable) {
+      const existingSt = String(existing.status || '').trim().toLowerCase();
+      const hasPatchSt = Boolean(scrubbedPatch && Object.prototype.hasOwnProperty.call(scrubbedPatch, 'status'));
+      const patchSt = hasPatchSt ? String(scrubbedPatch.status || '').trim().toLowerCase() : existingSt;
+      const oldSeq = Number(existing.dispatchSeq || 0);
+      const newSeq = Number(scrubbedPatch?.dispatchSeq || 0);
+      const oldReact = Math.max(Number(existing.reactivatedAt || 0), Number(existing.reactivatedByAdminAt || 0), Number(existing.adminRestoredAt || 0));
+      const newReact = Math.max(Number(scrubbedPatch?.reactivatedAt || 0), Number(scrubbedPatch?.reactivatedByAdminAt || 0), Number(scrubbedPatch?.adminRestoredAt || 0));
+      const isExplicitReactivate = Boolean(scrubbedPatch?.__adminReactivate || (patchSt === 'searching' && (newSeq > oldSeq || newReact > oldReact)));
+
+      if (['accepted', 'arrived', 'completed'].includes(existingSt) && ['searching', 'pending', 'no_driver'].includes(patchSt) && !isExplicitReactivate) {
+        console.warn('[SupabaseCompat blocked stale order regression]', targetId, existingSt, '->', patchSt);
+        return existing;
+      }
+      if (['accepted', 'arrived'].includes(existingSt) && existing.driverId && scrubbedPatch?.driverId && String(scrubbedPatch.driverId).trim() !== String(existing.driverId).trim() && !isExplicitReactivate) {
+        throw new Error('Order sudah diambil oleh driver lain.');
+      }
+
       const orderPreserveKeys = [
         'trxId', 'serviceType', 'paxId', 'passengerId', 'paxName', 'paxPhone',
         'pickup', 'destination', 'fare', 'totalPrice', 'merchantId', 'merchantName',
@@ -1525,8 +1545,44 @@
       if (existing.driverPlat && !merged.driverPlat && !explicitDriverClear) {
         merged.driverPlat = existing.driverPlat;
       }
-      if (existing.status && !Object.prototype.hasOwnProperty.call(scrubbedPatch || {}, 'status')) {
+      if (existing.status && !hasPatchSt) {
         merged.status = existing.status;
+      }
+    }
+    // Lindungi field signaling WebRTC agar patch ICE / answer / offer tidak saling menimpa
+    if (effectiveMerge && existing && isCallTable) {
+      const sameSess = !scrubbedPatch?.callSessionId || !existing.callSessionId || String(scrubbedPatch.callSessionId) === String(existing.callSessionId);
+      if (sameSess) {
+        const rankMap = { ringing: 1, answered: 2, connected: 2, ended: 3 };
+        const exSt = String(existing.status || '').trim().toLowerCase();
+        const nxSt = String(merged.status || '').trim().toLowerCase();
+        if ((rankMap[exSt] || 0) > (rankMap[nxSt] || 0)) {
+          merged.status = existing.status;
+        }
+        if (existing.offer && typeof existing.offer === 'object' && (!merged.offer || typeof merged.offer !== 'object' || Number(merged.offerUpdatedAt || 0) < Number(existing.offerUpdatedAt || 0))) {
+          merged.offer = existing.offer;
+          if (existing.offerUpdatedAt) merged.offerUpdatedAt = existing.offerUpdatedAt;
+        }
+        if (existing.answer && typeof existing.answer === 'object' && (!merged.answer || typeof merged.answer !== 'object' || Number(merged.answerUpdatedAt || 0) < Number(existing.answerUpdatedAt || 0))) {
+          merged.answer = existing.answer;
+          if (existing.answerUpdatedAt) merged.answerUpdatedAt = existing.answerUpdatedAt;
+        }
+        for (const iceKey of ['callerIceCandidates', 'calleeIceCandidates']) {
+          const exArr = Array.isArray(existing[iceKey]) ? existing[iceKey] : [];
+          const nwArr = Array.isArray(merged[iceKey]) ? merged[iceKey] : [];
+          if (exArr.length > 0 || nwArr.length > 0) {
+            const seen = new Set();
+            const combined = [];
+            for (const c of [...exArr, ...nwArr]) {
+              if (!c || !c.candidate) continue;
+              const dk = `${c.sessionId || ''}|${c.sdpMid || ''}|${c.sdpMLineIndex ?? ''}|${c.candidate}`;
+              if (seen.has(dk)) continue;
+              seen.add(dk);
+              combined.push(c);
+            }
+            merged[iceKey] = combined.slice(-40);
+          }
+        }
       }
     }
     // Lindungi field identitas akun agar patch parsial/kosong tidak menghapus nilai lama yang valid
