@@ -1,5 +1,5 @@
 {
-  "version": "3.0.8",
+  "version": "3.0.9",
   "minNativeVersionCode": 3,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
@@ -7,6 +7,6 @@
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v3.0.8 • Fix Notifikasi Order Diaktifkan Admin",
-  "message": "Mempercepat pengecekan orderan latar belakang untuk driver saat layar mati dan aplikasi ditutup, memperbaiki deteksi ulang order yang diaktifkan kembali oleh Admin Kontrol, serta mencegah kegagalan refresh sesi Supabase."
+  "title": "Gageh Surian v3.0.9 • Fix Laci Aktif & Saldo Driver",
+  "message": "Memperbaiki laci orderan aktif driver agar tidak hilang sendiri saat koneksi tidak stabil atau setelah menerima order, mencegah saldo driver gagal terpotong akibat race patch status/GPS, dan menyinkronkan versi rilis OTA terbaru otomatis di Admin Kontrol."
 }

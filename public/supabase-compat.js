@@ -1564,6 +1564,21 @@
     }
     const row = mapDocToRow(table, targetId, merged, { parentId });
     row.data = stripRawKeys(row.data);
+    // Lindungi kolom saldo agar patch parsial (isBusy/activeOrderId/isOnline/GPS/FCM)
+    // yang berjalan bersamaan tidak pernah menimpa pemotongan/topup saldo terbaru di DB.
+    if (existing && effectiveMerge && (table === 'drivers' || table === 'merchants')) {
+      const pObj = (scrubbedPatch && typeof scrubbedPatch === 'object') ? scrubbedPatch : {};
+      const touchesBalance = Object.prototype.hasOwnProperty.call(pObj, 'balance') ||
+        Object.prototype.hasOwnProperty.call(pObj, 'saldo');
+      const touchesSuspendedBal = Object.prototype.hasOwnProperty.call(pObj, 'suspendedBalance') ||
+        Object.prototype.hasOwnProperty.call(pObj, 'suspended_balance');
+      if (!touchesBalance) {
+        delete row.balance;
+      }
+      if (!touchesSuspendedBal) {
+        delete row.suspended_balance;
+      }
+    }
     try {
       if (existing) {
         await restFetch(`${table}?id=eq.${encodeURIComponent(targetId)}`, {

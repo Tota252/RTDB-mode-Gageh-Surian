@@ -5515,17 +5515,22 @@
             const id = String(userId || '').trim();
             if (!col || !id) throw new Error('Akun tidak valid untuk pembaruan saldo.');
             await ensureFirebaseAuth();
-            if (!db) throw new Error('Koneksi Firestore belum tersedia.');
+            if (!db) throw new Error('Koneksi database belum tersedia.');
             const docRef = getPublicDoc(col, id);
+            const deltaNum = Number(delta || 0);
             const finalNextBal = await db.runTransaction(async (tx) => {
                 const snap = await tx.get(docRef);
                 const data = snap.exists ? (snap.data() || {}) : {};
-                const curBal = Number(data.balance ?? (appState.userData?.id === id ? appState.userData.balance : 0)) || 0;
-                const nextBal = Math.max(0, curBal + Number(delta || 0));
+                const rawCur = data.balance ?? data.saldo ?? (appState.userData?.id === id ? appState.userData.balance : 0);
+                const curBal = (typeof parseSafeBalance === 'function')
+                    ? parseSafeBalance(rawCur)
+                    : (Number(rawCur) || 0);
+                const nextBal = Math.max(0, Math.round(curBal + deltaNum));
+                const nowTs = Date.now();
                 const patch = {
                     ...extraPatch,
                     balance: nextBal,
-                    updatedAt: Date.now()
+                    updatedAt: nowTs
                 };
                 if (nextBal < 1500) {
                     patch.isOnline = false;
@@ -5537,9 +5542,18 @@
                 }
                 return nextBal;
             });
+            if (col === 'drivers' && deltaNum < 0) {
+                window.__lastLocalBalanceDeductId = id;
+                window.__lastLocalBalanceDeductValue = finalNextBal;
+                window.__lastLocalBalanceDeductAt = Date.now();
+            }
             if (appState.userData && appState.userData.id === id) {
                 appState.userData.balance = finalNextBal;
                 if (finalNextBal < 1500) appState.userData.isOnline = false;
+                if (typeof saveSessionState === 'function') saveSessionState();
+                if (col === 'drivers' && typeof updateDriverUI === 'function') {
+                    updateDriverUI(appState.userData);
+                }
             }
             if (col === 'drivers' && typeof setPersistentDriverBalance === 'function') {
                 setPersistentDriverBalance(id, finalNextBal);
@@ -7445,24 +7459,38 @@
         let lastNativeOrderOpenKey = '';
         let lastNativeOrderOpenAt = 0;
 
-        async function fetchServerOrderByIdDirect(orderId) {
+        async function fetchServerOrderByIdDirect(orderId, returnNotFoundMarker = false) {
             const cleanId = String(orderId || '').trim();
             if (!cleanId) return null;
+            let sawConfirmedNotFound = false;
             let live = await fetchFirestoreDocViaRestSafe('orders', cleanId, 4800, null, true).catch(() => null);
+            if (live && live.__notFound) {
+                sawConfirmedNotFound = true;
+                live = null;
+            }
             if (!live && db) {
                 try {
                     const snap = await getPublicDoc('orders', cleanId).get({ source: 'server' });
                     if (snap && snap.exists) {
                         live = { ...(snap.data() || {}), trxId: snap.data()?.trxId || snap.id || cleanId };
+                        sawConfirmedNotFound = false;
+                    } else if (snap && !snap.exists) {
+                        sawConfirmedNotFound = true;
                     }
                 } catch (_) {}
             }
             if (!live) {
-                live = await rtdbFetchNode(`rtdb_orders/${cleanId}`, 3800).catch(() => null);
-                if (live && typeof live === 'object' && !live.trxId) live.trxId = cleanId;
+                const rtdbLive = await rtdbFetchNode(`rtdb_orders/${cleanId}`, 3800).catch(() => undefined);
+                if (rtdbLive && typeof rtdbLive === 'object') {
+                    live = { ...rtdbLive, trxId: rtdbLive.trxId || cleanId };
+                    sawConfirmedNotFound = false;
+                }
             }
             if (live && typeof live === 'object' && !live.__notFound) {
                 return { ...live, trxId: String(live.trxId || cleanId).trim() };
+            }
+            if (returnNotFoundMarker && sawConfirmedNotFound) {
+                return { __notFound: true };
             }
             return null;
         }
@@ -11988,7 +12016,18 @@
                     }
                     const suspendedNow = isAccountSuspendedData(freshData);
                     if (!suspendedNow && (freshData.deletedByAdmin || freshData.status === 'deleted')) return handleAccountDeletedByAdmin();
-                    const nextBalance = Number(freshData.balance) || 0;
+                    const rawFreshBal = parseSafeBalance(freshData.balance ?? freshData.saldo ?? 0);
+                    const localDeductTs = Number(window.__lastLocalBalanceDeductAt || 0);
+                    const freshServerTs = Number(freshData.updatedAt || 0);
+                    const keepLocalDeductBal = Boolean(
+                        window.__lastLocalBalanceDeductId === (freshData.id || watchedDrvId) &&
+                        localDeductTs > 0 &&
+                        (Date.now() - localDeductTs) < 12000 &&
+                        (snapFromCache || freshServerTs < localDeductTs)
+                    );
+                    const nextBalance = keepLocalDeductBal
+                        ? Number(window.__lastLocalBalanceDeductValue ?? rawFreshBal)
+                        : rawFreshBal;
                     const knownPrev = getPersistentDriverBalance(freshData.id || watchedDrvId, nextBalance);
                     const nextServer = freshData.server ? String(freshData.server).trim() : (appState.userData?.server || DEFAULT_ACCOUNT_SERVER);
                     const preservePhotoFlag = isSafeImageSrc(freshData.formalPhoto) || Boolean(freshData.hasFormalPhotoCached) || (freshData.formalPhoto !== '' && hadPhotoBefore);
@@ -12009,6 +12048,7 @@
                     appState.userData = {
                         ...(appState.userData || {}),
                         ...freshData,
+                        balance: nextBalance,
                         id: freshData.id || watchedDrvId,
                         ...(keepLocalOnline ? { isOnline: Boolean(localPref.isOnline), isOnlineUpdatedAt: Number(localPref.ts) } : {}),
                         ...(resolvedPhotoForState ? { formalPhoto: resolvedPhotoForState } : {}),
@@ -12342,15 +12382,25 @@
                         (window.__recentAcceptedOrderId === order.trxId && (Date.now() - Number(window.__recentAcceptedOrderAt || 0)) < 18000)
                     );
                     if (!inRecentAccept && appState.activeOrderId === order.trxId && order.status === 'searching' && !order.driverId && order.targetDriverId === driverId) {
-                        appState.activeOrderId = null;
-                        appState.activeOrderData = null;
-                        appState.userData.isBusy = false;
-                        appState.userData.activeOrderId = null;
-                        activeOrderStillValid = false;
-                        sawActiveOrderEnded = true;
-                        document.getElementById('active-order-drawer')?.classList.add('hidden');
-                        closeModal('modal-active-detail');
-                        saveSessionState();
+                        const reactTs = Math.max(Number(order.reactivatedAt || 0), Number(order.reactivatedByAdminAt || 0), Number(order.adminRestoredAt || 0));
+                        const activeBaseTs = Math.max(Number(appState.activeOrderData?.acceptedAt || 0), Number(appState.activeOrderData?.updatedAt || 0), Number(window.__recentAcceptedOrderAt || 0));
+                        // Jangan hapus laci aktif hanya karena snapshot targetDriverId stale; hanya verifikasi ke server bila memang diaktifkan ulang setelah accept
+                        if (reactTs > 0 && reactTs > activeBaseTs) {
+                            const checkId = String(order.trxId || '').trim();
+                            fetchServerOrderByIdDirect(checkId, true).then((srv) => {
+                                if (appState.activeOrderId !== checkId) return;
+                                const sSt = normalizeOrderStatus(srv?.status);
+                                if (srv && !srv.__notFound && sSt === 'searching' && !srv.driverId) {
+                                    appState.activeOrderId = null;
+                                    appState.activeOrderData = null;
+                                    appState.userData.isBusy = false;
+                                    appState.userData.activeOrderId = null;
+                                    document.getElementById('active-order-drawer')?.classList.add('hidden');
+                                    closeModal('modal-active-detail');
+                                    saveSessionState();
+                                }
+                            }).catch(() => {});
+                        }
                     }
                     const forceUpdOpen = !document.getElementById('modal-force-update')?.classList.contains('hidden');
                     const driverHasOngoingOtherOrder = activeOrderStillValid ||
@@ -12391,17 +12441,42 @@
                 const emptyCacheOnly = assignedFromCache && assignedDocs.size === 0 && !sawActiveOrderEnded;
                 const recentlyAcceptedGuard = Boolean(
                     appState.activeOrderId &&
-                    (isAcceptingIncomingOrder || (window.__recentAcceptedOrderId === appState.activeOrderId && (Date.now() - Number(window.__recentAcceptedOrderAt || 0)) < 18000))
+                    (isAcceptingIncomingOrder || (window.__recentAcceptedOrderId === appState.activeOrderId && (Date.now() - Number(window.__recentAcceptedOrderAt || 0)) < 25000))
                 );
                 if (assignedLoaded && !activeOrderStillValid && !emptyCacheOnly && !recentlyAcceptedGuard) {
                     const candidateOrderId = String(appState.activeOrderId || '').trim();
                     if (!sawActiveOrderEnded && candidateOrderId) {
-                        fetchServerOrderByIdDirect(candidateOrderId).then((srvOrd) => {
+                        fetchServerOrderByIdDirect(candidateOrderId, true).then((srvOrd) => {
                             if (appState.activeOrderId !== candidateOrderId) return;
+                            // Error jaringan/timeout sementara (srvOrd === null) JANGAN PERNAH menyembunyikan laci aktif
+                            if (srvOrd === null) return;
+                            if (srvOrd.__notFound === true) {
+                                if (appState.userData.isBusy || appState.userData.activeOrderId) {
+                                    appState.userData.isBusy = false;
+                                    appState.userData.activeOrderId = null;
+                                    writeDriverDocSafe(driverId, { isBusy: false, activeOrderId: null }, true).catch(() => {});
+                                }
+                                if (unsubDriverAssignedOrders && watchedAssignedOrderId === candidateOrderId) {
+                                    try { unsubDriverAssignedOrders(); } catch (_) {}
+                                    unsubDriverAssignedOrders = null;
+                                    watchedAssignedOrderId = null;
+                                }
+                                if (unsubGlobalActiveChat) { unsubGlobalActiveChat(); unsubGlobalActiveChat = null; }
+                                if (unsubCalls) { unsubCalls(); unsubCalls = null; }
+                                stopPartnerLiveLocationListener();
+                                currentWatchedCallTrxId = null;
+                                appState.activeOrderId = null;
+                                appState.activeOrderData = null;
+                                saveSessionState();
+                                document.getElementById('active-order-drawer')?.classList.add('hidden');
+                                closeModal('modal-active-detail');
+                                return;
+                            }
                             const srvSt = normalizeOrderStatus(srvOrd?.status);
                             const srvFs = normalizeOrderStatus(srvOrd?.foodStatus);
                             const stillActiveOnServer = srvOrd && srvOrd.driverId === driverId && ['accepted', 'arrived'].includes(srvSt) && !isTerminalOrderStatus(srvFs);
                             if (stillActiveOnServer) {
+                                assignedDocs.set(candidateOrderId, srvOrd);
                                 appState.activeOrderData = srvOrd;
                                 appState.userData.isBusy = true;
                                 appState.userData.activeOrderId = candidateOrderId;
@@ -12409,11 +12484,16 @@
                                 updateActiveDrawerUI(srvOrd);
                                 startGlobalActiveChatNotificationListener(candidateOrderId);
                                 listenIncomingCalls(candidateOrderId);
-                            } else if (srvOrd === null || isTerminalOrderStatus(srvSt) || isTerminalOrderStatus(srvFs) || (srvOrd.driverId && srvOrd.driverId !== driverId) || (srvSt === 'searching' && !srvOrd.driverId)) {
+                            } else if (isTerminalOrderStatus(srvSt) || isTerminalOrderStatus(srvFs) || (srvOrd.driverId && srvOrd.driverId !== driverId) || (srvSt === 'searching' && !srvOrd.driverId)) {
                                 if (appState.userData.isBusy || appState.userData.activeOrderId) {
                                     appState.userData.isBusy = false;
                                     appState.userData.activeOrderId = null;
                                     writeDriverDocSafe(driverId, { isBusy: false, activeOrderId: null }, true).catch(() => {});
+                                }
+                                if (unsubDriverAssignedOrders && watchedAssignedOrderId === candidateOrderId) {
+                                    try { unsubDriverAssignedOrders(); } catch (_) {}
+                                    unsubDriverAssignedOrders = null;
+                                    watchedAssignedOrderId = null;
                                 }
                                 if (unsubGlobalActiveChat) { unsubGlobalActiveChat(); unsubGlobalActiveChat = null; }
                                 if (unsubCalls) { unsubCalls(); unsubCalls = null; }
@@ -12470,16 +12550,32 @@
                 if (unsubDriverAssignedOrders && watchedAssignedOrderId === targetOrderId) return;
                 if (unsubDriverAssignedOrders) { unsubDriverAssignedOrders(); unsubDriverAssignedOrders = null; }
                 watchedAssignedOrderId = targetOrderId;
+                // Seed dengan data order aktif lokal agar transisi dari notifikasi / accept tidak sempat mengosongkan assignedDocs
+                const localActive = appState.activeOrderData;
+                if (localActive && localActive.trxId === targetOrderId && ['accepted', 'arrived'].includes(normalizeOrderStatus(localActive.status)) && !isTerminalOrderStatus(normalizeOrderStatus(localActive.foodStatus))) {
+                    assignedDocs.set(targetOrderId, localActive);
+                    assignedLoaded = true;
+                    assignedFromCache = true;
+                } else {
+                    assignedFromCache = true;
+                }
                 unsubDriverAssignedOrders = getPublicDoc('orders', targetOrderId).onSnapshot((snap) => {
                     assignedLoaded = true;
                     assignedFromCache = Boolean(snap.metadata?.fromCache);
-                    assignedDocs.clear();
                     const d = snap.exists ? { ...(snap.data() || {}), trxId: snap.data()?.trxId || snap.id } : null;
-                    if (d && recordAndCheckOrderFreshness(d)) {
-                        assignedDocs.set(targetOrderId, d);
+                    if (d) {
+                        const dSt = normalizeOrderStatus(d.status);
+                        const dFs = normalizeOrderStatus(d.foodStatus);
+                        const isOwnedActive = d.driverId === driverId && ['accepted', 'arrived'].includes(dSt) && !isTerminalOrderStatus(dFs);
+                        if (isOwnedActive || recordAndCheckOrderFreshness(d)) {
+                            assignedDocs.clear();
+                            assignedDocs.set(targetOrderId, d);
+                        }
+                    } else if (!snap.exists && (!assignedFromCache || appState.activeOrderId !== targetOrderId)) {
+                        assignedDocs.delete(targetOrderId);
                     }
                     processDriverOrderMaps();
-                    if (!snap.exists || isTerminalOrderStatus(d?.status) || isTerminalOrderStatus(d?.foodStatus)) {
+                    if (d && (isTerminalOrderStatus(d.status) || isTerminalOrderStatus(d.foodStatus))) {
                         if (unsubDriverAssignedOrders) { unsubDriverAssignedOrders(); unsubDriverAssignedOrders = null; }
                         watchedAssignedOrderId = null;
                     }
@@ -12876,6 +12972,8 @@
                         driverLat: drvLat,
                         driverLng: drvLng,
                         driverLocUpdatedAt: acceptNowMs,
+                        acceptedAt: acceptNowMs,
+                        updatedAt: acceptNowMs,
                         ...(isFoodAccept ? { foodDriverFoundAt: acceptNowMs, foodPaymentDeadlineAt: foodAcceptDeadlineMs, foodStatus: liveOrder.foodStatus || 'waiting_payment' } : {}),
                         ...(drvFcmToken ? { driverFcmToken: drvFcmToken } : {})
                     }, true, 6000);
@@ -12886,6 +12984,8 @@
                         ...order,
                         ...liveOrder,
                         status: 'accepted',
+                        acceptedAt: acceptNowMs,
+                        updatedAt: acceptNowMs,
                         driverId: appState.userData.id,
                         driverName: appState.userData.name,
                         driverPlat: appState.userData.plat,
@@ -14685,6 +14785,11 @@
             appState.userData.activeOrderId = null;
             if (newBalance < 1500) {
                 appState.userData.isOnline = false;
+            }
+            if (typeof setPersistentDriverBalance === 'function') {
+                setPersistentDriverBalance(appState.userData.id, newBalance);
+            }
+            if (typeof updateDriverUI === 'function') {
                 updateDriverUI(appState.userData);
             }
             clearLocalActiveOrderState({ trxId: order.trxId, markProcessed: true, reason: 'driver_completed', processedAt: Date.now() });
