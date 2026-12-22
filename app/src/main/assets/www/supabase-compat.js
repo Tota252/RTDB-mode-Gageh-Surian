@@ -803,31 +803,104 @@
     return 0;
   }
 
+  function parseLooseBalance(v) {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (typeof v === 'string') {
+      const cleaned = v.replace(/[^\d-]/g, '');
+      const n = Number(cleaned);
+      return Number.isFinite(n) ? n : 0;
+    }
+    return 0;
+  }
+
   function mapRowToDoc(table, row) {
     if (!row || typeof row !== 'object') return null;
-    const d = (row.data && typeof row.data === 'object') ? { ...row.data } : {};
+    let rawData = row.data;
+    if (typeof rawData === 'string') {
+      try { rawData = JSON.parse(rawData); } catch (_) { rawData = null; }
+    }
+    const d = (rawData && typeof rawData === 'object' && !Array.isArray(rawData)) ? { ...rawData } : {};
     d.id = row.id || d.id || '';
     if (table === 'drivers') {
+      const rowStatusLower = String(row.status || '').trim().toLowerCase();
+      const dataStatusLower = String(d.status || '').trim().toLowerCase();
       if (row.email && !d.email) d.email = row.email;
-      if (row.name && !d.name) d.name = row.name;
-      if (row.phone && !d.phone && !d.wa) d.phone = row.phone;
-      if (row.status !== undefined) d.status = row.status;
-      if (row.is_online !== undefined) {
+      const resolvedName = String(d.name || d.fullName || d.driverName || row.name || '').trim();
+      if (resolvedName) d.name = resolvedName;
+      const resolvedPhone = String(d.wa || d.phone || d.no_hp || row.phone || '').trim();
+      if (resolvedPhone) {
+        if (!d.phone) d.phone = resolvedPhone;
+        if (!d.wa) d.wa = resolvedPhone;
+      }
+      if (!d.plat) {
+        const resolvedPlat = String(d.plate || d.no_pol || d.nopol || '').trim().toUpperCase();
+        if (resolvedPlat) d.plat = resolvedPlat;
+      }
+      if (!d.vehicle) {
+        const resolvedVehicle = String(d.vehicleType || d.vehicle_type || d.armada || '').trim();
+        if (resolvedVehicle) d.vehicle = resolvedVehicle;
+      }
+      if (row.status !== undefined && row.status !== null && row.status !== '') {
+        d.rowStatus = row.status;
+        // Jangan timpa status 'online' dari JSONB dengan status kolom 'active'
+        if (dataStatusLower !== 'online' || rowStatusLower === 'suspended' || rowStatusLower === 'suspend' || rowStatusLower === 'deleted') {
+          d.status = row.status;
+        }
+      }
+      if (d.activationStatus === undefined && d.activation_status !== undefined) {
+        d.activationStatus = d.activation_status;
+      }
+      if (d.isActivated === undefined && d.is_activated !== undefined) {
+        d.isActivated = Boolean(d.is_activated);
+      }
+      const actLower = String(d.activationStatus || '').trim().toLowerCase();
+      if (actLower !== 'pending' && actLower !== 'rejected') {
+        if (actLower === 'approved' || actLower === 'active' || rowStatusLower === 'active' || rowStatusLower === 'approved' || dataStatusLower === 'active' || dataStatusLower === 'approved') {
+          if (d.isActivated !== true) d.isActivated = true;
+          if (!d.activationStatus) d.activationStatus = 'approved';
+        }
+      }
+      if (row.is_online !== undefined && row.is_online !== null) {
         d.isOnline = Boolean(row.is_online);
-        d.is_online = Boolean(row.is_online);
+        d.is_online = d.isOnline;
       } else if (d.isOnline === undefined && d.is_online !== undefined) {
         d.isOnline = Boolean(d.is_online);
+      } else if (d.isOnline === undefined && dataStatusLower === 'online') {
+        d.isOnline = true;
+        d.is_online = true;
       }
-      if (d.server_id && !d.server) d.server = String(d.server_id).trim();
-      if (d.server && !d.server_id) d.server_id = String(d.server).trim().toLowerCase();
+      const rawSrv = d.server_id || d.server || row.server_id || row.server || '';
+      if (rawSrv) {
+        const cleanSrv = String(rawSrv).replace(/^server\s+/i, '').trim();
+        d.server = cleanSrv;
+        d.server_id = cleanSrv.toLowerCase();
+      }
       const seenMs = toMs(d.lastSeen || d.last_seen || row.updated_at);
       if (seenMs > 0) {
         if (!d.lastSeen) d.lastSeen = seenMs;
         if (!d.last_seen) d.last_seen = seenMs;
       }
-      if (row.balance !== undefined) d.balance = Number(row.balance) || 0;
-      if (row.suspended_balance !== undefined) d.suspendedBalance = Number(row.suspended_balance) || 0;
-      if (row.photo_url) { d.photo = d.photo || row.photo_url; d.photoUrl = d.photoUrl || row.photo_url; d.formalPhoto = d.formalPhoto || row.photo_url; }
+      if (row.balance !== undefined && row.balance !== null) {
+        d.balance = parseLooseBalance(row.balance);
+      } else if (d.balance !== undefined && d.balance !== null) {
+        d.balance = parseLooseBalance(d.balance);
+      } else if (d.saldo !== undefined && d.saldo !== null) {
+        d.balance = parseLooseBalance(d.saldo);
+      }
+      if (row.suspended_balance !== undefined) d.suspendedBalance = parseLooseBalance(row.suspended_balance);
+      const anyPhoto = row.photo_url || d.formalPhoto || d.formal_photo || d.photoUrl || d.photo_url || d.photo || '';
+      if (anyPhoto) {
+        if (row.photo_url) {
+          d.photo = d.photo || row.photo_url;
+          d.photoUrl = d.photoUrl || row.photo_url;
+          d.formalPhoto = d.formalPhoto || row.photo_url;
+        } else if (!d.formalPhoto) {
+          d.formalPhoto = anyPhoto;
+        }
+        if (anyPhoto !== '[CACHED_PHOTO]' || d.hasFormalPhotoCached) {
+          d.hasFormalPhotoCached = true;
+        }
+      }
       if (row.fcm_token) d.fcmToken = row.fcm_token;
       if (row.auth_uid) d.authUid = row.auth_uid;
     } else if (table === 'passengers') {

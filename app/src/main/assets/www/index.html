@@ -8622,7 +8622,25 @@
         let driverHeartbeatTimer = null;
 
         function normalizeServerKey(val) {
-            return String(val ?? DEFAULT_ACCOUNT_SERVER).trim().toLowerCase() || String(DEFAULT_ACCOUNT_SERVER).trim().toLowerCase();
+            return String(val ?? DEFAULT_ACCOUNT_SERVER).replace(/^server\s+/i, '').trim().toLowerCase() || String(DEFAULT_ACCOUNT_SERVER).trim().toLowerCase();
+        }
+
+        function normalizeVehicleKey(val) {
+            const v = String(val ?? '').trim().toLowerCase();
+            if (!v) return '';
+            if (['bike', 'motor', 'sepeda motor', 'ojek', 'motorcycle', 'kurir', 'ride'].includes(v)) return 'bike';
+            if (['cars', 'car', 'mobil', 'taxi', 'taksi', 'sedan', 'mpv'].includes(v)) return 'cars';
+            return v;
+        }
+
+        function parseSafeBalance(val) {
+            if (typeof val === 'number' && Number.isFinite(val)) return val;
+            if (typeof val === 'string') {
+                const cleaned = val.replace(/[^\d-]/g, '');
+                const n = Number(cleaned);
+                return Number.isFinite(n) ? n : 0;
+            }
+            return 0;
         }
 
         function toUtcEpochMs(val) {
@@ -9615,9 +9633,11 @@
         };
 
         const LIGHT_SEARCH_DRIVER_FIELDS = [
-            'id', 'name', 'wa', 'plat', 'vehicle', 'server', 'server_id', 'kecamatan', 'balance', 'isOnline', 'is_online', 'isBusy',
-            'activeOrderId', 'lat', 'lng', 'locUpdatedAt', 'lastSeen', 'last_seen', 'updatedAt', 'updated_at', 'activationStatus',
-            'isActivated', 'isSuspended', 'status', 'deletedByAdmin', 'hasFormalPhotoCached'
+            'id', 'name', 'fullName', 'driverName', 'wa', 'phone', 'no_hp', 'plat', 'plate', 'vehicle', 'vehicleType', 'vehicle_type', 'armada',
+            'server', 'server_id', 'kecamatan', 'balance', 'saldo', 'isOnline', 'is_online', 'isBusy',
+            'activeOrderId', 'lat', 'lng', 'locUpdatedAt', 'lastSeen', 'last_seen', 'updatedAt', 'updated_at',
+            'activationStatus', 'activation_status', 'isActivated', 'is_activated', 'isSuspended', 'status', 'rowStatus',
+            'deletedByAdmin', 'hasFormalPhotoCached', 'formalPhoto', 'formal_photo', 'photoUrl', 'photo_url', 'photo', 'fcmToken'
         ];
         const LIGHT_BUSY_ORDER_FIELDS = ['driverId', 'status', 'trxId'];
 
@@ -9707,7 +9727,12 @@
             if (stats.noPhoto) parts.push(`belum ada foto formal: ${stats.noPhoto}`);
             if (stats.suspended) parts.push(`suspend/hapus: ${stats.suspended}`);
             if (stats.offline) parts.push(`offline: ${stats.offline}`);
-            return parts.length ? parts.join(', ') : '';
+            let msg = parts.length ? parts.join(', ') : '';
+            if (Array.isArray(stats.debugSamples) && stats.debugSamples.length > 0) {
+                const s = stats.debugSamples[0];
+                msg += ` | Cek data driver [${s.name} / ${s.id}]: armada="${s.vehicle}", server="${s.server}" (order="${stats.paxServer}", butuh="${stats.vehicleNeeded}"), saldo=${s.balance}, aktif=${s.activated}, foto=${s.hasPhoto}, status="${s.status}", online=${s.online}`;
+            }
+            return msg;
         }
 
         function findAvailableDriversFromContext(driversList, activeOrdersList, paxLat, paxLng, vehicleNeeded, paxServer) {
@@ -9718,9 +9743,9 @@
                 }
             });
             const normPaxServer = normalizeServerKey(paxServer);
-            const normVehicleNeeded = String(vehicleNeeded || '').trim().toLowerCase();
+            const normVehicleNeeded = normalizeVehicleKey(vehicleNeeded);
             const nowUtcMs = Date.now();
-            const filterStats = { total: 0, offline: 0, suspended: 0, noPhoto: 0, notActivated: 0, busy: 0, lowBalance: 0, wrongVehicle: 0, wrongServer: 0, stale: 0 };
+            const filterStats = { total: 0, offline: 0, suspended: 0, noPhoto: 0, notActivated: 0, busy: 0, lowBalance: 0, wrongVehicle: 0, wrongServer: 0, stale: 0, debugSamples: [] };
             const availableDrivers = [];
             (driversList || []).forEach(d => {
                 if (!d) return;
@@ -9731,7 +9756,11 @@
                 const normDrvServer = normalizeServerKey(drvServerRaw);
                 const isOnlineFlag = Boolean(d.isOnline === true || d.is_online === true || String(d.status || '').trim().toLowerCase() === 'online');
                 const hasActiveOnDoc = Boolean(d.isBusy) || Boolean(d.activeOrderId);
-                const normDrvVehicle = String(d.vehicle || '').trim().toLowerCase();
+                const drvVehicleRaw = d.vehicle || d.vehicleType || d.vehicle_type || d.armada || '';
+                const normDrvVehicle = normalizeVehicleKey(drvVehicleRaw);
+                const drvBalance = parseSafeBalance(d.balance ?? d.saldo ?? 0);
+                const hasPhotoFlag = hasDriverFormalPhoto(d);
+                const isActivatedFlag = isDriverActivatedByAdmin(d);
                 const lastSeenUtcMs = Math.max(
                     toUtcEpochMs(d.lastSeen),
                     toUtcEpochMs(d.last_seen),
@@ -9741,20 +9770,36 @@
                 );
                 // Jangan buang driver online hanya karena background Android Doze menjeda heartbeat JS; cukup catat & prioritaskan yang paling baru
                 const isStale = lastSeenUtcMs > 0 && (nowUtcMs - lastSeenUtcMs) > DRIVER_LAST_SEEN_TOLERANCE_MS;
-                if (isAccountSuspendedData(d) || d.deletedByAdmin || String(d.status || '').trim().toLowerCase() === 'deleted') { filterStats.suspended++; return; }
-                if (!isOnlineFlag) { filterStats.offline++; return; }
-                if (!hasDriverFormalPhoto(d)) { filterStats.noPhoto++; return; }
-                if (!isDriverActivatedByAdmin(d)) { filterStats.notActivated++; return; }
-                if (hasActiveOnDoc || busyDriverIds.has(drvId)) { filterStats.busy++; return; }
-                if (Number(d.balance || 0) < 1500) { filterStats.lowBalance++; return; }
-                if (normDrvVehicle !== normVehicleNeeded) { filterStats.wrongVehicle++; return; }
-                if (normDrvServer !== normPaxServer) { filterStats.wrongServer++; return; }
+                const pushSample = (reason) => {
+                    if (filterStats.debugSamples.length < 3) {
+                        filterStats.debugSamples.push({
+                            id: drvId,
+                            name: String(d.name || d.fullName || d.driverName || '-').trim() || '-',
+                            vehicle: normDrvVehicle || '(kosong)',
+                            server: normDrvServer || '(kosong)',
+                            balance: drvBalance,
+                            status: String(d.status || d.rowStatus || '-'),
+                            online: isOnlineFlag,
+                            activated: isActivatedFlag,
+                            hasPhoto: hasPhotoFlag,
+                            reason
+                        });
+                    }
+                };
+                if (isAccountSuspendedData(d) || d.deletedByAdmin || String(d.status || '').trim().toLowerCase() === 'deleted') { filterStats.suspended++; pushSample('suspended'); return; }
+                if (!isOnlineFlag) { filterStats.offline++; pushSample('offline'); return; }
+                if (!hasPhotoFlag) { filterStats.noPhoto++; pushSample('noPhoto'); return; }
+                if (!isActivatedFlag) { filterStats.notActivated++; pushSample('notActivated'); return; }
+                if (hasActiveOnDoc || busyDriverIds.has(drvId)) { filterStats.busy++; pushSample('busy'); return; }
+                if (drvBalance < 1500) { filterStats.lowBalance++; pushSample('lowBalance'); return; }
+                if (normDrvVehicle !== normVehicleNeeded) { filterStats.wrongVehicle++; pushSample('wrongVehicle'); return; }
+                if (normDrvServer !== normPaxServer) { filterStats.wrongServer++; pushSample('wrongServer'); return; }
                 if (isStale) filterStats.stale++;
                 const drvLat = Number(d.lat);
                 const drvLng = Number(d.lng);
                 const hasValidCoords = Number.isFinite(drvLat) && Number.isFinite(drvLng) && Math.abs(drvLat) > 0.0001 && Math.abs(drvLng) > 0.0001;
                 const distKm = hasValidCoords ? calculateDistance(paxLat, paxLng, drvLat, drvLng) : 999999;
-                availableDrivers.push({ ...d, id: drvId, hasValidCoords, distance: distKm, isStale, lastSeenUtcMs });
+                availableDrivers.push({ ...d, id: drvId, name: String(d.name || d.fullName || d.driverName || 'Mitra Driver').trim(), balance: drvBalance, hasValidCoords, distance: distKm, isStale, lastSeenUtcMs });
             });
             window.__lastDriverSearchStats = { paxServer: normPaxServer, vehicleNeeded: normVehicleNeeded, ...filterStats, matched: availableDrivers.length };
             if (filterStats.total > 0 && availableDrivers.length === 0) {
@@ -10547,7 +10592,7 @@
 
         function hasDriverFormalPhoto(driver) {
             if (!driver) return false;
-            if (isSafeImageSrc(driver.formalPhoto)) return true;
+            if (isSafeImageSrc(driver.formalPhoto) || isSafeImageSrc(driver.formal_photo) || isSafeImageSrc(driver.photoUrl) || isSafeImageSrc(driver.photo_url) || isSafeImageSrc(driver.photo)) return true;
             if (driver.__lightProjection && isDriverActivatedByAdmin(driver) && driver.formalPhoto !== '') return true;
             if (driver.formalPhoto === '[CACHED_PHOTO]' && driver.hasFormalPhotoCached) return true;
             if (driver.formalPhoto === '[CACHED_PHOTO]') {
@@ -10561,7 +10606,14 @@
 
         function isDriverActivatedByAdmin(driver) {
             if (!driver) return false;
-            return driver.activationStatus === 'approved' || driver.isActivated === true;
+            const act = String(driver.activationStatus || driver.activation_status || '').trim().toLowerCase();
+            if (act === 'rejected' || act === 'pending') return false;
+            if (act === 'approved' || act === 'active') return true;
+            if (driver.isActivated === true || driver.is_activated === true) return true;
+            const st = String(driver.status || '').trim().toLowerCase();
+            const rowSt = String(driver.rowStatus || '').trim().toLowerCase();
+            if (st === 'approved' || st === 'active' || rowSt === 'approved' || rowSt === 'active') return true;
+            return false;
         }
 
         function setAvatarElementMedia(el, photoSrc, fallbackHtml, enableZoom = false) {
@@ -12082,10 +12134,11 @@
         }
 
         function updateDriverUI(driver) {
-            document.getElementById('drv-display-name').innerText = driver.name;
-            document.getElementById('drv-display-plat').innerText = driver.plat;
-            document.getElementById('drv-display-id').innerText = `ID: ${driver.id}`;
-            document.getElementById('drv-balance').innerText = `Rp ${formatRupiah(driver.balance)}`;
+            if (!driver) return;
+            document.getElementById('drv-display-name').innerText = String(driver.name || driver.fullName || driver.driverName || 'Mitra Driver');
+            document.getElementById('drv-display-plat').innerText = String(driver.plat || driver.plate || '-');
+            document.getElementById('drv-display-id').innerText = `ID: ${driver.id || '-'}`;
+            document.getElementById('drv-balance').innerText = `Rp ${formatRupiah(parseSafeBalance(driver.balance ?? driver.saldo ?? 0))}`;
             const headerAvatarWrap = document.getElementById('drv-header-avatar-wrap');
             if (headerAvatarWrap) {
                 const iconClass = driver.vehicle === 'Cars' ? 'fas fa-car' : 'fas fa-motorcycle';
@@ -18192,7 +18245,7 @@
             renderFoodCatalogLists();
         };
 
-        const OFFICIAL_FOOD_SHARE_BASE_URL = 'https://www.gagehsurian.my.id/';
+        const OFFICIAL_FOOD_SHARE_BASE_URL = 'https://www.gagehsurian.my.id/menu.html';
         const PENDING_FOOD_MENU_STORAGE_KEY = 'gageh_pending_food_menu_id';
         let activeFoodSharePayload = null;
         let hasNotifiedPendingDeepLinkLogin = false;
