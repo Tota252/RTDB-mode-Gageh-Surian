@@ -1,5 +1,5 @@
 {
-  "version": "3.0.7",
+  "version": "3.0.8",
   "minNativeVersionCode": 3,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
@@ -7,6 +7,6 @@
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v3.0.7 • Fix Order Aktif, Telepon & Sinkron Admin",
-  "message": "Memperbaiki bug data order terhapus saat update token FCM (penyebab laci order hilang & pesan Partner Belum Siap saat telepon), laci orderan langsung muncul saat diterima, dan sinkronisasi Panel Admin lebih cepat."
+  "title": "Gageh Surian v3.0.8 • Fix Notifikasi Order Diaktifkan Admin",
+  "message": "Mempercepat pengecekan orderan latar belakang untuk driver saat layar mati dan aplikasi ditutup, memperbaiki deteksi ulang order yang diaktifkan kembali oleh Admin Kontrol, serta mencegah kegagalan refresh sesi Supabase."
 }

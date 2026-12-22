@@ -136,49 +136,85 @@ object SupabaseClient {
         }
     }
 
+    private val refreshLock = Any()
+
+    data class RestArrayResult(
+        val array: JSONArray?,
+        val code: Int,
+        val error: String = ""
+    )
+
     fun refreshSession(context: Context, refreshToken: String): SupabaseAuthResult {
         val baseUrl = getUrl()
         val apiKey = getPublishableKey()
         if (!isConfigured() || refreshToken.isBlank()) {
             return SupabaseAuthResult.Error("Sesi Supabase tidak tersedia.", "NO_REFRESH_TOKEN")
         }
-        val body = JSONObject().put("refresh_token", refreshToken).toString()
-        val req = Request.Builder()
-            .url("$baseUrl/auth/v1/token?grant_type=refresh_token")
-            .header("apikey", apiKey)
-            .header("Content-Type", "application/json")
-            .post(body.toRequestBody(JSON_MEDIA))
-            .build()
-
-        return try {
-            httpClient.newCall(req).execute().use { resp ->
-                val rawBody = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    if (resp.code == 400 || resp.code == 401) {
-                        SessionPrefs.clearSupabaseSession(context)
-                    }
-                    return SupabaseAuthResult.Error("Gagal memperbarui sesi (HTTP ${resp.code}).", "HTTP_${resp.code}")
-                }
-                val session = parseSessionResponse(JSONObject(rawBody))
-                if (!session.isValid) {
-                    return SupabaseAuthResult.Error("Sesi pembaruan tidak valid.", "INVALID_REFRESH")
-                }
-                SessionPrefs.saveSupabaseSession(context, session)
-                SupabaseAuthResult.Success(session)
+        synchronized(refreshLock) {
+            val latest = SessionPrefs.getSupabaseSession(context)
+            // If another thread already rotated the token while we waited, reuse it.
+            if (latest.isValid && !latest.isExpiredOrNearExpiry && latest.refreshToken != refreshToken) {
+                return SupabaseAuthResult.Success(latest)
             }
-        } catch (e: Exception) {
-            SupabaseAuthResult.Error("Gagal terhubung ke Supabase saat refresh sesi.", e.javaClass.simpleName)
+            val tokenToUse = latest.refreshToken.ifBlank { refreshToken }
+            val body = JSONObject().put("refresh_token", tokenToUse).toString()
+            val req = Request.Builder()
+                .url("$baseUrl/auth/v1/token?grant_type=refresh_token")
+                .header("apikey", apiKey)
+                .header("Content-Type", "application/json")
+                .post(body.toRequestBody(JSON_MEDIA))
+                .build()
+
+            return try {
+                httpClient.newCall(req).execute().use { resp ->
+                    val rawBody = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        if (resp.code == 400 || resp.code == 401) {
+                            val currentNow = SessionPrefs.getSupabaseSession(context)
+                            if (currentNow.refreshToken == tokenToUse) {
+                                SessionPrefs.clearSupabaseSession(context)
+                            }
+                        }
+                        return SupabaseAuthResult.Error("Gagal memperbarui sesi (HTTP ${resp.code}).", "HTTP_${resp.code}")
+                    }
+                    val session = parseSessionResponse(JSONObject(rawBody))
+                    if (!session.isValid) {
+                        return SupabaseAuthResult.Error("Sesi pembaruan tidak valid.", "INVALID_REFRESH")
+                    }
+                    SessionPrefs.saveSupabaseSession(context, session)
+                    SupabaseAuthResult.Success(session)
+                }
+            } catch (e: Exception) {
+                SupabaseAuthResult.Error("Gagal terhubung ke Supabase saat refresh sesi.", e.javaClass.simpleName)
+            }
         }
     }
 
     fun getValidAccessToken(context: Context): String? {
-        val session = SessionPrefs.getSupabaseSession(context)
-        if (!session.isValid) return null
-        if (!session.isExpiredOrNearExpiry) return session.accessToken
-        if (session.refreshToken.isBlank()) return session.accessToken
-        return when (val refreshed = refreshSession(context, session.refreshToken)) {
-            is SupabaseAuthResult.Success -> refreshed.session.accessToken
-            is SupabaseAuthResult.Error -> null
+        synchronized(refreshLock) {
+            val session = SessionPrefs.getSupabaseSession(context)
+            if (!session.isValid) return null
+            if (!session.isExpiredOrNearExpiry) return session.accessToken
+            if (session.refreshToken.isBlank()) return session.accessToken
+            return when (val refreshed = refreshSession(context, session.refreshToken)) {
+                is SupabaseAuthResult.Success -> refreshed.session.accessToken
+                is SupabaseAuthResult.Error -> null
+            }
+        }
+    }
+
+    private fun forceRefreshAccessToken(context: Context, failedAccessToken: String): String? {
+        synchronized(refreshLock) {
+            val session = SessionPrefs.getSupabaseSession(context)
+            if (!session.isValid) return null
+            if (session.accessToken.isNotBlank() && session.accessToken != failedAccessToken && !session.isExpiredOrNearExpiry) {
+                return session.accessToken
+            }
+            if (session.refreshToken.isBlank()) return null
+            return when (val refreshed = refreshSession(context, session.refreshToken)) {
+                is SupabaseAuthResult.Success -> refreshed.session.accessToken
+                is SupabaseAuthResult.Error -> null
+            }
         }
     }
 
@@ -235,31 +271,56 @@ object SupabaseClient {
         }
     }
 
+    fun restGetArrayDetailed(
+        context: Context,
+        pathWithQuery: String,
+        requireAuth: Boolean = true,
+        retryOn401: Boolean = true
+    ): RestArrayResult {
+        if (!isConfigured()) return RestArrayResult(null, 0, "not_configured")
+        val token = getValidAccessToken(context)
+        if (requireAuth && token.isNullOrBlank()) return RestArrayResult(null, 401, "no_session")
+
+        fun executeOnce(activeToken: String?): RestArrayResult {
+            val builder = Request.Builder()
+                .url("${getUrl()}/rest/v1/$pathWithQuery")
+                .header("apikey", getPublishableKey())
+                .header("Accept", "application/json")
+                .get()
+            if (!activeToken.isNullOrBlank()) {
+                builder.header("Authorization", "Bearer $activeToken")
+            }
+            return try {
+                httpClient.newCall(builder.build()).execute().use { resp ->
+                    val code = resp.code
+                    val text = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        RestArrayResult(null, code, "HTTP_$code")
+                    } else {
+                        val arr = if (text.isBlank()) JSONArray() else JSONArray(text)
+                        RestArrayResult(arr, code, "")
+                    }
+                }
+            } catch (e: Exception) {
+                RestArrayResult(null, -1, e.javaClass.simpleName)
+            }
+        }
+
+        val first = executeOnce(token)
+        if (first.code == 401 && retryOn401 && requireAuth && !token.isNullOrBlank()) {
+            val refreshed = forceRefreshAccessToken(context, token)
+            if (!refreshed.isNullOrBlank()) {
+                return executeOnce(refreshed)
+            }
+        }
+        return first
+    }
+
     fun restGetArray(
         context: Context,
         pathWithQuery: String,
         requireAuth: Boolean = true
-    ): JSONArray? {
-        if (!isConfigured()) return null
-        val token = if (requireAuth) getValidAccessToken(context) else getValidAccessToken(context)
-        if (requireAuth && token.isNullOrBlank()) return null
-
-        val builder = Request.Builder()
-            .url("${getUrl()}/rest/v1/$pathWithQuery")
-            .header("apikey", getPublishableKey())
-            .header("Accept", "application/json")
-            .get()
-        if (!token.isNullOrBlank()) {
-            builder.header("Authorization", "Bearer $token")
-        }
-        return runCatching {
-            httpClient.newCall(builder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                val text = resp.body?.string().orEmpty()
-                if (text.isBlank()) JSONArray() else JSONArray(text)
-            }
-        }.getOrNull()
-    }
+    ): JSONArray? = restGetArrayDetailed(context, pathWithQuery, requireAuth).array
 
     private fun linkAuthUidBestEffort(session: SupabaseSession) {
         if (!session.isValid || session.email.isBlank()) return

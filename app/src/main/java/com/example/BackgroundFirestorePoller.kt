@@ -153,7 +153,12 @@ object BackgroundFirestorePoller {
 
             val nowMs = System.currentTimeMillis()
             val hasActiveOrder = session.activeOrderId.isNotBlank()
-            val minGapMs = if (hasActiveOrder) 9_000L else 18_000L
+            val isHotDriverOrMerchant = (session.role.equals("driver", true) || session.role.equals("merchant", true)) && session.isOnline
+            val minGapMs = when {
+                hasActiveOrder -> 5_000L
+                isHotDriverOrMerchant -> 5_000L
+                else -> 15_000L
+            }
             if ((nowMs - lastPollStartMs) < minGapMs) return
             lastPollStartMs = nowMs
 
@@ -2174,10 +2179,11 @@ object BackgroundFirestorePoller {
             when (roleLower) {
                 "driver" -> {
                     var currentActiveId = session.activeOrderId
-                    val assignedArr = SupabaseClient.restGetArray(
+                    val assignedRes = SupabaseClient.restGetArrayDetailed(
                         context,
                         "orders?driver_id=eq.$uidEnc&order=updated_at.desc&limit=10&select=$selectCols"
                     )
+                    val assignedArr = assignedRes.array
                     var foundActive = false
                     if (assignedArr != null) {
                         for (i in 0 until assignedArr.length()) {
@@ -2196,8 +2202,9 @@ object BackgroundFirestorePoller {
                                 if (reactAt > 0L) {
                                     val reactKey = "drv-reactivated-${trxId}_${reactAt}${if (dSeq > 0L) "_$dSeq" else ""}"
                                     GagehNotificationEngine.cancelOrderNotification(context, "drv-cancel-$trxId")
-                                    if (SessionPrefs.markEventSeen(context, reactKey) && !SessionPrefs.isAppForeground) {
-                                        GagehNotificationEngine.notify(
+                                    val shouldNotifyReact = !SessionPrefs.isAppForeground || GagehNotificationEngine.isDeviceLockedOrScreenOff(context)
+                                    if (shouldNotifyReact && !SessionPrefs.hasSeenEvent(context, reactKey)) {
+                                        val ok = GagehNotificationEngine.notify(
                                             context = context,
                                             title = "Orderan Diaktifkan Kembali Admin",
                                             body = "Pesanan $trxId aktif kembali. Ketuk untuk membuka orderan & berkomunikasi.",
@@ -2206,6 +2213,7 @@ object BackgroundFirestorePoller {
                                             payloadJson = o.toString(),
                                             type = "order_reactivated"
                                         )
+                                        if (ok) SessionPrefs.markEventSeen(context, reactKey)
                                     }
                                 }
                                 break
@@ -2215,8 +2223,9 @@ object BackgroundFirestorePoller {
                                 if (st == "cancelled" || st == "canceled") {
                                     val cancelledAt = o.optLong("cancelledAt", 0L)
                                     val cancelKey = "drv-cancel-${trxId}_$cancelledAt"
-                                    if (SessionPrefs.markEventSeen(context, cancelKey) && !SessionPrefs.isAppForeground) {
-                                        GagehNotificationEngine.notify(
+                                    val shouldNotifyCancel = !SessionPrefs.isAppForeground || GagehNotificationEngine.isDeviceLockedOrScreenOff(context)
+                                    if (shouldNotifyCancel && !SessionPrefs.hasSeenEvent(context, cancelKey)) {
+                                        val ok = GagehNotificationEngine.notify(
                                             context,
                                             "Orderan Dibatalkan",
                                             "Pesanan aktif Anda ($trxId) telah dibatalkan.",
@@ -2224,34 +2233,48 @@ object BackgroundFirestorePoller {
                                             true,
                                             o.toString()
                                         )
+                                        if (ok) SessionPrefs.markEventSeen(context, cancelKey)
                                     }
                                 }
                             }
                         }
                     }
                     if (!foundActive && currentActiveId.isNotBlank()) {
-                        val singleArr = SupabaseClient.restGetArray(
+                        val singleRes = SupabaseClient.restGetArrayDetailed(
                             context,
                             "orders?id=eq.${java.net.URLEncoder.encode(currentActiveId, "UTF-8")}&select=$selectCols&limit=1"
                         )
-                        val singleRow = singleArr?.optJSONObject(0)
-                        if (singleRow != null) {
-                            val so = mergeSupabaseOrderRow(singleRow)
-                            val st = so.optString("status").lowercase()
-                            if (st in listOf("cancelled", "canceled", "completed", "no_driver", "searching")) {
+                        val singleArr = singleRes.array
+                        if (singleArr != null) {
+                            if (singleArr.length() == 0) {
                                 SessionPrefs.updateTrackedOrder(context, "", "")
                                 currentActiveId = ""
+                            } else {
+                                val singleRow = singleArr.optJSONObject(0)
+                                if (singleRow != null) {
+                                    val so = mergeSupabaseOrderRow(singleRow)
+                                    val st = so.optString("status").lowercase()
+                                    if (st in listOf("cancelled", "canceled", "completed", "no_driver", "searching")) {
+                                        SessionPrefs.updateTrackedOrder(context, "", "")
+                                        currentActiveId = ""
+                                    }
+                                }
                             }
                         }
                     }
                     if (currentActiveId.isNotBlank()) {
                         GagehNotificationEngine.cancelOrderNotification(context, currentActiveId)
-                        note = "drv_active=$currentActiveId"
+                        note = if (assignedArr == null && assignedRes.error.isNotBlank()) {
+                            "drv_active=$currentActiveId(err=${assignedRes.error})"
+                        } else {
+                            "drv_active=$currentActiveId"
+                        }
                     } else if (session.isOnline) {
-                        val targetArr = SupabaseClient.restGetArray(
+                        val targetRes = SupabaseClient.restGetArrayDetailed(
                             context,
                             "orders?target_driver_id=eq.$uidEnc&status=eq.searching&order=updated_at.desc&limit=8&select=$selectCols"
                         )
+                        val targetArr = targetRes.array
                         var matches = 0
                         val activeSearchingIds = mutableSetOf<String>()
                         if (targetArr != null) {
@@ -2275,18 +2298,18 @@ object BackgroundFirestorePoller {
                                 if (alreadyRejected) continue
                                 val reactAt = maxOf(o.optLong("reactivatedAt", 0L), o.optLong("reactivatedByAdminAt", 0L))
                                 val offerSentAt = o.optLong("offerSentAt", o.optLong("createdAt", 0L))
-                                val ageRef = if (reactAt > offerSentAt) reactAt else offerSentAt
-                                val maxAge = if (reactAt > 0L) 90_000L else 60_000L
+                                val isContinuous = o.optBoolean("continuousRandomLoop", false) || reactAt > 0L
+                                val ageRef = maxOf(reactAt, offerSentAt)
+                                val maxAge = if (isContinuous) 300_000L else 120_000L
                                 if (ageRef > 0L && (nowMs - ageRef) > maxAge) continue
 
                                 matches++
                                 activeSearchingIds.add(trxId)
                                 val dSeq = o.optLong("dispatchSeq", 0L)
-                                val eventTs = if (reactAt > 0L) reactAt else offerSentAt
+                                val eventTs = maxOf(reactAt, offerSentAt)
                                 val eventKey = "inc-${trxId}_${eventTs}${if (dSeq > 0L) "_$dSeq" else ""}"
-                                if (SessionPrefs.markEventSeen(context, eventKey) &&
-                                    (!SessionPrefs.isAppForeground || GagehNotificationEngine.isDeviceLockedOrScreenOff(context))
-                                ) {
+                                val shouldNotifyOffer = !SessionPrefs.isAppForeground || GagehNotificationEngine.isDeviceLockedOrScreenOff(context)
+                                if (shouldNotifyOffer && !SessionPrefs.hasSeenEvent(context, eventKey)) {
                                     GagehNotificationEngine.cancelOrderNotification(context, "drv-cancel-$trxId")
                                     val serviceType = o.optString("serviceType", "Bike").uppercase().ifBlank { "BIKE" }
                                     val fare = o.optLong("shippingFee", o.optLong("fare", 0L))
@@ -2297,7 +2320,7 @@ object BackgroundFirestorePoller {
                                     } else {
                                         "Orderan Baru $serviceType • Rp ${formatRupiah(fare)}"
                                     }
-                                    GagehNotificationEngine.notify(
+                                    val notified = GagehNotificationEngine.notify(
                                         context = context,
                                         title = title,
                                         body = "Jemput: $pickup -> Tujuan: $destination. Ketuk untuk lihat & terima order!",
@@ -2306,15 +2329,20 @@ object BackgroundFirestorePoller {
                                         payloadJson = o.toString(),
                                         type = if (reactAt > 0L) "order_reactivated" else if (serviceType == "FOOD") "food_incoming" else "order_incoming"
                                     )
+                                    if (notified) {
+                                        SessionPrefs.markEventSeen(context, eventKey)
+                                    }
                                 }
                             }
-                        }
-                        for (trackedTag in SessionPrefs.getOngoingOrderTags(context)) {
-                            if (activeSearchingIds.none { id -> trackedTag.contains(id, ignoreCase = true) }) {
-                                GagehNotificationEngine.cancel(context, trackedTag)
+                            for (trackedTag in SessionPrefs.getOngoingOrderTags(context)) {
+                                if (activeSearchingIds.none { id -> trackedTag.contains(id, ignoreCase = true) }) {
+                                    GagehNotificationEngine.cancel(context, trackedTag)
+                                }
                             }
+                            note = "drv_search=$matches"
+                        } else {
+                            note = "drv_search_err=${targetRes.error.ifBlank { "null" }}"
                         }
-                        note = "drv_search=$matches"
                     } else {
                         note = "drv_offline"
                     }

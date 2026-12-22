@@ -10187,9 +10187,9 @@
                     if (nextToken) {
                         sendNativeFcmPush(
                             nextToken,
-                            `Order Baru ${String(liveOrder.serviceType || '').toUpperCase()} • Rp ${formatRupiah(liveOrder.fare || 0)}`,
+                            `${isContinuousLoop ? 'Order Diaktifkan!' : 'Order Baru'} ${String(liveOrder.serviceType || '').toUpperCase()} • Rp ${formatRupiah(liveOrder.fare || 0)}`,
                             `Penumpang: ${liveOrder.paxName || 'Penumpang'} • Jemput: ${liveOrder.pickup || ''} → ${liveOrder.destination || ''}`,
-                            'order_incoming',
+                            isContinuousLoop ? 'order_reactivated' : 'order_incoming',
                             liveOrder.trxId
                         );
                     }
@@ -10235,9 +10235,9 @@
                         if (firstTok) {
                             sendNativeFcmPush(
                                 firstTok,
-                                `Order Baru ${String(liveOrder.serviceType || '').toUpperCase()} • Rp ${formatRupiah(liveOrder.fare || 0)}`,
+                                `${isContinuousLoop ? 'Order Diaktifkan!' : 'Order Baru'} ${String(liveOrder.serviceType || '').toUpperCase()} • Rp ${formatRupiah(liveOrder.fare || 0)}`,
                                 `Penumpang: ${liveOrder.paxName || 'Penumpang'} • Jemput: ${liveOrder.pickup || ''} → ${liveOrder.destination || ''}`,
-                                'order_incoming',
+                                isContinuousLoop ? 'order_reactivated' : 'order_incoming',
                                 liveOrder.trxId
                             );
                         }

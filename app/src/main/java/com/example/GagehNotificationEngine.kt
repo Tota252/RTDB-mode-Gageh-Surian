@@ -833,9 +833,9 @@ object GagehNotificationEngine {
         val serviceHealthy = isHot && GagehNotificationService.isHealthy()
         val hasActiveOrder = session.activeOrderId.isNotBlank()
         val delayMs = delayOverrideMs ?: when {
-            serviceHealthy -> 30_000L
-            isHot && hasActiveOrder -> if (hasFcm) 14_000L else 10_000L
-            isHot -> if (hasFcm) 16_000L else 12_000L
+            serviceHealthy -> 25_000L
+            isHot && hasActiveOrder -> if (hasFcm) 10_000L else 8_000L
+            isHot -> if (hasFcm) 10_000L else 8_000L
             else -> 30_000L
         }
         val triggerAtMs = System.currentTimeMillis() + delayMs
@@ -871,16 +871,16 @@ object GagehNotificationEngine {
         val hasActiveOrder = session.activeOrderId.isNotBlank()
         val minLatency = when {
             forceImmediate -> 800L
-            serviceHealthy -> 30_000L
-            isHot && hasActiveOrder -> if (hasFcm) 14_000L else 10_000L
-            isHot -> if (hasFcm) 16_000L else 12_000L
+            serviceHealthy -> 25_000L
+            isHot && hasActiveOrder -> if (hasFcm) 10_000L else 8_000L
+            isHot -> if (hasFcm) 10_000L else 8_000L
             else -> 30_000L
         }
         val maxDeadline = when {
             forceImmediate -> 3_000L
-            serviceHealthy -> 45_000L
-            isHot && hasActiveOrder -> if (hasFcm) 20_000L else 15_000L
-            isHot -> if (hasFcm) 24_000L else 18_000L
+            serviceHealthy -> 40_000L
+            isHot && hasActiveOrder -> if (hasFcm) 15_000L else 12_000L
+            isHot -> if (hasFcm) 15_000L else 12_000L
             else -> 45_000L
         }
 
@@ -1279,9 +1279,9 @@ object GagehNotificationEngine {
                 runCatching { BackgroundFirestorePoller.pollOnce(appCtx) }
                 val hasFcm = FcmTokenManager.getCachedToken(appCtx).isNotBlank()
                 val delayMs = when {
-                    currentSession.activeOrderId.isNotBlank() -> if (hasFcm) 14_000L else 10_000L
-                    currentSession.needsOngoingForegroundNotification -> if (hasFcm) 16_000L else 12_000L
-                    else -> 30_000L
+                    currentSession.activeOrderId.isNotBlank() -> 8_000L
+                    currentSession.needsOngoingForegroundNotification -> 8_000L
+                    else -> 25_000L
                 }
                 delay(delayMs)
             }
@@ -1840,7 +1840,7 @@ class GagehNotificationService : Service() {
 
                 if (!SessionPrefs.isAppForeground) {
                     try {
-                        withTimeoutOrNull(8_000L) {
+                        withTimeoutOrNull(14_000L) {
                             BackgroundFirestorePoller.pollOnce(appCtx)
                         }
                     } catch (_: Throwable) {
@@ -1854,9 +1854,9 @@ class GagehNotificationService : Service() {
                 val hasFcm = FcmTokenManager.getCachedToken(appCtx).isNotBlank()
                 val waitMs = when {
                     SessionPrefs.isAppForeground -> 10_000L
-                    latest.activeOrderId.isNotBlank() -> if (hasFcm) 12_000L else 10_000L
-                    (latest.role == "driver" || latest.role == "merchant") && latest.isOnline -> if (hasFcm) 25_000L else 15_000L
-                    else -> 60_000L
+                    latest.activeOrderId.isNotBlank() -> if (hasFcm) 7_000L else 6_000L
+                    (latest.role == "driver" || latest.role == "merchant") && latest.isOnline -> if (hasFcm) 7_000L else 6_000L
+                    else -> 45_000L
                 }
                 val signal = CompletableDeferred<Unit>().also { wakeSignal = it }
                 withTimeoutOrNull(waitMs) {
@@ -1900,7 +1900,7 @@ class GagehBackgroundPollJobService : JobService() {
                         GagehNotificationService.stop(appCtx)
                     }
                     runCatching {
-                        withTimeoutOrNull(8_500L) {
+                        withTimeoutOrNull(12_000L) {
                             BackgroundFirestorePoller.pollOnce(appCtx)
                         }
                     }
@@ -1971,7 +1971,7 @@ class GagehBackgroundPollReceiver : BroadcastReceiver() {
         val wakeLock = runCatching {
             pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "gageh:bg_poll_wake")?.apply {
                 setReferenceCounted(false)
-                acquire(12_000L)
+                acquire(16_000L)
             }
         }.getOrNull()
 
@@ -1984,7 +1984,7 @@ class GagehBackgroundPollReceiver : BroadcastReceiver() {
                 } else {
                     GagehNotificationService.stop(appCtx)
                 }
-                withTimeoutOrNull(8_500L) {
+                withTimeoutOrNull(12_000L) {
                     BackgroundFirestorePoller.pollOnce(appCtx)
                 }
             } catch (_: Throwable) {
