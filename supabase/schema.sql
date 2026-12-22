@@ -186,6 +186,7 @@ begin
       end if;
     end if;
   end if;
+  new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{balance}', to_jsonb(coalesce(new.balance, 0)), true);
   new.updated_at := now();
   return new;
 end;
@@ -339,6 +340,20 @@ begin
       if old.data ? 'driverName' then
         new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{driverName}', old.data -> 'driverName', true);
       end if;
+    end if;
+  end if;
+  if not (v_is_newer_reactivation and old.status <> 'completed') then
+    if (old.data ? 'driverFeeDeductedAt') and not (coalesce(new.data, '{}'::jsonb) ? 'driverFeeDeductedAt') then
+      new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{driverFeeDeductedAt}', old.data -> 'driverFeeDeductedAt', true);
+    end if;
+    if (old.data ? 'driverFeeDeducted') and not (coalesce(new.data, '{}'::jsonb) ? 'driverFeeDeducted') then
+      new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{driverFeeDeducted}', old.data -> 'driverFeeDeducted', true);
+    end if;
+    if (old.data ? 'merchantFeeDeductedAt') and not (coalesce(new.data, '{}'::jsonb) ? 'merchantFeeDeductedAt') then
+      new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{merchantFeeDeductedAt}', old.data -> 'merchantFeeDeductedAt', true);
+    end if;
+    if (old.data ? 'merchantFeeDeducted') and not (coalesce(new.data, '{}'::jsonb) ? 'merchantFeeDeducted') then
+      new.data := jsonb_set(coalesce(new.data, '{}'::jsonb), '{merchantFeeDeducted}', old.data -> 'merchantFeeDeducted', true);
     end if;
   end if;
   if coalesce(new.data ->> '__adminReactivate', '') <> '' then
@@ -539,7 +554,11 @@ begin
     raise exception 'ID akun dan ID order wajib diisi untuk pemotongan biaya layanan.';
   end if;
 
-  select * into v_order from public.orders where id = v_order_id for update;
+  select * into v_order
+  from public.orders
+  where id = v_order_id or data ->> 'trxId' = v_order_id
+  for update
+  limit 1;
   if not found then
     raise exception 'Order % tidak ditemukan.', v_order_id;
   end if;
@@ -554,7 +573,7 @@ begin
       raise exception 'Akun driver % tidak ditemukan.', v_account_id;
     end if;
   else
-    if coalesce(nullif(v_order.merchant_id, ''), nullif(v_order.data ->> 'merchantId', ''), v_account_id) <> v_account_id then
+    if coalesce(nullif(v_order.merchant_id, ''), nullif(v_order.data ->> 'merchantId', ''), nullif(v_order.data ->> 'merchant_id', ''), v_account_id) <> v_account_id then
       raise exception 'Order % bukan milik merchant %.', v_order_id, v_account_id;
     end if;
     select balance, is_online, data into v_cur_balance, v_drv_online, v_drv_data
@@ -563,6 +582,12 @@ begin
       raise exception 'Akun merchant % tidak ditemukan.', v_account_id;
     end if;
   end if;
+
+  v_cur_balance := greatest(0, coalesce(
+    v_cur_balance,
+    case when coalesce(v_drv_data ->> 'balance', '') ~ '^-?[0-9]+$' then (v_drv_data ->> 'balance')::bigint else 0 end,
+    0
+  ));
 
   -- Idempotensi: jika order ini sudah dipotong fee pada siklus aktif sekarang, jangan potong dua kali
   if coalesce(v_order.data ->> v_deduct_key, '') ~ '^[0-9]+$'
@@ -575,7 +600,7 @@ begin
     );
   end if;
 
-  v_new_balance := greatest(0, coalesce(v_cur_balance, 0) - v_fee);
+  v_new_balance := greatest(0, v_cur_balance - v_fee);
   perform set_config('app.allow_fee_deduct', '1', true);
 
   if v_role = 'driver' then
@@ -606,6 +631,8 @@ begin
     where id = v_account_id;
   end if;
 
+  perform set_config('app.allow_fee_deduct', '0', true);
+
   update public.orders
   set data = jsonb_set(
         jsonb_set(
@@ -619,7 +646,7 @@ begin
         true
       ),
       updated_at = now()
-  where id = v_order_id;
+  where id = v_order.id;
 
   return jsonb_build_object(
     'ok', true,
@@ -631,6 +658,103 @@ end;
 $$;
 
 grant execute on function public.complete_order_deduct_fee(text, text, text, bigint) to anon, authenticated;
+
+-- Trigger otomatis pemotongan saldo Driver & Merchant Rp 1.500 di sisi server
+-- saat order berstatus completed (atau Food courier_delivering/arrived).
+-- Idempoten: bekerja bersama RPC complete_order_deduct_fee dan TIDAK pernah memotong 2x.
+create or replace function public.auto_deduct_order_fee_on_complete()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_old_data jsonb := case when tg_op = 'UPDATE' then coalesce(old.data, '{}'::jsonb) else '{}'::jsonb end;
+  v_new_data jsonb := coalesce(new.data, '{}'::jsonb);
+  v_status text := lower(trim(coalesce(new.status, v_new_data ->> 'status', '')));
+  v_food_status text := lower(trim(coalesce(v_new_data ->> 'foodStatus', '')));
+  v_service text := lower(trim(coalesce(new.service_type, v_new_data ->> 'serviceType', v_new_data ->> 'service', '')));
+  v_drv_id text := nullif(trim(coalesce(new.driver_id, v_new_data ->> 'driverId', '')), '');
+  v_merch_id text := nullif(trim(coalesce(new.merchant_id, v_new_data ->> 'merchantId', v_new_data ->> 'merchant_id', '')), '');
+  v_is_food boolean := (v_service like '%food%') or (lower(coalesce(v_new_data ->> 'isFoodOrder', 'false')) = 'true') or (v_merch_id is not null);
+  v_drv_done boolean := (
+    (coalesce(v_old_data ->> 'driverFeeDeductedAt', '') ~ '^[0-9]+$' and (v_old_data ->> 'driverFeeDeductedAt')::bigint > 0)
+    or (coalesce(v_new_data ->> 'driverFeeDeductedAt', '') ~ '^[0-9]+$' and (v_new_data ->> 'driverFeeDeductedAt')::bigint > 0)
+  );
+  v_merch_done boolean := (
+    (coalesce(v_old_data ->> 'merchantFeeDeductedAt', '') ~ '^[0-9]+$' and (v_old_data ->> 'merchantFeeDeductedAt')::bigint > 0)
+    or (coalesce(v_new_data ->> 'merchantFeeDeductedAt', '') ~ '^[0-9]+$' and (v_new_data ->> 'merchantFeeDeductedAt')::bigint > 0)
+  );
+  v_now_ms bigint := (extract(epoch from clock_timestamp()) * 1000)::bigint;
+  v_drv public.drivers%rowtype;
+  v_merch public.merchants%rowtype;
+  v_cur_bal bigint := 0;
+  v_next_bal bigint := 0;
+  v_acc_data jsonb := '{}'::jsonb;
+begin
+  if v_status in ('completed', 'selesai') and not v_drv_done and v_drv_id is not null then
+    select * into v_drv from public.drivers where id = v_drv_id for update;
+    if found then
+      v_cur_bal := greatest(0, coalesce(v_drv.balance, 0));
+      v_next_bal := greatest(0, v_cur_bal - 1500);
+      v_acc_data := jsonb_set(coalesce(v_drv.data, '{}'::jsonb), '{balance}', to_jsonb(v_next_bal), true);
+      v_acc_data := jsonb_set(v_acc_data, '{isBusy}', 'false'::jsonb, true);
+      v_acc_data := jsonb_set(v_acc_data, '{activeOrderId}', 'null'::jsonb, true);
+      v_acc_data := jsonb_set(v_acc_data, '{updatedAt}', to_jsonb(v_now_ms), true);
+      if v_next_bal < 1500 then
+        v_acc_data := jsonb_set(v_acc_data, '{isOnline}', 'false'::jsonb, true);
+      end if;
+
+      perform set_config('app.allow_fee_deduct', '1', true);
+      update public.drivers
+      set balance = v_next_bal,
+          is_online = case when v_next_bal < 1500 then false else v_drv.is_online end,
+          data = v_acc_data,
+          updated_at = now()
+      where id = v_drv_id;
+      perform set_config('app.allow_fee_deduct', '0', true);
+
+      v_new_data := jsonb_set(v_new_data, '{driverFeeDeductedAt}', to_jsonb(v_now_ms), true);
+      v_new_data := jsonb_set(v_new_data, '{driverFeeDeducted}', to_jsonb(1500), true);
+    end if;
+  end if;
+
+  if v_is_food
+     and (v_status in ('completed', 'selesai') or v_food_status in ('courier_delivering', 'arrived', 'completed', 'selesai'))
+     and not v_merch_done
+     and v_merch_id is not null then
+    select * into v_merch from public.merchants where id = v_merch_id for update;
+    if found then
+      v_cur_bal := greatest(0, coalesce(v_merch.balance, 0));
+      v_next_bal := greatest(0, v_cur_bal - 1500);
+      v_acc_data := jsonb_set(coalesce(v_merch.data, '{}'::jsonb), '{balance}', to_jsonb(v_next_bal), true);
+      v_acc_data := jsonb_set(v_acc_data, '{updatedAt}', to_jsonb(v_now_ms), true);
+      if v_next_bal < 1500 then
+        v_acc_data := jsonb_set(v_acc_data, '{isOnline}', 'false'::jsonb, true);
+      end if;
+
+      perform set_config('app.allow_fee_deduct', '1', true);
+      update public.merchants
+      set balance = v_next_bal,
+          is_online = case when v_next_bal < 1500 then false else v_merch.is_online end,
+          data = v_acc_data,
+          updated_at = now()
+      where id = v_merch_id;
+      perform set_config('app.allow_fee_deduct', '0', true);
+
+      v_new_data := jsonb_set(v_new_data, '{merchantFeeDeductedAt}', to_jsonb(v_now_ms), true);
+      v_new_data := jsonb_set(v_new_data, '{merchantFeeDeducted}', to_jsonb(1500), true);
+    end if;
+  end if;
+
+  new.data := v_new_data;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_orders_z_auto_fee_deduct on public.orders;
+create trigger trg_orders_z_auto_fee_deduct before insert or update on public.orders
+for each row execute function public.auto_deduct_order_fee_on_complete();
 
 -- ----------------------------------------------------------------------------
 -- 6. TABEL PENDUKUNG: LOKASI, CS, KONFIGURASI, NOTIFIKASI, BROADCAST, CALLS
@@ -1252,5 +1376,8 @@ alter default privileges in schema public grant all on routines to service_role;
 alter default privileges in schema public grant select, insert, update, delete on tables to anon, authenticated;
 alter default privileges in schema public grant usage, select on sequences to anon, authenticated;
 alter default privileges in schema public grant execute on functions to anon, authenticated;
+
+-- Pastikan PostgREST langsung memuat ulang schema RPC & trigger terbaru
+notify pgrst, 'reload schema';
 
 

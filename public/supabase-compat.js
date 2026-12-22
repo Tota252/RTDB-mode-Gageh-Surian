@@ -917,9 +917,15 @@
       if (row.store_name && !d.storeName && !d.merchantName) { d.storeName = row.store_name; d.merchantName = row.store_name; }
       if (row.phone && !d.phone && !d.wa) d.phone = row.phone;
       if (row.status !== undefined) d.status = row.status;
-      if (row.is_online !== undefined) d.isOnline = Boolean(row.is_online);
-      if (row.balance !== undefined) d.balance = Number(row.balance) || 0;
-      if (row.suspended_balance !== undefined) d.suspendedBalance = Number(row.suspended_balance) || 0;
+      if (row.is_online !== undefined && row.is_online !== null) d.isOnline = Boolean(row.is_online);
+      if (row.balance !== undefined && row.balance !== null) {
+        d.balance = parseLooseBalance(row.balance);
+      } else if (d.balance !== undefined && d.balance !== null) {
+        d.balance = parseLooseBalance(d.balance);
+      } else if (d.saldo !== undefined && d.saldo !== null) {
+        d.balance = parseLooseBalance(d.saldo);
+      }
+      if (row.suspended_balance !== undefined && row.suspended_balance !== null) d.suspendedBalance = parseLooseBalance(row.suspended_balance);
       if (row.owner_photo_url) { d.ownerPhoto = d.ownerPhoto || row.owner_photo_url; d.photo = d.photo || row.owner_photo_url; }
       if (row.store_front_photo_url) { d.storeFrontPhoto = d.storeFrontPhoto || row.store_front_photo_url; d.frontPhoto = d.frontPhoto || row.store_front_photo_url; }
       if (row.store_side_photo_url) { d.storeSidePhoto = d.storeSidePhoto || row.store_side_photo_url; d.sidePhoto = d.sidePhoto || row.store_side_photo_url; }
@@ -1524,7 +1530,12 @@
         'trxId', 'serviceType', 'paxId', 'passengerId', 'paxName', 'paxPhone',
         'pickup', 'destination', 'fare', 'totalPrice', 'merchantId', 'merchantName',
         'server', 'server_id', 'createdAt', 'isFoodOrder', 'foodItems',
-        'foodSubtotal', 'shippingFee', 'appFee', 'status'
+        'foodSubtotal', 'shippingFee', 'appFee', 'status',
+        'merchantPreparedAt', 'merchantHandedOverAt',
+        ...((isExplicitReactivate && existingSt !== 'completed') ? [] : [
+          'driverFeeDeductedAt', 'driverFeeDeducted',
+          'merchantFeeDeductedAt', 'merchantFeeDeducted'
+        ])
       ];
       for (const k of orderPreserveKeys) {
         const prevVal = existing[k];

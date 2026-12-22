@@ -5575,7 +5575,9 @@
             const docRef = getPublicDoc(col, id);
             const deltaNum = Number(delta || 0);
             const orderIdForFee = String(opts?.orderId || extraPatch?.orderId || extraPatch?.trxId || appState.activeOrderId || '').trim();
+            const isSupabaseActive = Boolean(window.SupabaseCompat && typeof window.SupabaseCompat.isConfigured === 'function' && window.SupabaseCompat.isConfigured());
             let finalNextBal = null;
+            let serverFeeDeductConfirmed = false;
 
             if (deltaNum < 0 && (col === 'drivers' || col === 'merchants') && orderIdForFee &&
                 window.SupabaseCompat && typeof window.SupabaseCompat.rpc === 'function') {
@@ -5590,6 +5592,7 @@
                     });
                     if (rpcRes && rpcRes.ok === true && typeof rpcRes.new_balance === 'number') {
                         finalNextBal = Number(rpcRes.new_balance);
+                        serverFeeDeductConfirmed = true;
                         removePendingOrderFeeDeduct(rpcRole, orderIdForFee);
                     }
                 } catch (rpcErr) {
@@ -5599,31 +5602,55 @@
             }
 
             if (finalNextBal === null) {
-                finalNextBal = await db.runTransaction(async (tx) => {
-                    const snap = await tx.get(docRef);
-                    const data = snap.exists ? (snap.data() || {}) : {};
-                    const rawCur = data.balance ?? data.saldo ?? (appState.userData?.id === id ? appState.userData.balance : 0);
-                    const curBal = (typeof parseSafeBalance === 'function')
-                        ? parseSafeBalance(rawCur)
-                        : (Number(rawCur) || 0);
-                    const nextBal = Math.max(0, Math.round(curBal + deltaNum));
-                    const nowTs = Date.now();
-                    const patch = {
-                        ...extraPatch,
-                        balance: nextBal,
-                        updatedAt: nowTs
-                    };
-                    if (nextBal < 1500) {
-                        patch.isOnline = false;
+                if (isSupabaseActive) {
+                    // Jangan jalankan tx.update({ balance }) palsu yang diblokir trigger Postgres;
+                    // simpan non-saldo patch jika ada lalu baca saldo server terbaru (termasuk hasil trigger orders).
+                    const cleanExtra = { ...(extraPatch || {}) };
+                    delete cleanExtra.balance;
+                    delete cleanExtra.saldo;
+                    if (Object.keys(cleanExtra).length > 0) {
+                        await docRef.update({ ...cleanExtra, updatedAt: Date.now() }).catch(() => {});
                     }
-                    if (snap.exists) {
-                        tx.update(docRef, patch);
+                    const serverDoc = await window.SupabaseCompat.getDocRaw(col, id).catch(() => null);
+                    if (serverDoc && (serverDoc.balance !== undefined || serverDoc.saldo !== undefined)) {
+                        finalNextBal = (typeof parseSafeBalance === 'function')
+                            ? parseSafeBalance(serverDoc.balance ?? serverDoc.saldo ?? 0)
+                            : (Number(serverDoc.balance ?? serverDoc.saldo) || 0);
                     } else {
-                        tx.set(docRef, { id, ...patch }, { merge: true });
+                        const fallbackRaw = appState.userData?.id === id ? (appState.userData.balance ?? appState.userData.saldo ?? 0) : 0;
+                        finalNextBal = (typeof parseSafeBalance === 'function')
+                            ? parseSafeBalance(fallbackRaw)
+                            : (Number(fallbackRaw) || 0);
                     }
-                    return nextBal;
-                });
+                } else {
+                    finalNextBal = await db.runTransaction(async (tx) => {
+                        const snap = await tx.get(docRef);
+                        const data = snap.exists ? (snap.data() || {}) : {};
+                        const rawCur = data.balance ?? data.saldo ?? (appState.userData?.id === id ? appState.userData.balance : 0);
+                        const curBal = (typeof parseSafeBalance === 'function')
+                            ? parseSafeBalance(rawCur)
+                            : (Number(rawCur) || 0);
+                        const nextBal = Math.max(0, Math.round(curBal + deltaNum));
+                        const nowTs = Date.now();
+                        const patch = {
+                            ...extraPatch,
+                            balance: nextBal,
+                            updatedAt: nowTs
+                        };
+                        if (nextBal < 1500) {
+                            patch.isOnline = false;
+                        }
+                        if (snap.exists) {
+                            tx.update(docRef, patch);
+                        } else {
+                            tx.set(docRef, { id, ...patch }, { merge: true });
+                        }
+                        return nextBal;
+                    });
+                    serverFeeDeductConfirmed = true;
+                }
             }
+            window.__lastFeeDeductServerOk = Boolean(serverFeeDeductConfirmed);
             if (col === 'drivers' && deltaNum < 0) {
                 window.__lastLocalBalanceDeductId = id;
                 window.__lastLocalBalanceDeductValue = finalNextBal;
@@ -5635,6 +5662,8 @@
                 if (typeof saveSessionState === 'function') saveSessionState();
                 if (col === 'drivers' && typeof updateDriverUI === 'function') {
                     updateDriverUI(appState.userData);
+                } else if (col === 'merchants' && typeof updateMerchantUI === 'function') {
+                    updateMerchantUI(appState.userData);
                 }
             }
             if (col === 'drivers' && typeof setPersistentDriverBalance === 'function') {
@@ -14886,18 +14915,33 @@
         async function finalizeDriverOrderCompletion(order) {
             const isFood = typeof isFoodOrderService === 'function' && isFoodOrderService(order);
             const fareVal = isFood ? Number(order.shippingFee || order.fare || 0) : Number(order.fare || 0);
+            const prevBal = (typeof parseSafeBalance === 'function')
+                ? parseSafeBalance(appState.userData?.balance ?? appState.userData?.saldo ?? 0)
+                : (Number(appState.userData?.balance) || 0);
+            const isDelivery = isDeliveryOrderService(order);
+            const proofCnt = deliveryProofPhotos.filter(Boolean).length;
+            const nowDoneMs = Date.now();
+            const updatePayload = isFood
+                ? { status: 'completed', foodStatus: 'arrived', completedAt: nowDoneMs, foodArrivedAt: nowDoneMs, foodProofSent: true, foodProofCount: proofCnt }
+                : (isDelivery
+                    ? { status: 'completed', completedAt: nowDoneMs, deliveryProofSent: true, deliveryProofCount: proofCnt }
+                    : { status: 'completed', completedAt: nowDoneMs });
+            // 1) Selesaikan status order terlebih dahulu agar trigger otomatis Postgres langsung memotong saldo Driver & Merchant
+            await writeOrderDocFast(order.trxId, updatePayload, true, 5500);
+            // 2) Jalankan / verifikasi RPC idempoten complete_order_deduct_fee (aman tanpa potong ganda) & bebaskan status sibuk
             const newBalance = await adjustFirestoreAccountBalance('drivers', appState.userData.id, -1500, {
                 isBusy: false,
                 activeOrderId: null
             }, { orderId: order.trxId });
-            const isDelivery = isDeliveryOrderService(order);
-            const proofCnt = deliveryProofPhotos.filter(Boolean).length;
-            const updatePayload = isFood
-                ? { status: 'completed', foodStatus: 'arrived', completedAt: Date.now(), foodArrivedAt: Date.now(), foodProofSent: true, foodProofCount: proofCnt }
-                : (isDelivery
-                    ? { status: 'completed', completedAt: Date.now(), deliveryProofSent: true, deliveryProofCount: proofCnt }
-                    : { status: 'completed', completedAt: Date.now() });
-            await writeOrderDocFast(order.trxId, updatePayload, true, 5500);
+            // 3) Untuk order Food, pastikan saldo Merchant juga terpotong via RPC idempoten jika trigger belum dijalankan
+            if (isFood && order.merchantId && window.SupabaseCompat && typeof window.SupabaseCompat.rpc === 'function') {
+                window.SupabaseCompat.rpc('complete_order_deduct_fee', {
+                    p_role: 'merchant',
+                    p_account_id: String(order.merchantId).trim(),
+                    p_order_id: String(order.trxId).trim(),
+                    p_fee: 1500
+                }).catch(() => enqueuePendingOrderFeeDeduct('merchant', String(order.merchantId).trim(), String(order.trxId).trim(), 1500));
+            }
             rtdbPatchUserFields('drivers', appState.userData.id, {
                 isOnline: newBalance >= 1500 ? appState.userData.isOnline : false,
                 isBusy: false,
@@ -14931,9 +14975,13 @@
                 updateDriverUI(appState.userData);
             }
             clearLocalActiveOrderState({ trxId: order.trxId, markProcessed: true, reason: 'driver_completed', processedAt: Date.now() });
+            const deductedConfirmed = Boolean(window.__lastFeeDeductServerOk) || (prevBal >= 1500 && newBalance <= Math.max(0, prevBal - 1500)) || prevBal === 0;
+            const feeSummaryLine = deductedConfirmed
+                ? `Saldo Anda otomatis terpotong Rp 1.500 (Sisa Saldo: Rp ${formatRupiah(newBalance)}).`
+                : `Pemotongan biaya layanan Rp 1.500 sedang disinkronkan ke server (Sisa Saldo saat ini: Rp ${formatRupiah(newBalance)}).`;
             showDialog(
                 'Orderan Selesai — Tagih Ongkos!',
-                `${isFood ? 'Pengantaran Food' : (isDelivery ? 'Pengantaran Delivery' : 'Perjalanan')} dengan ${order.paxName || 'Penumpang'} selesai! Jangan lupa tagih ongkos kirim CASH sebesar Rp ${formatRupiah(fareVal)} kepada pembeli.\n\nSaldo Anda otomatis terpotong Rp 1.500 (Sisa Saldo: Rp ${formatRupiah(newBalance)}).`,
+                `${isFood ? 'Pengantaran Food' : (isDelivery ? 'Pengantaran Delivery' : 'Perjalanan')} dengan ${order.paxName || 'Penumpang'} selesai! Jangan lupa tagih ongkos kirim CASH sebesar Rp ${formatRupiah(fareVal)} kepada pembeli.\n\n${feeSummaryLine}`,
                 'info',
                 null,
                 'Ya, Lanjutkan',
@@ -15090,6 +15138,15 @@
                         ? { status: 'arrived', driverAtMerchantAt: Date.now(), ...(order.foodStatus === 'admin_approved_preparing' ? { foodStatus: 'courier_delivering' } : {}) }
                         : { status: 'arrived' };
                     await getPublicDoc('orders', order.trxId).update(nextFields);
+                    if (isFood && nextFields.foodStatus === 'courier_delivering' && order.merchantId &&
+                        window.SupabaseCompat && typeof window.SupabaseCompat.rpc === 'function') {
+                        window.SupabaseCompat.rpc('complete_order_deduct_fee', {
+                            p_role: 'merchant',
+                            p_account_id: String(order.merchantId).trim(),
+                            p_order_id: String(order.trxId).trim(),
+                            p_fee: 1500
+                        }).catch(() => enqueuePendingOrderFeeDeduct('merchant', String(order.merchantId).trim(), String(order.trxId).trim(), 1500));
+                    }
                     resolvePartnerFcmToken(order, 'pax').then(paxToken => {
                         if (paxToken) {
                             sendNativeFcmPush(
@@ -19943,6 +20000,24 @@
                             foodBuyerConfirmedAt: confirmedAt,
                             status: 'completed'
                         }, true, 6000);
+                        if (window.SupabaseCompat && typeof window.SupabaseCompat.rpc === 'function') {
+                            if (o?.driverId && !o?.driverFeeDeductedAt) {
+                                window.SupabaseCompat.rpc('complete_order_deduct_fee', {
+                                    p_role: 'driver',
+                                    p_account_id: String(o.driverId).trim(),
+                                    p_order_id: trxId,
+                                    p_fee: 1500
+                                }).catch(() => {});
+                            }
+                            if (o?.merchantId && !o?.merchantFeeDeductedAt) {
+                                window.SupabaseCompat.rpc('complete_order_deduct_fee', {
+                                    p_role: 'merchant',
+                                    p_account_id: String(o.merchantId).trim(),
+                                    p_order_id: trxId,
+                                    p_fee: 1500
+                                }).catch(() => {});
+                            }
+                        }
                     } catch (err) {
                         console.warn('Food buyer confirm sync warning:', err?.message || err);
                     }
@@ -21876,7 +21951,9 @@
                 const nowMs = Date.now();
                 await ensureFirebaseAuth();
                 const liveOrder = await fetchOrderSnapshotSafe(trxKey);
-                if (liveOrder && (liveOrder.foodStatus === 'courier_delivering' || isTerminalOrderStatus(liveOrder.status))) {
+                const liveFs = normalizeOrderStatus(liveOrder?.foodStatus);
+                const alreadyCancelled = liveOrder && isTerminalOrderStatus(liveOrder.status) && !isCompletedLikeStatus(liveOrder.status);
+                if (alreadyCancelled) {
                     markOrderDismissedLocally(trxKey, 'merchant_popup');
                     closeModal('modal-merchant-order-popup');
                     activeMerchantPopupOrder = null;
@@ -21887,15 +21964,19 @@
                 window.__lastMerchSelfDeductAt = Date.now();
                 window.__merchLocalHandoffSet = window.__merchLocalHandoffSet || new Set();
                 window.__merchLocalHandoffSet.add(trxKey);
+                const handoffPatch = {
+                    ...(isCompletedLikeStatus(liveOrder?.status) || liveFs === 'arrived' ? {} : { foodStatus: 'courier_delivering' }),
+                    merchantHandedOverAt: Number(liveOrder?.merchantHandedOverAt || 0) || nowMs
+                };
+                if (!liveOrder || (!isCompletedLikeStatus(liveOrder.status) && liveFs !== 'courier_delivering' && liveFs !== 'arrived')) {
+                    await writeOrderDocFast(trxKey, handoffPatch, true, 6500);
+                } else if (!liveOrder.merchantHandedOverAt) {
+                    await writeOrderDocFast(trxKey, { merchantHandedOverAt: nowMs }, true, 6500);
+                }
                 const finalMerchBal = await adjustFirestoreAccountBalance('merchants', appState.userData.id, -1500, {}, { orderId: trxKey });
                 lastKnownMerchantBalance = finalMerchBal;
-                const handoffPatch = {
-                    foodStatus: 'courier_delivering',
-                    merchantHandedOverAt: nowMs,
-                    merchantFeeDeducted: 1500
-                };
-                await writeOrderDocFast(trxKey, handoffPatch, true, 6500);
-                merchantActiveOrdersCache = merchantActiveOrdersCache.map((x) => x.trxId === trxKey ? { ...x, ...handoffPatch } : x);
+                const mergedHandoff = { ...handoffPatch, merchantFeeDeducted: 1500 };
+                merchantActiveOrdersCache = merchantActiveOrdersCache.map((x) => x.trxId === trxKey ? { ...x, ...mergedHandoff } : x);
                 markOrderDismissedLocally(trxKey, 'merchant_popup');
                 if (appState.userData) {
                     appState.userData.balance = finalMerchBal;
@@ -21910,12 +21991,12 @@
                 closeModal('modal-merchant-order-popup');
                 activeMerchantPopupOrder = null;
                 if (source === 'drawer' && activeMerchantDrawerTrxId === trxKey) {
-                    renderMerchantTransactionDrawer({ ...order, ...handoffPatch });
+                    renderMerchantTransactionDrawer({ ...order, ...mergedHandoff });
                 }
                 renderMerchantActiveOrders();
                 swipeSucceeded = true;
                 triggerFeedback('notify');
-                showDialog('Diserahkan ke Kurir', 'Pesanan diserahkan ke driver untuk diantar ke pembeli. Saldo Merchant dipotong Rp 1.500.', 'info');
+                showDialog('Diserahkan ke Kurir', `Pesanan diserahkan ke driver untuk diantar ke pembeli. Saldo Merchant otomatis terpotong Rp 1.500 (Sisa Saldo: Rp ${formatRupiah(finalMerchBal)}).`, 'info');
 
                 resolvePartnerFcmToken(order, 'pax').then((tok) => {
                     if (tok) sendNativeFcmPush(tok, 'Pesanan Dibawa Kurir!', `Pesanan Anda dari ${order.merchantName || 'Merchant'} sedang diantar driver ke alamat Anda.`, 'food_verified', trxKey);
