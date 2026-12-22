@@ -321,12 +321,17 @@ object OtaWebUpdateManager {
                 } else {
                     ""
                 }
-                if (manifestVer.isNotBlank() && installedVer.isNotBlank() && compareOtaVersion(manifestVer, installedVer) < 0) {
+                val bundledManifestVer = runCatching {
+                    val raw = appCtx.assets.open("www/ota-manifest.json").bufferedReader().use { it.readText() }
+                    JSONObject(raw).optString("version").trim()
+                }.getOrDefault("")
+                val activeBaseVer = installedVer.ifBlank { bundledManifestVer.ifBlank { BuildConfig.VERSION_NAME } }
+                if (manifestVer.isNotBlank() && activeBaseVer.isNotBlank() && compareOtaVersion(manifestVer, activeBaseVer) <= 0) {
                     if (force) {
                         emitProgress(
                             onProgress, 100, "up_to_date",
-                            "Sistem sudah berada di versi terbaru ($installedVer).",
-                            done = true, updated = false, newVersion = installedVer
+                            "Sistem sudah berada di versi terbaru ($activeBaseVer).",
+                            done = true, updated = false, newVersion = activeBaseVer
                         )
                     }
                     return@withLock false

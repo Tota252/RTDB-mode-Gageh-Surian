@@ -1047,6 +1047,7 @@ class MainActivity : ComponentActivity() {
                     viewModel.setPageLoading(false)
                     notifyWebPermissionStateChanged()
                     dispatchPendingOrderOpen()
+                    dispatchPendingDeepLink()
                 }
             }
 

@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gageh Surian — Buka Menu</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: linear-gradient(160deg, #022c22 0%, #064e3b 55%, #0f172a 100%);
+      color: #f8fafc;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 400px;
+      background: #ffffff;
+      color: #0f172a;
+      border-radius: 24px;
+      padding: 28px 24px;
+      text-align: center;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+    }
+    .badge {
+      display: inline-block;
+      background: #ecfdf5;
+      color: #047857;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding: 6px 12px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+    }
+    h1 { font-size: 22px; font-weight: 800; margin-bottom: 10px; color: #064e3b; }
+    .msg { font-size: 14px; line-height: 1.55; color: #475569; margin-bottom: 22px; }
+    .menu-chip {
+      display: none;
+      background: #fff7ed;
+      border: 1px solid #fed7aa;
+      color: #c2410c;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 8px 12px;
+      border-radius: 12px;
+      margin-bottom: 16px;
+      word-break: break-all;
+    }
+    .btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      padding: 14px 16px;
+      border-radius: 16px;
+      font-size: 14px;
+      font-weight: 800;
+      text-decoration: none;
+      border: none;
+      cursor: pointer;
+      transition: transform 0.12s ease, opacity 0.15s ease;
+    }
+    .btn:active { transform: scale(0.98); }
+    .btn-primary {
+      background: #059669;
+      color: #ffffff;
+      box-shadow: 0 10px 24px rgba(5, 150, 105, 0.35);
+      margin-bottom: 10px;
+    }
+    .btn-secondary {
+      background: #fff7ed;
+      color: #c2410c;
+      border: 1px solid #fdba74;
+    }
+    .hint { font-size: 11px; color: #64748b; margin-top: 14px; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge">Gageh Food Surian</div>
+    <h1>Gageh Surian</h1>
+    <div id="menu-chip" class="menu-chip"></div>
+    <p id="status-msg" class="msg">
+      Membuka rincian menu di aplikasi Gageh Surian...
+    </p>
+    <a id="btn-download" class="btn btn-primary" href="https://www.gagehsurian.my.id/download" rel="noopener noreferrer">
+      Download &amp; Install Aplikasi
+    </a>
+    <a id="btn-open-app" class="btn btn-secondary" href="gagehsurian://open">
+      Buka di Aplikasi Gageh Surian
+    </a>
+    <p class="hint">Pastikan aplikasi Gageh Surian sudah terpasang di perangkat Android Anda.</p>
+  </main>
+
+  <script>
+    (function () {
+      // Ganti URL ini bila file APK resmi di-host di tautan berbeda (mis. GitHub Releases / Google Drive)
+      var APK_DOWNLOAD_URL = window.__GAGEH_APK_URL__ || 'https://github.com/Tota252/RTDB-mode-Gageh-Surian/releases/latest';
+
+      var params = new URLSearchParams(window.location.search);
+      var menuId = (params.get('food_menu') || params.get('menuId') || params.get('menu') || '').trim();
+      if (!menuId) {
+        var m = window.location.pathname.match(/\/(?:food|menu)\/([^/?#]+)/i);
+        if (m && m[1]) menuId = decodeURIComponent(m[1]).trim();
+      }
+
+      var deepLink = menuId
+        ? 'gagehsurian://food/' + encodeURIComponent(menuId)
+        : 'gagehsurian://open';
+      var androidIntentUrl = menuId
+        ? 'intent://food/' + encodeURIComponent(menuId) + '#Intent;scheme=gagehsurian;package=com.gageh.surian;end'
+        : 'intent://open#Intent;scheme=gagehsurian;package=com.gageh.surian;end';
+
+      var chip = document.getElementById('menu-chip');
+      var statusMsg = document.getElementById('status-msg');
+      var btnDownload = document.getElementById('btn-download');
+      var btnOpen = document.getElementById('btn-open-app');
+
+      btnDownload.href = APK_DOWNLOAD_URL;
+      btnOpen.href = /android/i.test(navigator.userAgent || '') ? androidIntentUrl : deepLink;
+
+      if (menuId) {
+        chip.style.display = 'block';
+        chip.textContent = 'Kode Menu: ' + menuId;
+      }
+
+      var leftPage = false;
+      document.addEventListener('visibilitychange', function () {
+        if (document.hidden) leftPage = true;
+      });
+      window.addEventListener('pagehide', function () {
+        leftPage = true;
+      });
+
+      function showNotInstalled() {
+        if (leftPage) return;
+        statusMsg.textContent = 'Anda belum menginstall aplikasi Gageh Surian. Gunakan tombol di bawah untuk download dan Install.';
+      }
+
+      if (menuId && /android/i.test(navigator.userAgent || '')) {
+        try { window.location.href = deepLink; } catch (_) {}
+        setTimeout(showNotInstalled, 1400);
+      } else {
+        showNotInstalled();
+      }
+    })();
+  </script>
+</body>
+</html>

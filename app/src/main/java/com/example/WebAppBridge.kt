@@ -51,6 +51,8 @@ class WebAppBridge(
     private var isCallAudioActive: Boolean = false
     @Volatile
     private var lastSpeakerOn: Boolean = true
+    @Volatile
+    private var hasCallAudioFocus: Boolean = false
 
     @JavascriptInterface
     fun isNativeAndroidApp(): Boolean = true
@@ -660,6 +662,7 @@ class WebAppBridge(
 
     @JavascriptInterface
     fun setCallAudioMode(inCall: Boolean, speakerOn: Boolean) {
+        val wasInCall = isCallAudioActive
         isCallAudioActive = inCall
         lastSpeakerOn = speakerOn
         mainHandler.post {
@@ -671,28 +674,35 @@ class WebAppBridge(
                     runCatching { am.isMicrophoneMute = false }
                     runCatching {
                         val curVol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
-                        if (curVol <= 0) {
-                            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
-                            am.setStreamVolume(
-                                AudioManager.STREAM_VOICE_CALL,
-                                (maxVol * 0.7f).toInt().coerceAtLeast(1),
-                                0
-                            )
+                        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+                        val minVol = (maxVol * 0.6f).toInt().coerceAtLeast(1)
+                        if (curVol < minVol) {
+                            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, minVol, 0)
                         }
                     }
-                    am.mode = AudioManager.MODE_IN_COMMUNICATION
-                    requestCallAudioFocus(am)
+                    if (am.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                        am.mode = AudioManager.MODE_IN_COMMUNICATION
+                    }
+                    if (!hasCallAudioFocus) {
+                        requestCallAudioFocus(am)
+                    }
                     applySpeakerRouting(am, lastSpeakerOn)
-                    mainHandler.postDelayed({
-                        if (isCallAudioActive) {
-                            runCatching {
-                                am.isMicrophoneMute = false
-                                am.mode = AudioManager.MODE_IN_COMMUNICATION
-                                requestCallAudioFocus(am)
-                                applySpeakerRouting(am, lastSpeakerOn)
+                    if (!wasInCall) {
+                        mainHandler.postDelayed({
+                            if (isCallAudioActive) {
+                                runCatching {
+                                    am.isMicrophoneMute = false
+                                    if (am.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                                        am.mode = AudioManager.MODE_IN_COMMUNICATION
+                                    }
+                                    if (!hasCallAudioFocus) {
+                                        requestCallAudioFocus(am)
+                                    }
+                                    applySpeakerRouting(am, lastSpeakerOn)
+                                }
                             }
-                        }
-                    }, 240L)
+                        }, 300L)
+                    }
                 } else {
                     clearSpeakerRouting(am)
                     am.mode = AudioManager.MODE_NORMAL
@@ -709,8 +719,10 @@ class WebAppBridge(
         mainHandler.post {
             val am = audioManager ?: return@post
             try {
-                if (isCallAudioActive) {
+                if (isCallAudioActive && am.mode != AudioManager.MODE_IN_COMMUNICATION) {
                     am.mode = AudioManager.MODE_IN_COMMUNICATION
+                }
+                if (isCallAudioActive && !hasCallAudioFocus) {
                     requestCallAudioFocus(am)
                 }
                 applySpeakerRouting(am, speakerOn)
@@ -836,6 +848,7 @@ class WebAppBridge(
             @Suppress("DEPRECATION")
             am.requestAudioFocus(null, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
         }
+        hasCallAudioFocus = true
     }
 
     private fun abandonCallAudioFocus(am: AudioManager) {
@@ -845,6 +858,7 @@ class WebAppBridge(
             @Suppress("DEPRECATION")
             am.abandonAudioFocus(null)
         }
+        hasCallAudioFocus = false
     }
 
     private fun applySpeakerRouting(am: AudioManager, speakerOn: Boolean) {
@@ -861,6 +875,7 @@ class WebAppBridge(
                 } ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
             }
             if (device != null) {
+                if (am.communicationDevice?.id == device.id) return
                 val routed = runCatching { am.setCommunicationDevice(device) }.getOrDefault(false)
                 if (!routed) {
                     @Suppress("DEPRECATION")

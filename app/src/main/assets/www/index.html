@@ -9638,7 +9638,7 @@
             if (orderSearchPrefetchState.inFlight) return orderSearchPrefetchState.inFlight;
             const task = (async () => {
                 let driversError = null;
-                const driversPromise = raceServerFirestoreQuery(
+                let driversList = await raceServerFirestoreQuery(
                     () => runFirestoreQueryViaRest('drivers', 'isOnline', 'EQUAL', encodeFirestoreRestValue(true), 100, timeoutMs, LIGHT_SEARCH_DRIVER_FIELDS),
                     () => db ? getPublicCol('drivers').where('isOnline', '==', true).limit(100).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
                     timeoutMs
@@ -9648,10 +9648,27 @@
                     return [];
                 });
 
-                const [driversList, activeOrdersList] = await Promise.all([
-                    driversPromise,
-                    fetchActiveBusyOrdersSafe(timeoutMs)
-                ]);
+                // Fallback: jika kolom Postgres is_online tidak sinkron dengan data JSONB (isOnline/is_online)
+                if (!driversError && Array.isArray(driversList) && driversList.length === 0) {
+                    try {
+                        const allDrivers = await raceServerFirestoreQuery(
+                            () => runFirestoreQueryViaRest('drivers', null, null, undefined, 150, timeoutMs, LIGHT_SEARCH_DRIVER_FIELDS),
+                            () => db ? getPublicCol('drivers').limit(150).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
+                            timeoutMs
+                        );
+                        if (Array.isArray(allDrivers) && allDrivers.length > 0) {
+                            const onlineFallback = allDrivers.filter((d) => d && (d.isOnline === true || d.is_online === true || String(d.status || '').trim().toLowerCase() === 'online'));
+                            if (onlineFallback.length > 0) {
+                                console.warn('[DriverSearch] Fallback menemukan driver online di JSONB data:', onlineFallback.length);
+                                driversList = onlineFallback;
+                            }
+                        }
+                    } catch (fbErr) {
+                        console.warn('[DriverSearch] Fallback scan gagal:', fbErr?.message || fbErr);
+                    }
+                }
+
+                const activeOrdersList = await fetchActiveBusyOrdersSafe(timeoutMs);
 
                 const result = {
                     fetchedAt: Date.now(),
@@ -9677,6 +9694,20 @@
         function prefetchOrderSearchContext() {
             ensureFirebaseAuth().catch(() => {});
             fetchOrderSearchContext(5000).catch(() => {});
+        }
+
+        function formatDriverFilterReason(stats) {
+            if (!stats || !stats.total) return '';
+            const parts = [];
+            if (stats.wrongServer) parts.push(`beda server: ${stats.wrongServer}`);
+            if (stats.wrongVehicle) parts.push(`beda armada: ${stats.wrongVehicle}`);
+            if (stats.lowBalance) parts.push(`saldo < Rp 1.500: ${stats.lowBalance}`);
+            if (stats.busy) parts.push(`sedang sibuk: ${stats.busy}`);
+            if (stats.notActivated) parts.push(`belum aktif admin: ${stats.notActivated}`);
+            if (stats.noPhoto) parts.push(`belum ada foto formal: ${stats.noPhoto}`);
+            if (stats.suspended) parts.push(`suspend/hapus: ${stats.suspended}`);
+            if (stats.offline) parts.push(`offline: ${stats.offline}`);
+            return parts.length ? parts.join(', ') : '';
         }
 
         function findAvailableDriversFromContext(driversList, activeOrdersList, paxLat, paxLng, vehicleNeeded, paxServer) {
@@ -9708,7 +9739,7 @@
                     toUtcEpochMs(d.updatedAt),
                     toUtcEpochMs(d.updated_at)
                 );
-                // Toleransi 3 menit (UTC epoch ms) hanya bila timestamp lastSeen valid & tidak di masa depan jauh
+                // Jangan buang driver online hanya karena background Android Doze menjeda heartbeat JS; cukup catat & prioritaskan yang paling baru
                 const isStale = lastSeenUtcMs > 0 && (nowUtcMs - lastSeenUtcMs) > DRIVER_LAST_SEEN_TOLERANCE_MS;
                 if (isAccountSuspendedData(d) || d.deletedByAdmin || String(d.status || '').trim().toLowerCase() === 'deleted') { filterStats.suspended++; return; }
                 if (!isOnlineFlag) { filterStats.offline++; return; }
@@ -9718,19 +9749,21 @@
                 if (Number(d.balance || 0) < 1500) { filterStats.lowBalance++; return; }
                 if (normDrvVehicle !== normVehicleNeeded) { filterStats.wrongVehicle++; return; }
                 if (normDrvServer !== normPaxServer) { filterStats.wrongServer++; return; }
-                if (isStale) { filterStats.stale++; return; }
+                if (isStale) filterStats.stale++;
                 const drvLat = Number(d.lat);
                 const drvLng = Number(d.lng);
                 const hasValidCoords = Number.isFinite(drvLat) && Number.isFinite(drvLng) && Math.abs(drvLat) > 0.0001 && Math.abs(drvLng) > 0.0001;
                 const distKm = hasValidCoords ? calculateDistance(paxLat, paxLng, drvLat, drvLng) : 999999;
-                availableDrivers.push({ ...d, id: drvId, hasValidCoords, distance: distKm });
+                availableDrivers.push({ ...d, id: drvId, hasValidCoords, distance: distKm, isStale, lastSeenUtcMs });
             });
+            window.__lastDriverSearchStats = { paxServer: normPaxServer, vehicleNeeded: normVehicleNeeded, ...filterStats, matched: availableDrivers.length };
             if (filterStats.total > 0 && availableDrivers.length === 0) {
-                console.warn('[DriverSearch] Driver online ditemukan tetapi tersaring:', { paxServer: normPaxServer, vehicleNeeded: normVehicleNeeded, ...filterStats });
+                console.warn('[DriverSearch] Driver online ditemukan tetapi tersaring:', window.__lastDriverSearchStats);
             }
             availableDrivers.sort((a, b) => {
+                if (a.isStale !== b.isStale) return a.isStale ? 1 : -1;
                 if (Math.abs(a.distance - b.distance) > 0.0001) return a.distance - b.distance;
-                return (Math.max(toUtcEpochMs(b.locUpdatedAt), toUtcEpochMs(b.lastSeen), toUtcEpochMs(b.last_seen)) - Math.max(toUtcEpochMs(a.locUpdatedAt), toUtcEpochMs(a.lastSeen), toUtcEpochMs(a.last_seen)));
+                return (b.lastSeenUtcMs - a.lastSeenUtcMs);
             });
             return availableDrivers;
         }
@@ -9922,6 +9955,10 @@
                         if (activeDriversErr) {
                             console.error('[DriverSearch] Gagal memuat daftar driver:', activeDriversErr);
                             return showDialog('Gagal Memuat Driver', `Terjadi kendala saat mengambil data driver dari server (${activeDriversErr.message || activeDriversErr.httpStatus || 'timeout/permission'}). Periksa koneksi internet Anda lalu coba lagi.`, 'error');
+                        }
+                        const reasonDetail = formatDriverFilterReason(window.__lastDriverSearchStats);
+                        if (reasonDetail) {
+                            return showDialog('Driver Belum Cocok', `Ditemukan ${window.__lastDriverSearchStats.total} driver online di database, tetapi belum memenuhi syarat order (${reasonDetail}).`, 'info');
                         }
                         return showDialog('Driver Tidak Tersedia', `Maaf, belum ada mitra driver ${vehicleNeeded} yang bebas & aktif di Server ${paxServer} saat ini.`, 'error');
                     }
@@ -14967,12 +15004,13 @@
                 }
                 const audioIdx = lines.findIndex(l => l.startsWith('m=audio '));
                 if (audioIdx !== -1) {
+                    // Jangan batasi b=AS terlalu kecil (mis. 20 kbps) karena header IP+UDP+RTP+SRTP sendiri ~20 kbps dan akan membisukan Opus
                     const bwIdx = lines.findIndex((l, idx) => idx > audioIdx && idx < audioIdx + 8 && l.startsWith('b=AS:'));
                     if (bwIdx !== -1) {
-                        lines[bwIdx] = 'b=AS:20';
-                    } else {
-                        const cIdx = lines.findIndex((l, idx) => idx > audioIdx && idx < audioIdx + 6 && l.startsWith('c='));
-                        lines.splice((cIdx !== -1 ? cIdx : audioIdx) + 1, 0, 'b=AS:20');
+                        const curBw = parseInt(lines[bwIdx].slice(5), 10);
+                        if (Number.isFinite(curBw) && curBw < 64) {
+                            lines.splice(bwIdx, 1);
+                        }
                     }
                 }
                 return lines.join('\r\n');
@@ -15049,11 +15087,82 @@
             return ice === 'connected' || ice === 'completed' || conn === 'connected';
         }
 
-        function setRemoteVoiceConnectedUi() {
-            if (hasNativeAndroidBridge() && typeof window.AndroidBridge.setCallAudioMode === 'function') {
-                window.AndroidBridge.setCallAudioMode(true, isSpeakerLoud);
+        let callStatsMonitorTimer = null;
+        let webAudioFallbackSource = null;
+
+        function stopCallStatsMonitor() {
+            if (callStatsMonitorTimer) {
+                clearInterval(callStatsMonitorTimer);
+                callStatsMonitorTimer = null;
             }
+            if (webAudioFallbackSource) {
+                try { webAudioFallbackSource.disconnect(); } catch (_) {}
+                webAudioFallbackSource = null;
+            }
+        }
+
+        function attachWebAudioPlaybackFallback(stream) {
+            if (!stream || webAudioFallbackSource) return;
+            try {
+                if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                if (audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') {
+                    audioCtx.resume().catch(() => {});
+                }
+                webAudioFallbackSource = audioCtx.createMediaStreamSource(stream);
+                webAudioFallbackSource.connect(audioCtx.destination);
+                console.warn('[WebRTC Audio] WebAudio fallback diaktifkan untuk output suara');
+            } catch (e) {
+                console.warn('[WebRTC Audio] WebAudio fallback gagal:', e?.message || e);
+            }
+        }
+
+        function startCallStatsMonitor(pc) {
+            stopCallStatsMonitor();
+            if (!pc || typeof pc.getStats !== 'function') return;
+            callStatsMonitorTimer = setInterval(async () => {
+                if (!peerConnection || peerConnection !== pc || pc.signalingState === 'closed') {
+                    stopCallStatsMonitor();
+                    return;
+                }
+                try {
+                    // Pastikan track lokal & remote audio selalu enabled (sesuai status mute)
+                    if (localAudioStream) {
+                        localAudioStream.getAudioTracks().forEach((t) => {
+                            if (t.enabled !== !isMicMuted) t.enabled = !isMicMuted;
+                        });
+                    }
+                    const stats = await pc.getStats();
+                    let txBytes = 0;
+                    let rxBytes = 0;
+                    stats.forEach((rep) => {
+                        if (rep.type === 'outbound-rtp' && (rep.kind === 'audio' || rep.mediaType === 'audio')) {
+                            txBytes += Number(rep.bytesSent || 0);
+                        } else if (rep.type === 'inbound-rtp' && (rep.kind === 'audio' || rep.mediaType === 'audio')) {
+                            rxBytes += Number(rep.bytesReceived || 0);
+                        }
+                    });
+                    const dbgEl = document.getElementById('call-debug-state');
+                    if (dbgEl) {
+                        dbgEl.innerText = `ICE: ${pc.iceConnectionState || 'new'} • TX: ${Math.round(txBytes / 1024)}KB • RX: ${Math.round(rxBytes / 1024)}KB`;
+                    }
+                    const remoteAudioEl = getRemoteVoiceAudioEl();
+                    if (remoteAudioEl && remoteAudioEl.srcObject) {
+                        if (remoteAudioEl.paused) {
+                            remoteAudioEl.muted = false;
+                            remoteAudioEl.volume = 1.0;
+                            remoteAudioEl.play().catch(() => {
+                                if (rxBytes > 0) attachWebAudioPlaybackFallback(remoteAudioEl.srcObject);
+                            });
+                        }
+                    }
+                } catch (_) {}
+            }, 2000);
+        }
+
+        function setRemoteVoiceConnectedUi() {
+            // Jangan panggil setCallAudioMode(true) berulang karena bisa mereset AudioTrack Chromium di Android 12+
             ensureRemoteAudioPlaying();
+            if (peerConnection) startCallStatsMonitor(peerConnection);
             const stEl = document.getElementById('call-status-label');
             const hintEl = document.getElementById('call-audio-hint');
             const ctrlEl = document.getElementById('in-call-controls');
@@ -15066,7 +15175,6 @@
         function ensureRemoteAudioPlaying() {
             const remoteAudioEl = getRemoteVoiceAudioEl();
             if (!remoteAudioEl || !remoteAudioEl.srcObject) return;
-            void unlockWebAudio();
             remoteAudioEl.setAttribute('autoplay', '');
             remoteAudioEl.setAttribute('playsinline', '');
             remoteAudioEl.muted = false;
@@ -15077,6 +15185,7 @@
                     console.warn('[VoiceCall Audio] play() blocked/failed:', playErr?.name || '', playErr?.message || playErr);
                     const hintEl = document.getElementById('call-audio-hint');
                     if (hintEl && peerConnection) hintEl.innerText = 'Ketuk layar untuk mengaktifkan suara panggilan';
+                    attachWebAudioPlaybackFallback(remoteAudioEl.srcObject);
                     bindAudioGestureUnlockOnce();
                 });
             }
@@ -15091,9 +15200,6 @@
                 }
             } else if (!remoteAudioEl.srcObject && remoteAudioStream) {
                 remoteAudioEl.srcObject = remoteAudioStream;
-            }
-            if (hasNativeAndroidBridge() && typeof window.AndroidBridge.setCallAudioMode === 'function') {
-                window.AndroidBridge.setCallAudioMode(true, isSpeakerLoud);
             }
             ensureRemoteAudioPlaying();
             if (audioPlaybackRetryTimer) { clearInterval(audioPlaybackRetryTimer); audioPlaybackRetryTimer = null; }
@@ -15234,6 +15340,7 @@
 
         function cleanupWebRTC() {
             stopCallDurationTimer();
+            stopCallStatsMonitor();
             clearIceCheckingWatchdog();
             if (iceReconnectTimer) { clearTimeout(iceReconnectTimer); iceReconnectTimer = null; }
             if (callIceFlushTimer) { clearTimeout(callIceFlushTimer); callIceFlushTimer = null; }
@@ -15378,7 +15485,7 @@
             updateVoiceCallDebugUi(pc);
             pc.ontrack = (event) => {
                 if (event.receiver && 'playoutDelayHint' in event.receiver) {
-                    try { event.receiver.playoutDelayHint = 0.12; } catch (_) {}
+                    try { event.receiver.playoutDelayHint = 0.2; } catch (_) {}
                 }
                 let targetStream = remoteAudioStream;
                 if (event.streams && event.streams[0]) {
@@ -15388,6 +15495,7 @@
                     remoteAudioStream.addTrack(event.track);
                 }
                 if (event.track) {
+                    if (event.track.kind === 'audio') event.track.enabled = true;
                     event.track.onunmute = () => {
                         attachAndPlayRemoteAudio(targetStream, false);
                     };
@@ -18307,20 +18415,43 @@
             }
         };
 
+        const OFFICIAL_APP_DOWNLOAD_URL = 'https://www.gagehsurian.my.id/';
+
+        function showWebAppNotInstalledPrompt(menuId) {
+            const cleanId = String(menuId || '').trim();
+            const deepLinkUrl = cleanId ? `gagehsurian://food/${encodeURIComponent(cleanId)}` : 'gagehsurian://open';
+            const existing = document.getElementById('gageh-install-prompt-overlay');
+            if (existing) existing.remove();
+            const overlay = document.createElement('div');
+            overlay.id = 'gageh-install-prompt-overlay';
+            overlay.className = 'fixed inset-0 z-[120] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-5';
+            overlay.innerHTML = `
+                <div class="w-full max-w-sm rounded-3xl bg-white p-6 text-center shadow-2xl border border-slate-100">
+                    <div class="w-16 h-16 mx-auto mb-4 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center text-3xl">
+                        <i class="fas fa-mobile-screen-button"></i>
+                    </div>
+                    <h3 class="text-lg font-extrabold text-slate-900 mb-2">Gageh Surian</h3>
+                    <p class="text-sm text-slate-600 leading-relaxed mb-5">Anda belum menginstall aplikasi Gageh Surian. Gunakan tombol di bawah untuk download dan Install.</p>
+                    <a href="${OFFICIAL_APP_DOWNLOAD_URL}" target="_blank" rel="noopener noreferrer" class="w-full py-3.5 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-lg mb-2.5">
+                        <i class="fas fa-download"></i>
+                        <span>Download & Install Aplikasi</span>
+                    </a>
+                    <a href="${deepLinkUrl}" class="w-full py-3 px-4 rounded-2xl bg-orange-50 hover:bg-orange-100 text-orange-700 border border-orange-200 font-bold text-xs flex items-center justify-center gap-2 mb-2">
+                        <i class="fas fa-arrow-up-right-from-square"></i>
+                        <span>Buka di Aplikasi Gageh Surian</span>
+                    </a>
+                    <button type="button" onclick="document.getElementById('gageh-install-prompt-overlay')?.remove()" class="w-full py-2 text-xs font-semibold text-slate-500 hover:text-slate-700">Lihat Rincian Menu di Browser</button>
+                </div>
+            `;
+            document.body.appendChild(overlay);
+        }
+
         window.tryDispatchPendingFoodMenuDeepLink = async () => {
             const pendingId = getPendingFoodMenuDeepLink();
             if (!pendingId) return;
-            if (!appState.userData) {
-                if (!hasNotifiedPendingDeepLinkLogin) {
-                    hasNotifiedPendingDeepLinkLogin = true;
-                    showDialog('Buka Menu Makanan', 'Silakan masuk sebagai Penumpang terlebih dahulu untuk membuka menu yang dibagikan.', 'info');
-                }
-                return;
-            }
             setPendingFoodMenuDeepLink('');
-            if (appState.role !== 'passenger') {
-                showDialog('Info Tautan Menu', 'Link menu makanan hanya bisa dipesan melalui akun Penumpang.', 'info');
-                return;
+            if (!hasNativeAndroidBridge()) {
+                showWebAppNotInstalledPrompt(pendingId);
             }
             await window.openSharedFoodMenuById(pendingId);
         };
@@ -18635,6 +18766,10 @@
 
         window.addFoodDetailToCart = () => {
             if (!activeFoodDetailItem) return;
+            if (!appState.userData || appState.role !== 'passenger') {
+                closeModal('modal-food-item-detail');
+                return showDialog('Masuk Sebagai Penumpang', 'Untuk memesan menu ini, silakan masuk atau daftar sebagai Penumpang terlebih dahulu.', 'info');
+            }
             if (!isFoodFeatureCurrentlyOnline()) {
                 return showDialog('Food Offline', FOOD_OFFLINE_MESSAGE, 'info');
             }
@@ -18905,6 +19040,10 @@
                         if (liveCtx?.driversError) {
                             console.error('[DriverSearch/Food] Gagal memuat daftar driver:', liveCtx.driversError);
                             return showDialog('Gagal Memuat Driver', `Terjadi kendala saat mengambil data driver dari server (${liveCtx.driversError.message || liveCtx.driversError.httpStatus || 'timeout/permission'}). Periksa koneksi internet Anda lalu coba lagi.`, 'error');
+                        }
+                        const reasonDetail = formatDriverFilterReason(window.__lastDriverSearchStats);
+                        if (reasonDetail) {
+                            return showDialog('Driver Belum Cocok', `Ditemukan ${window.__lastDriverSearchStats.total} driver online di database, tetapi belum memenuhi syarat order (${reasonDetail}).`, 'info');
                         }
                         return showDialog('Driver Tidak Tersedia', `Maaf, belum ada driver motor yang bebas & aktif di Server ${paxServer} saat ini.`, 'error');
                     }
