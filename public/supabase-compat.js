@@ -939,10 +939,13 @@
       d.trxId = d.trxId || row.id;
       if (row.service_type && !d.serviceType) d.serviceType = row.service_type;
       if (row.status !== undefined) d.status = row.status;
-      if (row.passenger_id) { d.passengerId = row.passenger_id; d.paxId = d.paxId || row.passenger_id; }
-      if (row.driver_id !== undefined && row.driver_id !== null) d.driverId = row.driver_id;
-      if (row.merchant_id !== undefined && row.merchant_id !== null) d.merchantId = row.merchant_id;
-      if (row.target_driver_id !== undefined && row.target_driver_id !== null) d.targetDriverId = row.target_driver_id;
+      if (row.passenger_id) { d.passengerId = d.passengerId || row.passenger_id; d.paxId = d.paxId || row.passenger_id; }
+      else if (d.passenger_id && !d.paxId) { d.paxId = d.passenger_id; d.passengerId = d.passengerId || d.passenger_id; }
+      if (row.driver_id !== undefined && row.driver_id !== null && String(row.driver_id).trim() !== '') d.driverId = row.driver_id;
+      else if (!d.driverId && d.driver_id && String(d.driver_id).trim() !== '') d.driverId = d.driver_id;
+      if (row.merchant_id !== undefined && row.merchant_id !== null && String(row.merchant_id).trim() !== '') d.merchantId = row.merchant_id;
+      else if (!d.merchantId && d.merchant_id && String(d.merchant_id).trim() !== '') d.merchantId = d.merchant_id;
+      if (row.target_driver_id !== undefined && row.target_driver_id !== null && String(row.target_driver_id).trim() !== '') d.targetDriverId = row.target_driver_id;
       if (row.total_price !== undefined && d.totalPrice === undefined) d.totalPrice = Number(row.total_price) || 0;
       if (row.buyer_payment_proof_path && !d.buyerPaymentProofUrl) d.buyerPaymentProofUrl = row.buyer_payment_proof_path;
       if (row.admin_to_merchant_proof_path && !d.adminToMerchantProofUrl) {
@@ -1391,24 +1394,41 @@
     if (!KNOWN_TABLES.has(table)) return { id, data: patchData };
     const targetId = (table === 'order_messages' && parentId && !String(id).includes('__')) ? `${parentId}__${id}` : String(id);
     const isAccountTable = table === 'drivers' || table === 'merchants' || table === 'passengers';
+    const isOrderTable = table === 'orders';
     const hasAccountIdentity = (obj) => {
       if (!obj || typeof obj !== 'object') return false;
       if (table === 'merchants') return Boolean(String(obj.storeName || obj.merchantName || obj.name || '').trim());
       return Boolean(String(obj.name || obj.fullName || obj.driverName || '').trim());
     };
+    const hasOrderCore = (obj) => {
+      if (!obj || typeof obj !== 'object') return false;
+      const hasPax = Boolean(String(obj.paxId || obj.passengerId || obj.passenger_id || '').trim());
+      const hasSvc = Boolean(String(obj.serviceType || obj.service_type || obj.service || '').trim());
+      const hasLocOrPrice = Boolean(
+        String(obj.pickup || obj.destination || '').trim() ||
+        Number(obj.fare || obj.totalPrice || obj.foodSubtotal || 0) > 0 ||
+        (Array.isArray(obj.foodItems) && obj.foodItems.length > 0)
+      );
+      return hasPax && hasSvc && hasLocOrPrice;
+    };
+    // Cegah overwrite destruktif pada baris order oleh patch parsial (mis. update FCM token dengan merge=false)
+    const effectiveMerge = (isOrderTable && !merge && !hasOrderCore(patchData)) ? true : Boolean(merge);
+    if (isOrderTable && !merge && effectiveMerge) {
+      console.warn('[SupabaseCompat forced merge=true for partial order write]', targetId, Object.keys(patchData || {}));
+    }
     let existing = null;
-    if (merge) {
+    if (effectiveMerge) {
       try {
         existing = await getDocRaw(table, targetId, parentId);
-        if (!existing && isAccountTable && !hasAccountIdentity(patchData)) {
-          // Retry sekali untuk mencegah race tepat setelah registrasi / replika belum konsisten
+        if (!existing && ((isAccountTable && !hasAccountIdentity(patchData)) || (isOrderTable && !hasOrderCore(patchData)))) {
+          // Retry sekali untuk mencegah race tepat setelah registrasi / buat order
           await new Promise(r => setTimeout(r, 220));
           existing = await getDocRaw(table, targetId, parentId);
         }
       } catch (readErr) {
-        // Jangan menimpa is_online/status/name dengan default kosong saat pembacaan existing gagal sementara
+        // Jangan menimpa is_online/status/name/driver_id dengan default kosong saat pembacaan existing gagal sementara
         console.warn('[SupabaseCompat merge read failed]', table, targetId, readErr?.httpStatus || '', readErr?.message || readErr);
-        if (isAccountTable) {
+        if (isAccountTable || isOrderTable) {
           throw readErr;
         }
       }
@@ -1417,7 +1437,7 @@
 
     // PENTING: jika baris akun belum terbaca saat merge update parsial, JANGAN jalankan POST upsert
     // yang akan menimpa name/vehicle/plat/wa/status menjadi kosong/pending di Postgres.
-    if (merge && !existing && isAccountTable && !hasAccountIdentity(scrubbedPatch)) {
+    if (effectiveMerge && !existing && isAccountTable && !hasAccountIdentity(scrubbedPatch)) {
       const sparseCols = {};
       if (scrubbedPatch && typeof scrubbedPatch === 'object') {
         if (scrubbedPatch.isOnline !== undefined || scrubbedPatch.is_online !== undefined) {
@@ -1447,9 +1467,70 @@
       return scrubbedPatch || {};
     }
 
-    const merged = mergeDocData(existing ? stripRawKeys(existing) : null, scrubbedPatch, merge);
+    // PENTING: jika baris order belum terbaca saat update parsial, JANGAN jalankan POST upsert
+    // yang akan menghapus driver_id, passenger_id, status, service_type, total_price, dan data JSONB.
+    if (effectiveMerge && !existing && isOrderTable && !hasOrderCore(scrubbedPatch)) {
+      const sparseOrderCols = {};
+      if (scrubbedPatch && typeof scrubbedPatch === 'object') {
+        if (scrubbedPatch.status) sparseOrderCols.status = String(scrubbedPatch.status);
+        if (scrubbedPatch.driverId !== undefined) sparseOrderCols.driver_id = scrubbedPatch.driverId || null;
+        if (scrubbedPatch.targetDriverId !== undefined) sparseOrderCols.target_driver_id = scrubbedPatch.targetDriverId || null;
+        if (scrubbedPatch.merchantId !== undefined && scrubbedPatch.merchantId) sparseOrderCols.merchant_id = scrubbedPatch.merchantId;
+        if (scrubbedPatch.paxId || scrubbedPatch.passengerId) sparseOrderCols.passenger_id = scrubbedPatch.paxId || scrubbedPatch.passengerId;
+        sparseOrderCols.updated_at = new Date().toISOString();
+      }
+      if (Object.keys(sparseOrderCols).length > 1) {
+        try {
+          await restFetch(`${table}?id=eq.${encodeURIComponent(targetId)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'Prefer': 'return=minimal',
+            },
+            body: JSON.stringify(sparseOrderCols),
+          }, 10000);
+        } catch (sparseOrdErr) {
+          console.warn('[SupabaseCompat sparse order patch failed]', table, targetId, sparseOrdErr?.httpStatus || '', sparseOrdErr?.message || sparseOrdErr);
+        }
+      }
+      console.warn('[SupabaseCompat skipped destructive upsert for partial order patch]', targetId, Object.keys(scrubbedPatch || {}));
+      return scrubbedPatch || {};
+    }
+
+    const merged = mergeDocData(existing ? stripRawKeys(existing) : null, scrubbedPatch, effectiveMerge);
+    // Lindungi field inti order agar patch parsial (seperti FCM token / GPS / foodStatus) tidak pernah menghapus driverId/status/paxId
+    if (effectiveMerge && existing && isOrderTable) {
+      const orderPreserveKeys = [
+        'trxId', 'serviceType', 'paxId', 'passengerId', 'paxName', 'paxPhone',
+        'pickup', 'destination', 'fare', 'totalPrice', 'merchantId', 'merchantName',
+        'server', 'server_id', 'createdAt', 'isFoodOrder', 'foodItems',
+        'foodSubtotal', 'shippingFee', 'appFee', 'status'
+      ];
+      for (const k of orderPreserveKeys) {
+        const prevVal = existing[k];
+        const nextVal = merged[k];
+        const hasPrev = prevVal !== undefined && prevVal !== null && String(prevVal).trim() !== '';
+        const hasNext = nextVal !== undefined && nextVal !== null && String(nextVal).trim() !== '';
+        if (hasPrev && !hasNext) {
+          merged[k] = prevVal;
+        }
+      }
+      const explicitDriverClear = scrubbedPatch && Object.prototype.hasOwnProperty.call(scrubbedPatch, 'driverId') && scrubbedPatch.driverId === null;
+      if (existing.driverId && !merged.driverId && !explicitDriverClear) {
+        merged.driverId = existing.driverId;
+      }
+      if (existing.driverName && !merged.driverName && !explicitDriverClear) {
+        merged.driverName = existing.driverName;
+      }
+      if (existing.driverPlat && !merged.driverPlat && !explicitDriverClear) {
+        merged.driverPlat = existing.driverPlat;
+      }
+      if (existing.status && !Object.prototype.hasOwnProperty.call(scrubbedPatch || {}, 'status')) {
+        merged.status = existing.status;
+      }
+    }
     // Lindungi field identitas akun agar patch parsial/kosong tidak menghapus nilai lama yang valid
-    if (merge && existing && isAccountTable) {
+    if (effectiveMerge && existing && isAccountTable) {
       const preserveKeys = table === 'drivers'
         ? ['name', 'fullName', 'driverName', 'wa', 'phone', 'plat', 'vehicle', 'email', 'formalPhoto', 'photoUrl', 'photo']
         : (table === 'merchants'
@@ -1526,6 +1607,7 @@
   let realtimeBackoff = 1000;
   let realtimeConnected = false;
   let lastRealtimePongAt = 0;
+  let lastRealtimeEventAt = 0;
   let realtimeConnectStartedAt = 0;
   const tableSubscribers = new Map(); // table -> Set<fn(eventType, newRow, oldRow)>
   const joinedTopics = new Set();
@@ -1544,6 +1626,7 @@
   function isRealtimeHealthy() {
     if (!realtimeConnected || !realtimeSocket || realtimeSocket.readyState !== 1) return false;
     if (lastRealtimePongAt > 0 && (Date.now() - lastRealtimePongAt) > 35000) return false;
+    if (tableSubscribers.size > 0 && ackedTopics.size === 0) return false;
     return true;
   }
 
@@ -1690,6 +1773,7 @@
             return;
           }
           if (msg.event === 'postgres_changes' && msg.payload?.data) {
+            lastRealtimeEventAt = Date.now();
             const d = msg.payload.data;
             const table = d.table || String(msg.topic || '').replace('realtime:public:', '');
             const subs = tableSubscribers.get(table);

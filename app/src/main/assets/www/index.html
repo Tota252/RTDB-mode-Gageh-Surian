@@ -3581,7 +3581,7 @@
                             appState.activeOrderData.paxFcmToken = freshToken;
                         }
                         if (freshToken !== cachedToken && order.trxId) {
-                            writeOrderDocFast(order.trxId, { paxFcmToken: freshToken }, false, 3000).catch(() => {});
+                            writeOrderDocFast(order.trxId, { paxFcmToken: freshToken }, true, 3000).catch(() => {});
                         }
                         return freshToken;
                     }
@@ -3628,7 +3628,7 @@
                         appState.activeOrderData.driverFcmToken = freshToken;
                     }
                     if (freshToken !== cachedToken && order.trxId) {
-                        writeOrderDocFast(order.trxId, { driverFcmToken: freshToken }, false, 3000).catch(() => {});
+                        writeOrderDocFast(order.trxId, { driverFcmToken: freshToken }, true, 3000).catch(() => {});
                     }
                     return freshToken;
                 }
@@ -10410,9 +10410,23 @@
                     return;
                 }
                 const orderData = snap.data() || {};
-                const order = { ...orderData, trxId: orderData.trxId || snap.id || watchedOrderId };
-                if (!recordAndCheckOrderFreshness(order)) return;
                 const prevData = appState.activeOrderData;
+                const order = { ...orderData, trxId: orderData.trxId || snap.id || watchedOrderId };
+                // Lindungi data driver jika snapshot sementara belum lengkap / terpotong
+                if (prevData && prevData.trxId === order.trxId) {
+                    const rawSt = normalizeOrderStatus(order.status);
+                    const prevSt = normalizeOrderStatus(prevData.status);
+                    if (!order.driverId && prevData.driverId && (rawSt === 'accepted' || rawSt === 'arrived' || rawSt === 'pending' || (!rawSt && ['accepted', 'arrived'].includes(prevSt)))) {
+                        order.driverId = prevData.driverId;
+                        if (!order.driverName && prevData.driverName) order.driverName = prevData.driverName;
+                        if (!order.driverPlat && prevData.driverPlat) order.driverPlat = prevData.driverPlat;
+                        if (!order.driverPhoto && prevData.driverPhoto) order.driverPhoto = prevData.driverPhoto;
+                        if (rawSt === 'pending' || !rawSt) order.status = prevData.status;
+                    }
+                    if (!order.paxId && prevData.paxId) order.paxId = prevData.paxId;
+                    if (!order.serviceType && prevData.serviceType) order.serviceType = prevData.serviceType;
+                }
+                if (!recordAndCheckOrderFreshness(order)) return;
                 const prevStatus = prevData?.status;
                 const roundTag = order.offerRound ? `-r${order.offerRound}` : '';
                 const isFood = isFoodOrderService(order);
@@ -12323,7 +12337,11 @@
 
                 targetedDocs.forEach((order) => {
                     clearOrderSuppressionIfReactivated(order);
-                    if (appState.activeOrderId === order.trxId && order.status === 'searching' && !order.driverId && order.targetDriverId === driverId) {
+                    const inRecentAccept = appState.activeOrderId === order.trxId && (
+                        isAcceptingIncomingOrder ||
+                        (window.__recentAcceptedOrderId === order.trxId && (Date.now() - Number(window.__recentAcceptedOrderAt || 0)) < 18000)
+                    );
+                    if (!inRecentAccept && appState.activeOrderId === order.trxId && order.status === 'searching' && !order.driverId && order.targetDriverId === driverId) {
                         appState.activeOrderId = null;
                         appState.activeOrderData = null;
                         appState.userData.isBusy = false;
@@ -12373,7 +12391,7 @@
                 const emptyCacheOnly = assignedFromCache && assignedDocs.size === 0 && !sawActiveOrderEnded;
                 const recentlyAcceptedGuard = Boolean(
                     appState.activeOrderId &&
-                    (isAcceptingIncomingOrder || (window.__recentAcceptedOrderId === appState.activeOrderId && (Date.now() - Number(window.__recentAcceptedOrderAt || 0)) < 10000))
+                    (isAcceptingIncomingOrder || (window.__recentAcceptedOrderId === appState.activeOrderId && (Date.now() - Number(window.__recentAcceptedOrderAt || 0)) < 18000))
                 );
                 if (assignedLoaded && !activeOrderStillValid && !emptyCacheOnly && !recentlyAcceptedGuard) {
                     const candidateOrderId = String(appState.activeOrderId || '').trim();
@@ -12391,7 +12409,7 @@
                                 updateActiveDrawerUI(srvOrd);
                                 startGlobalActiveChatNotificationListener(candidateOrderId);
                                 listenIncomingCalls(candidateOrderId);
-                            } else if (srvOrd === null || isTerminalOrderStatus(srvSt) || isTerminalOrderStatus(srvFs) || (srvOrd.driverId && srvOrd.driverId !== driverId) || srvSt === 'searching') {
+                            } else if (srvOrd === null || isTerminalOrderStatus(srvSt) || isTerminalOrderStatus(srvFs) || (srvOrd.driverId && srvOrd.driverId !== driverId) || (srvSt === 'searching' && !srvOrd.driverId)) {
                                 if (appState.userData.isBusy || appState.userData.activeOrderId) {
                                     appState.userData.isBusy = false;
                                     appState.userData.activeOrderId = null;
@@ -12747,8 +12765,53 @@
                 closeModal('modal-incoming-order');
                 return showDialog('Masih Ada Transaksi Aktif', 'Anda sedang menjalankan orderan aktif. Selesaikan terlebih dahulu sebelum menerima orderan baru.', 'error');
             }
+            const drvLatInit = Number(appState.location.lat) || order.paxLat || -1.1167;
+            const drvLngInit = Number(appState.location.lng) || order.paxLng || 100.7833;
+            const resolvedFormalPhotoInit = resolveDriverFormalPhotoSrc(appState.userData);
+            const drvFormalPhotoInit = isSafeImageSrc(resolvedFormalPhotoInit)
+                ? resolvedFormalPhotoInit
+                : (isSafeImageSrc(appState.userData?.photoUrl) ? appState.userData.photoUrl : '');
+            const drvFcmTokenInit = getNativeFcmToken();
+            const isFoodInit = typeof isFoodOrderService === 'function' && isFoodOrderService(order);
+            const acceptStartMs = Date.now();
+            const optimisticAcceptedOrder = {
+                ...order,
+                status: 'accepted',
+                driverId: appState.userData.id,
+                driverName: appState.userData.name || 'Mitra Driver',
+                driverPlat: appState.userData.plat || '-',
+                ...(drvFormalPhotoInit ? { driverPhoto: drvFormalPhotoInit } : {}),
+                driverLat: drvLatInit,
+                driverLng: drvLngInit,
+                driverLocUpdatedAt: acceptStartMs,
+                ...(isFoodInit ? {
+                    foodDriverFoundAt: acceptStartMs,
+                    foodPaymentDeadlineAt: Number(order.foodPaymentDeadlineAt || 0) > 0 ? Number(order.foodPaymentDeadlineAt) : (acceptStartMs + FOOD_PAYMENT_TIMEOUT_MS),
+                    foodStatus: order.foodStatus || 'waiting_payment'
+                } : {}),
+                ...(drvFcmTokenInit ? { driverFcmToken: drvFcmTokenInit } : {})
+            };
+            const rollbackOptimisticAccept = () => {
+                if (window.__recentAcceptedOrderId === order.trxId) {
+                    window.__recentAcceptedOrderId = null;
+                    window.__recentAcceptedOrderAt = 0;
+                }
+                if (appState.activeOrderId === order.trxId) {
+                    appState.activeOrderId = null;
+                    appState.activeOrderData = null;
+                }
+                appState.userData.isBusy = false;
+                appState.userData.activeOrderId = null;
+                saveSessionState();
+                document.getElementById('active-order-drawer')?.classList.add('hidden');
+                closeModal('modal-active-detail');
+                syncActiveTransactionLockUI();
+            };
+
             isAcceptingIncomingOrder = true;
             window.__notifIncomingTrxId = null;
+            window.__recentAcceptedOrderId = order.trxId;
+            window.__recentAcceptedOrderAt = acceptStartMs;
             stopIncomingOfferCountdown(); stopContinuousRing();
             if (typeof clearNativeOrderNotificationSafe === 'function') clearNativeOrderNotificationSafe(order.trxId);
             markOrderEventHandled(order.trxId, 'accepted');
@@ -12756,17 +12819,24 @@
             markOfferDismissedLocally(order);
             markOrderDismissedLocally(order.trxId, 'incoming_offer');
             appState.incomingOrderData = null;
+            // Tampilkan laci orderan aktif SEGERA (optimistic UI) agar tidak ada jeda kosong
+            appState.activeOrderId = order.trxId;
+            appState.activeOrderData = optimisticAcceptedOrder;
+            appState.userData.isBusy = true;
+            appState.userData.activeOrderId = order.trxId;
             saveSessionState();
             closeModal('modal-incoming-order');
+            syncActiveTransactionLockUI();
+            updateActiveDrawerUI(optimisticAcceptedOrder);
             await window.withFirebaseButtonLoading(btnEl, async () => {
-                const drvLat = Number(appState.location.lat) || order.paxLat || -1.1167;
-                const drvLng = Number(appState.location.lng) || order.paxLng || 100.7833;
+                const drvLat = drvLatInit;
+                const drvLng = drvLngInit;
                 try {
                     await ensureFirebaseAuth();
                     const existingDriverOrders = await raceServerFirestoreQuery(
-                        () => runFirestoreQueryViaRest('orders', 'driverId', 'EQUAL', encodeFirestoreRestValue(appState.userData.id), 15, 4200),
+                        () => runFirestoreQueryViaRest('orders', 'driverId', 'EQUAL', encodeFirestoreRestValue(appState.userData.id), 15, 3500),
                         () => db ? getPublicCol('orders').where('driverId', '==', appState.userData.id).limit(15).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
-                        4500
+                        3800
                     ).catch(() => []);
                     let ongoingDriverOrder = null;
                     (Array.isArray(existingDriverOrders) ? existingDriverOrders : []).forEach((o) => {
@@ -12785,37 +12855,31 @@
                         return showDialog('Masih Ada Transaksi Aktif', 'Anda masih memiliki transaksi aktif yang belum selesai. Selesaikan terlebih dahulu sebelum mengambil orderan baru.', 'error');
                     }
                     const liveOrder = await fetchOrderSnapshotSafe(order.trxId);
-                    if (!liveOrder || liveOrder.status !== 'searching') {
-                        appState.incomingOrderData = null;
-                        closeModal('modal-incoming-order');
+                    if (!liveOrder || (liveOrder.status !== 'searching' && !(liveOrder.status === 'accepted' && liveOrder.driverId === appState.userData.id))) {
+                        rollbackOptimisticAccept();
                         return showDialog('Orderan Tidak Tersedia', 'Orderan ini sudah diambil driver lain atau dibatalkan.', 'info');
                     }
-                    const drvFcmToken = getNativeFcmToken();
-                    const resolvedFormalPhoto = resolveDriverFormalPhotoSrc(appState.userData);
-                    const drvFormalPhoto = isSafeImageSrc(resolvedFormalPhoto)
-                        ? resolvedFormalPhoto
-                        : (isSafeImageSrc(appState.userData?.photoUrl) ? appState.userData.photoUrl : '');
+                    const drvFcmToken = drvFcmTokenInit;
+                    const drvFormalPhoto = drvFormalPhotoInit;
                     const isFoodAccept = typeof isFoodOrderService === 'function' && isFoodOrderService(liveOrder);
                     const acceptNowMs = Date.now();
                     const foodAcceptDeadlineMs = Number(liveOrder.foodPaymentDeadlineAt || 0) > 0
                         ? Number(liveOrder.foodPaymentDeadlineAt)
                         : (acceptNowMs + FOOD_PAYMENT_TIMEOUT_MS);
-                    await Promise.all([
-                        writeOrderDocFast(order.trxId, {
-                            status: 'accepted',
-                            targetDriverId: null,
-                            driverId: appState.userData.id,
-                            driverName: appState.userData.name,
-                            driverPlat: appState.userData.plat,
-                            ...(drvFormalPhoto ? { driverPhoto: drvFormalPhoto } : {}),
-                            driverLat: drvLat,
-                            driverLng: drvLng,
-                            driverLocUpdatedAt: acceptNowMs,
-                            ...(isFoodAccept ? { foodDriverFoundAt: acceptNowMs, foodPaymentDeadlineAt: foodAcceptDeadlineMs, foodStatus: liveOrder.foodStatus || 'waiting_payment' } : {}),
-                            ...(drvFcmToken ? { driverFcmToken: drvFcmToken } : {})
-                        }, true, 5500),
-                        writeDriverDocSafe(appState.userData.id, { isBusy: true, activeOrderId: order.trxId }, true).catch(() => {})
-                    ]);
+                    await writeOrderDocFast(order.trxId, {
+                        status: 'accepted',
+                        targetDriverId: null,
+                        driverId: appState.userData.id,
+                        driverName: appState.userData.name,
+                        driverPlat: appState.userData.plat,
+                        ...(drvFormalPhoto ? { driverPhoto: drvFormalPhoto } : {}),
+                        driverLat: drvLat,
+                        driverLng: drvLng,
+                        driverLocUpdatedAt: acceptNowMs,
+                        ...(isFoodAccept ? { foodDriverFoundAt: acceptNowMs, foodPaymentDeadlineAt: foodAcceptDeadlineMs, foodStatus: liveOrder.foodStatus || 'waiting_payment' } : {}),
+                        ...(drvFcmToken ? { driverFcmToken: drvFcmToken } : {})
+                    }, true, 6000);
+                    writeDriverDocSafe(appState.userData.id, { isBusy: true, activeOrderId: order.trxId, ...buildDriverIdentityPatch(appState.userData) }, true).catch(() => {});
                     appState.userData.isBusy = true;
                     appState.userData.activeOrderId = order.trxId;
                     const acceptedOrderObj = {
@@ -12863,6 +12927,7 @@
                         }
                     });
                 } catch (err) {
+                    rollbackOptimisticAccept();
                     showDialog('Gagal Menerima Order', `Periksa koneksi internet Anda atau order sudah diambil driver lain. (${err.message || 'Gagal terhubung'})`, 'error');
                 } finally {
                     isAcceptingIncomingOrder = false;
@@ -15742,25 +15807,48 @@
         };
 
         window.initiateVoiceCall = async (btnEl = null, overrideOrder = null, explicitPartnerRole = null) => {
-            const order = overrideOrder || appState.activeOrderData;
+            let order = overrideOrder || appState.activeOrderData;
             if (!order || !order.trxId) return;
             const myRole = String(appState.role || '').trim();
             let targetRole = String(explicitPartnerRole || '').trim();
             if (!targetRole) {
                 targetRole = myRole === 'driver' ? 'pax' : (myRole === 'merchant' ? 'driver' : 'driver');
             }
-            let receiverId = '';
-            let partnerName = 'Partner';
-            if (targetRole === 'pax') {
-                receiverId = String(order.paxId || '').trim();
-                partnerName = order.paxName || 'Pembeli / Penumpang';
-            } else if (targetRole === 'merchant') {
-                receiverId = String(order.merchantId || '').trim();
-                partnerName = order.merchantName || 'Gerai Merchant';
-            } else {
+            const extractPartner = (ord) => {
+                if (targetRole === 'pax') {
+                    return {
+                        id: String(ord?.paxId || ord?.passengerId || ord?.passenger_id || '').trim(),
+                        name: ord?.paxName || 'Pembeli / Penumpang'
+                    };
+                }
+                if (targetRole === 'merchant') {
+                    return {
+                        id: String(ord?.merchantId || ord?.merchant_id || '').trim(),
+                        name: ord?.merchantName || 'Gerai Merchant'
+                    };
+                }
                 targetRole = 'driver';
-                receiverId = String(order.driverId || '').trim();
-                partnerName = order.driverName || 'Mitra Driver';
+                return {
+                    id: String(ord?.driverId || ord?.driver_id || '').trim(),
+                    name: ord?.driverName || 'Mitra Driver'
+                };
+            };
+            let { id: receiverId, name: partnerName } = extractPartner(order);
+            if (!receiverId && typeof fetchOrderSnapshotSafe === 'function') {
+                try {
+                    const liveOrd = await fetchOrderSnapshotSafe(order.trxId);
+                    if (liveOrd && typeof liveOrd === 'object') {
+                        order = { ...order, ...liveOrd, trxId: order.trxId };
+                        if (appState.activeOrderData && appState.activeOrderData.trxId === order.trxId) {
+                            appState.activeOrderData = order;
+                            saveSessionState();
+                            updateActiveDrawerUI(order);
+                        }
+                        const refreshed = extractPartner(order);
+                        receiverId = refreshed.id;
+                        partnerName = refreshed.name;
+                    }
+                } catch (_) {}
             }
             if (!receiverId) {
                 return showDialog('Partner Belum Siap', `Akun ${targetRole === 'merchant' ? 'Merchant' : (targetRole === 'pax' ? 'Penumpang' : 'Driver')} belum tertaut pada transaksi ini.`, 'info');

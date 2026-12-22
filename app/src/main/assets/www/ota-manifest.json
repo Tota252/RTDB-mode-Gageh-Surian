@@ -1,5 +1,5 @@
 {
-  "version": "3.0.6",
+  "version": "3.0.7",
   "minNativeVersionCode": 3,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
@@ -7,6 +7,6 @@
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v3.0.4 • Fix Telepon, Driver Online & Deep Link Menu",
-  "message": "Perbaikan audio telepon dua arah (Opus sinyal lemah + WebAudio fallback), sinkronisasi driver online, dan tautan langsung rincian menu makanan."
+  "title": "Gageh Surian v3.0.7 • Fix Order Aktif, Telepon & Sinkron Admin",
+  "message": "Memperbaiki bug data order terhapus saat update token FCM (penyebab laci order hilang & pesan Partner Belum Siap saat telepon), laci orderan langsung muncul saat diterima, dan sinkronisasi Panel Admin lebih cepat."
 }
