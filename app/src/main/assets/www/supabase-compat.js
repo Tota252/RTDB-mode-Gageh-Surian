@@ -1023,25 +1023,36 @@
       d.isOnline = onlineBool;
       d.is_online = onlineBool;
       if (d.server !== undefined && d.server !== null) {
-        d.server = String(d.server).trim();
+        d.server = String(d.server).replace(/^server\s+/i, '').trim();
         d.server_id = d.server.toLowerCase();
       } else if (d.server_id !== undefined && d.server_id !== null) {
-        d.server_id = String(d.server_id).trim().toLowerCase();
+        d.server_id = String(d.server_id).replace(/^server\s+/i, '').trim().toLowerCase();
         d.server = d.server_id;
       }
       d.lastSeen = seenMs;
       d.last_seen = seenMs;
       d.updatedAt = toMs(d.updatedAt || d.updated_at || nowIso) || seenMs;
       d.updated_at = toIso(d.updatedAt);
+      const safeName = String(d.name || d.fullName || d.driverName || '').trim();
+      if (safeName) {
+        d.name = safeName;
+        if (!d.fullName) d.fullName = safeName;
+      }
+      const safePhone = String(d.wa || d.phone || d.no_hp || '').trim();
+      if (safePhone) {
+        if (!d.wa) d.wa = safePhone;
+        if (!d.phone) d.phone = safePhone;
+      }
+      const safeStatus = String(d.status || (d.isActivated ? 'active' : (d.rowStatus || 'pending'))).trim() || 'pending';
       const row = {
         id,
         email: cleanEmail(d.email),
-        name: String(d.name || d.fullName || ''),
-        phone: d.phone || d.wa || d.no_hp || null,
-        status: String(d.status || (d.isActivated ? 'active' : 'pending')),
+        name: safeName,
+        phone: safePhone || null,
+        status: safeStatus,
         is_online: onlineBool,
-        balance: Math.round(Number(d.balance) || 0),
-        suspended_balance: Math.round(Number(d.suspendedBalance) || 0),
+        balance: Math.round(parseLooseBalance(d.balance)),
+        suspended_balance: Math.round(parseLooseBalance(d.suspendedBalance)),
         photo_url: d.photoUrl || d.formalPhoto || d.photo || null,
         fcm_token: d.fcmToken || d.fcm_token || null,
         data: d,
@@ -1051,12 +1062,14 @@
       return row;
     }
     if (table === 'passengers') {
+      const safeName = String(d.name || d.fullName || '').trim();
+      if (safeName) d.name = safeName;
       const row = {
         id,
         email: cleanEmail(d.email),
-        name: String(d.name || d.fullName || ''),
+        name: safeName,
         phone: d.phone || d.wa || d.no_hp || null,
-        status: String(d.status || 'active'),
+        status: String(d.status || d.rowStatus || 'active'),
         photo_url: d.photoUrl || d.photo || null,
         fcm_token: d.fcmToken || d.fcm_token || null,
         data: d,
@@ -1069,13 +1082,13 @@
       const row = {
         id,
         email: cleanEmail(d.email),
-        name: String(d.ownerName || d.name || ''),
-        store_name: String(d.storeName || d.merchantName || d.name || ''),
+        name: String(d.ownerName || d.name || '').trim(),
+        store_name: String(d.storeName || d.merchantName || d.name || '').trim(),
         phone: d.phone || d.wa || d.no_hp || null,
-        status: String(d.status || (d.isActivated ? 'active' : 'pending')),
+        status: String(d.status || (d.isActivated ? 'active' : (d.rowStatus || 'pending'))),
         is_online: Boolean(d.isOnline ?? d.is_online ?? false),
-        balance: Math.round(Number(d.balance) || 0),
-        suspended_balance: Math.round(Number(d.suspendedBalance) || 0),
+        balance: Math.round(parseLooseBalance(d.balance)),
+        suspended_balance: Math.round(parseLooseBalance(d.suspendedBalance)),
         owner_photo_url: d.ownerPhoto || d.photo || null,
         store_front_photo_url: d.storeFrontPhoto || d.frontPhoto || null,
         store_side_photo_url: d.storeSidePhoto || d.sidePhoto || null,
@@ -1377,20 +1390,88 @@
   async function writeDocRaw(table, id, patchData, merge = true, parentId = '') {
     if (!KNOWN_TABLES.has(table)) return { id, data: patchData };
     const targetId = (table === 'order_messages' && parentId && !String(id).includes('__')) ? `${parentId}__${id}` : String(id);
+    const isAccountTable = table === 'drivers' || table === 'merchants' || table === 'passengers';
+    const hasAccountIdentity = (obj) => {
+      if (!obj || typeof obj !== 'object') return false;
+      if (table === 'merchants') return Boolean(String(obj.storeName || obj.merchantName || obj.name || '').trim());
+      return Boolean(String(obj.name || obj.fullName || obj.driverName || '').trim());
+    };
     let existing = null;
     if (merge) {
       try {
         existing = await getDocRaw(table, targetId, parentId);
+        if (!existing && isAccountTable && !hasAccountIdentity(patchData)) {
+          // Retry sekali untuk mencegah race tepat setelah registrasi / replika belum konsisten
+          await new Promise(r => setTimeout(r, 220));
+          existing = await getDocRaw(table, targetId, parentId);
+        }
       } catch (readErr) {
-        // Jangan menimpa is_online/status dengan default false saat pembacaan existing gagal sementara
+        // Jangan menimpa is_online/status/name dengan default kosong saat pembacaan existing gagal sementara
         console.warn('[SupabaseCompat merge read failed]', table, targetId, readErr?.httpStatus || '', readErr?.message || readErr);
-        if (table === 'drivers' || table === 'merchants' || table === 'passengers') {
+        if (isAccountTable) {
           throw readErr;
         }
       }
     }
     const scrubbedPatch = await scrubDataUrlsForWrite(table, targetId, patchData);
+
+    // PENTING: jika baris akun belum terbaca saat merge update parsial, JANGAN jalankan POST upsert
+    // yang akan menimpa name/vehicle/plat/wa/status menjadi kosong/pending di Postgres.
+    if (merge && !existing && isAccountTable && !hasAccountIdentity(scrubbedPatch)) {
+      const sparseCols = {};
+      if (scrubbedPatch && typeof scrubbedPatch === 'object') {
+        if (scrubbedPatch.isOnline !== undefined || scrubbedPatch.is_online !== undefined) {
+          sparseCols.is_online = Boolean(scrubbedPatch.isOnline ?? scrubbedPatch.is_online);
+        }
+        if (scrubbedPatch.fcmToken || scrubbedPatch.fcm_token) {
+          sparseCols.fcm_token = scrubbedPatch.fcmToken || scrubbedPatch.fcm_token;
+        }
+        if (scrubbedPatch.status) sparseCols.status = String(scrubbedPatch.status);
+        sparseCols.updated_at = new Date().toISOString();
+      }
+      if (Object.keys(sparseCols).length > 0) {
+        try {
+          await restFetch(`${table}?id=eq.${encodeURIComponent(targetId)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'Prefer': 'return=minimal',
+            },
+            body: JSON.stringify(sparseCols),
+          }, 10000);
+        } catch (sparseErr) {
+          console.warn('[SupabaseCompat sparse patch failed]', table, targetId, sparseErr?.httpStatus || '', sparseErr?.message || sparseErr);
+        }
+      }
+      console.warn('[SupabaseCompat skipped destructive upsert for partial account patch]', table, targetId);
+      return scrubbedPatch || {};
+    }
+
     const merged = mergeDocData(existing ? stripRawKeys(existing) : null, scrubbedPatch, merge);
+    // Lindungi field identitas akun agar patch parsial/kosong tidak menghapus nilai lama yang valid
+    if (merge && existing && isAccountTable) {
+      const preserveKeys = table === 'drivers'
+        ? ['name', 'fullName', 'driverName', 'wa', 'phone', 'plat', 'vehicle', 'email', 'formalPhoto', 'photoUrl', 'photo']
+        : (table === 'merchants'
+          ? ['name', 'ownerName', 'storeName', 'merchantName', 'wa', 'phone', 'email', 'ownerPhoto', 'storeFrontPhoto', 'storeSidePhoto']
+          : ['name', 'fullName', 'wa', 'phone', 'email', 'photoUrl', 'photo']);
+      for (const k of preserveKeys) {
+        const prevVal = existing[k];
+        const nextVal = merged[k];
+        if (prevVal !== undefined && prevVal !== null && String(prevVal).trim() !== '' &&
+            (nextVal === undefined || nextVal === null || String(nextVal).trim() === '')) {
+          merged[k] = prevVal;
+        }
+      }
+      // Jangan pernah menurunkan driver/merchant yang sudah approved/active kembali ke pending kecuali eksplisit
+      if (table === 'drivers' || table === 'merchants') {
+        const patchAct = String(scrubbedPatch?.activationStatus || '').trim().toLowerCase();
+        if (patchAct !== 'pending' && patchAct !== 'rejected') {
+          if (existing.isActivated === true) merged.isActivated = true;
+          if (existing.activationStatus === 'approved' && !merged.activationStatus) merged.activationStatus = 'approved';
+        }
+      }
+    }
     // Keep existing raw private paths if UI didn't change them
     if (existing) {
       for (const [k, v] of Object.entries(existing)) {

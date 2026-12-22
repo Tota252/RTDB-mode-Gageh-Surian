@@ -8679,6 +8679,22 @@
             }, DRIVER_ONLINE_HEARTBEAT_INTERVAL_MS);
         }
 
+        function buildDriverIdentityPatch(driver) {
+            if (!driver || typeof driver !== 'object') return {};
+            const out = {};
+            const name = String(driver.name || driver.fullName || driver.driverName || '').trim();
+            if (name && name !== '-') { out.name = name; out.fullName = name; }
+            const wa = String(driver.wa || driver.phone || driver.no_hp || '').trim();
+            if (wa) { out.wa = wa; out.phone = wa; }
+            const plat = String(driver.plat || driver.plate || '').trim().toUpperCase();
+            if (plat && plat !== '-') out.plat = plat;
+            const vehicle = String(driver.vehicle || driver.vehicleType || driver.vehicle_type || driver.armada || '').trim();
+            if (vehicle) out.vehicle = vehicle;
+            const email = String(driver.email || '').trim().toLowerCase();
+            if (email) out.email = email;
+            return out;
+        }
+
         async function syncAccountTelemetryToAdmin(forceSync = false) {
             if (!db || !appState.role || !appState.userData || !appState.userData.id) return;
             if (isAccountCurrentlySuspended || isAccountSuspendedData(appState.userData)) return;
@@ -8764,7 +8780,7 @@
                     ...(nativeFcmToken ? { fcmToken: nativeFcmToken } : {})
                 };
                 if (appState.role === 'driver') {
-                    await writeDriverDocSafe(appState.userData.id, accountUpdate, true);
+                    await writeDriverDocSafe(appState.userData.id, { ...buildDriverIdentityPatch(appState.userData), ...accountUpdate }, true);
                 } else if (appState.role === 'passenger') {
                     const paxTelemetry = { id: appState.userData.id, name: appState.userData.name, ...accountUpdate };
                     await writeGenericDocSafe('passengers', appState.userData.id, paxTelemetry, true);
@@ -11902,6 +11918,7 @@
                 const nowMs = Date.now();
                 const srvCode = getActiveAccountServer();
                 const onlineLocPatch = {
+                    ...buildDriverIdentityPatch(appState.userData),
                     isOnline: true, is_online: true, isOnlineUpdatedAt: nowMs, lat: appState.location.lat, lng: appState.location.lng,
                     kecamatan: getCurrentLocationLabel(), currentLocation: getCurrentLocationLabel(), server: srvCode, server_id: normalizeServerKey(srvCode),
                     lastSeen: nowMs, last_seen: nowMs, updatedAt: nowMs, updated_at: new Date(nowMs).toISOString()
@@ -12212,6 +12229,7 @@
                 const currFcmToken = getNativeFcmToken();
                 const srvCode = getActiveAccountServer();
                 const driverUpdateFields = {
+                    ...buildDriverIdentityPatch(appState.userData),
                     isOnline: wantOnline, is_online: wantOnline, isOnlineUpdatedAt: onlineChangedAt, lat: appState.location.lat, lng: appState.location.lng,
                     kecamatan: getCurrentLocationLabel(), currentLocation: getCurrentLocationLabel(), server: srvCode, server_id: normalizeServerKey(srvCode),
                     lastSeen: onlineChangedAt, last_seen: onlineChangedAt, updatedAt: onlineChangedAt, updated_at: new Date(onlineChangedAt).toISOString(),
