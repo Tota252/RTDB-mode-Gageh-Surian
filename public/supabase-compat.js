@@ -356,7 +356,9 @@
   async function apiHeaders(extra = {}, requireAuth = false) {
     const cfg = getConfig();
     const tok = await getValidAccessToken();
-    const authBearer = tok || (requireAuth ? '' : cfg.publishableKey);
+    const validTok = isJwtToken(tok) ? tok : '';
+    const fallbackBearer = (!requireAuth && isJwtToken(cfg.publishableKey)) ? cfg.publishableKey : '';
+    const authBearer = validTok || fallbackBearer;
     const hdr = {
       'apikey': cfg.publishableKey,
       ...extra,
@@ -487,13 +489,14 @@
 
     for (let attempt = 0; attempt < 2; attempt++) {
       const tok = await getValidAccessToken();
+      const bearer = isJwtToken(tok) ? tok : (isJwtToken(cfg.publishableKey) ? cfg.publishableKey : '');
       const hdr = {
         'apikey': cfg.publishableKey,
-        'Authorization': `Bearer ${tok || cfg.publishableKey}`,
         'Content-Type': parsed.mime,
         'x-upsert': 'true',
         'cache-control': bucket === PUBLIC_BUCKET ? '31536000' : '3600',
       };
+      if (bearer) hdr['Authorization'] = `Bearer ${bearer}`;
       const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const tid = ac ? setTimeout(() => { try { ac.abort(); } catch (_) {} }, 25000) : null;
       try {
@@ -556,17 +559,18 @@
     const cfg = getConfig();
     if (!cfg.url || !cfg.publishableKey) return '';
     const tok = await getValidAccessToken();
-    const authBearer = tok || cfg.publishableKey;
+    const authBearer = isJwtToken(tok) ? tok : (isJwtToken(cfg.publishableKey) ? cfg.publishableKey : '');
     const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const tid = ac ? setTimeout(() => { try { ac.abort(); } catch (_) {} }, 8000) : null;
     try {
+      const signHeaders = {
+        'apikey': cfg.publishableKey,
+        'Content-Type': 'application/json',
+      };
+      if (authBearer) signHeaders['Authorization'] = `Bearer ${authBearer}`;
       const resp = await fetch(`${cfg.url}/storage/v1/object/sign/${PRIVATE_BUCKET}/${cleanPath}`, {
         method: 'POST',
-        headers: {
-          'apikey': cfg.publishableKey,
-          'Authorization': `Bearer ${authBearer}`,
-          'Content-Type': 'application/json',
-        },
+        headers: signHeaders,
         body: JSON.stringify({ expiresIn }),
         signal: ac ? ac.signal : undefined,
       });
@@ -1531,7 +1535,7 @@
         'pickup', 'destination', 'fare', 'totalPrice', 'merchantId', 'merchantName',
         'server', 'server_id', 'createdAt', 'isFoodOrder', 'foodItems',
         'foodSubtotal', 'shippingFee', 'appFee', 'status',
-        'merchantPreparedAt', 'merchantHandedOverAt',
+        'merchantPreparedAt', 'merchantHandedOverAt', 'feeSettlementV2At',
         ...((isExplicitReactivate && existingSt !== 'completed') ? [] : [
           'driverFeeDeductedAt', 'driverFeeDeducted',
           'merchantFeeDeductedAt', 'merchantFeeDeducted'
@@ -1546,6 +1550,8 @@
           merged[k] = prevVal;
         }
       }
+      if (Number(merged.driverFeeDeductedAt || 0) > 0) delete merged.pendingDriverFeeDeduct;
+      if (Number(merged.merchantFeeDeductedAt || 0) > 0) delete merged.pendingMerchantFeeDeduct;
       const explicitDriverClear = scrubbedPatch && Object.prototype.hasOwnProperty.call(scrubbedPatch, 'driverId') && scrubbedPatch.driverId === null;
       if (existing.driverId && !merged.driverId && !explicitDriverClear) {
         merged.driverId = existing.driverId;

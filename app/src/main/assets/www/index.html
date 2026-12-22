@@ -5535,6 +5535,19 @@
             } catch (_) {}
         }
 
+        async function markOrderPendingFeeFlag(orderId, role, fee = 1500) {
+            const oid = String(orderId || '').trim();
+            if (!oid || !window.SupabaseCompat || typeof window.SupabaseCompat.writeDocRaw !== 'function') return;
+            const cleanFee = Math.abs(Math.round(Number(fee) || 1500)) || 1500;
+            const key = role === 'merchant' ? 'pendingMerchantFeeDeduct' : 'pendingDriverFeeDeduct';
+            try {
+                await window.SupabaseCompat.writeDocRaw('orders', oid, {
+                    [key]: cleanFee,
+                    feeSettlementV2At: Date.now()
+                }, true);
+            } catch (_) {}
+        }
+
         async function flushPendingOrderFeeDeducts() {
             if (!window.SupabaseCompat || typeof window.SupabaseCompat.rpc !== 'function') return;
             let list = [];
@@ -5564,6 +5577,16 @@
                     }
                 } catch (_) {}
             }
+        }
+
+        if (!window.__gagehFeeRetryTimer) {
+            window.__gagehFeeRetryTimer = setInterval(() => {
+                try {
+                    if (navigator.onLine === false) return;
+                    const raw = localStorage.getItem(PENDING_ORDER_FEE_QUEUE_KEY);
+                    if (raw && raw !== '[]') void flushPendingOrderFeeDeducts();
+                } catch (_) {}
+            }, 30000);
         }
 
         async function adjustFirestoreAccountBalance(colName, userId, delta, extraPatch = {}, opts = {}) {
@@ -5598,6 +5621,7 @@
                 } catch (rpcErr) {
                     console.warn('[Fee RPC failed, queueing fallback]', rpcErr?.message || rpcErr);
                     enqueuePendingOrderFeeDeduct(rpcRole, id, orderIdForFee, feeAmount);
+                    void markOrderPendingFeeFlag(orderIdForFee, rpcRole, feeAmount);
                 }
             }
 
@@ -14922,10 +14946,10 @@
             const proofCnt = deliveryProofPhotos.filter(Boolean).length;
             const nowDoneMs = Date.now();
             const updatePayload = isFood
-                ? { status: 'completed', foodStatus: 'arrived', completedAt: nowDoneMs, foodArrivedAt: nowDoneMs, foodProofSent: true, foodProofCount: proofCnt }
+                ? { status: 'completed', foodStatus: 'arrived', completedAt: nowDoneMs, foodArrivedAt: nowDoneMs, foodProofSent: true, foodProofCount: proofCnt, feeSettlementV2At: nowDoneMs }
                 : (isDelivery
-                    ? { status: 'completed', completedAt: nowDoneMs, deliveryProofSent: true, deliveryProofCount: proofCnt }
-                    : { status: 'completed', completedAt: nowDoneMs });
+                    ? { status: 'completed', completedAt: nowDoneMs, deliveryProofSent: true, deliveryProofCount: proofCnt, feeSettlementV2At: nowDoneMs }
+                    : { status: 'completed', completedAt: nowDoneMs, feeSettlementV2At: nowDoneMs });
             // 1) Selesaikan status order terlebih dahulu agar trigger otomatis Postgres langsung memotong saldo Driver & Merchant
             await writeOrderDocFast(order.trxId, updatePayload, true, 5500);
             // 2) Jalankan / verifikasi RPC idempoten complete_order_deduct_fee (aman tanpa potong ganda) & bebaskan status sibuk
@@ -14933,14 +14957,22 @@
                 isBusy: false,
                 activeOrderId: null
             }, { orderId: order.trxId });
-            // 3) Untuk order Food, pastikan saldo Merchant juga terpotong via RPC idempoten jika trigger belum dijalankan
+            // 3) Untuk order Food, tunggu maksimal 3.5 detik agar RPC potongan saldo Merchant terekam tuntas
             if (isFood && order.merchantId && window.SupabaseCompat && typeof window.SupabaseCompat.rpc === 'function') {
-                window.SupabaseCompat.rpc('complete_order_deduct_fee', {
-                    p_role: 'merchant',
-                    p_account_id: String(order.merchantId).trim(),
-                    p_order_id: String(order.trxId).trim(),
-                    p_fee: 1500
-                }).catch(() => enqueuePendingOrderFeeDeduct('merchant', String(order.merchantId).trim(), String(order.trxId).trim(), 1500));
+                const mId = String(order.merchantId).trim();
+                const oId = String(order.trxId).trim();
+                await Promise.race([
+                    window.SupabaseCompat.rpc('complete_order_deduct_fee', {
+                        p_role: 'merchant',
+                        p_account_id: mId,
+                        p_order_id: oId,
+                        p_fee: 1500
+                    }).catch(() => {
+                        enqueuePendingOrderFeeDeduct('merchant', mId, oId, 1500);
+                        return markOrderPendingFeeFlag(oId, 'merchant', 1500);
+                    }),
+                    new Promise(r => setTimeout(r, 3500))
+                ]);
             }
             rtdbPatchUserFields('drivers', appState.userData.id, {
                 isOnline: newBalance >= 1500 ? appState.userData.isOnline : false,
@@ -15135,17 +15167,25 @@
                     const cancelBtn = document.getElementById('btn-driver-cancel-order');
                     if (cancelBtn) cancelBtn.classList.add('hidden');
                     const nextFields = isFood
-                        ? { status: 'arrived', driverAtMerchantAt: Date.now(), ...(order.foodStatus === 'admin_approved_preparing' ? { foodStatus: 'courier_delivering' } : {}) }
+                        ? { status: 'arrived', driverAtMerchantAt: Date.now(), ...(order.foodStatus === 'admin_approved_preparing' ? { foodStatus: 'courier_delivering', feeSettlementV2At: Date.now() } : {}) }
                         : { status: 'arrived' };
                     await getPublicDoc('orders', order.trxId).update(nextFields);
                     if (isFood && nextFields.foodStatus === 'courier_delivering' && order.merchantId &&
                         window.SupabaseCompat && typeof window.SupabaseCompat.rpc === 'function') {
-                        window.SupabaseCompat.rpc('complete_order_deduct_fee', {
-                            p_role: 'merchant',
-                            p_account_id: String(order.merchantId).trim(),
-                            p_order_id: String(order.trxId).trim(),
-                            p_fee: 1500
-                        }).catch(() => enqueuePendingOrderFeeDeduct('merchant', String(order.merchantId).trim(), String(order.trxId).trim(), 1500));
+                        const mId = String(order.merchantId).trim();
+                        const oId = String(order.trxId).trim();
+                        await Promise.race([
+                            window.SupabaseCompat.rpc('complete_order_deduct_fee', {
+                                p_role: 'merchant',
+                                p_account_id: mId,
+                                p_order_id: oId,
+                                p_fee: 1500
+                            }).catch(() => {
+                                enqueuePendingOrderFeeDeduct('merchant', mId, oId, 1500);
+                                return markOrderPendingFeeFlag(oId, 'merchant', 1500);
+                            }),
+                            new Promise(r => setTimeout(r, 3500))
+                        ]);
                     }
                     resolvePartnerFcmToken(order, 'pax').then(paxToken => {
                         if (paxToken) {
@@ -19998,24 +20038,35 @@
                     try {
                         await writeOrderDocFast(trxId, {
                             foodBuyerConfirmedAt: confirmedAt,
-                            status: 'completed'
+                            status: 'completed',
+                            feeSettlementV2At: confirmedAt
                         }, true, 6000);
                         if (window.SupabaseCompat && typeof window.SupabaseCompat.rpc === 'function') {
+                            const paxFeeTasks = [];
                             if (o?.driverId && !o?.driverFeeDeductedAt) {
-                                window.SupabaseCompat.rpc('complete_order_deduct_fee', {
-                                    p_role: 'driver',
-                                    p_account_id: String(o.driverId).trim(),
-                                    p_order_id: trxId,
-                                    p_fee: 1500
-                                }).catch(() => {});
+                                const dId = String(o.driverId).trim();
+                                paxFeeTasks.push(
+                                    window.SupabaseCompat.rpc('complete_order_deduct_fee', {
+                                        p_role: 'driver',
+                                        p_account_id: dId,
+                                        p_order_id: trxId,
+                                        p_fee: 1500
+                                    }).catch(() => markOrderPendingFeeFlag(trxId, 'driver', 1500))
+                                );
                             }
                             if (o?.merchantId && !o?.merchantFeeDeductedAt) {
-                                window.SupabaseCompat.rpc('complete_order_deduct_fee', {
-                                    p_role: 'merchant',
-                                    p_account_id: String(o.merchantId).trim(),
-                                    p_order_id: trxId,
-                                    p_fee: 1500
-                                }).catch(() => {});
+                                const mId = String(o.merchantId).trim();
+                                paxFeeTasks.push(
+                                    window.SupabaseCompat.rpc('complete_order_deduct_fee', {
+                                        p_role: 'merchant',
+                                        p_account_id: mId,
+                                        p_order_id: trxId,
+                                        p_fee: 1500
+                                    }).catch(() => markOrderPendingFeeFlag(trxId, 'merchant', 1500))
+                                );
+                            }
+                            if (paxFeeTasks.length) {
+                                await Promise.race([Promise.allSettled(paxFeeTasks), new Promise(r => setTimeout(r, 3500))]);
                             }
                         }
                     } catch (err) {
@@ -21966,12 +22017,13 @@
                 window.__merchLocalHandoffSet.add(trxKey);
                 const handoffPatch = {
                     ...(isCompletedLikeStatus(liveOrder?.status) || liveFs === 'arrived' ? {} : { foodStatus: 'courier_delivering' }),
-                    merchantHandedOverAt: Number(liveOrder?.merchantHandedOverAt || 0) || nowMs
+                    merchantHandedOverAt: Number(liveOrder?.merchantHandedOverAt || 0) || nowMs,
+                    feeSettlementV2At: nowMs
                 };
                 if (!liveOrder || (!isCompletedLikeStatus(liveOrder.status) && liveFs !== 'courier_delivering' && liveFs !== 'arrived')) {
                     await writeOrderDocFast(trxKey, handoffPatch, true, 6500);
-                } else if (!liveOrder.merchantHandedOverAt) {
-                    await writeOrderDocFast(trxKey, { merchantHandedOverAt: nowMs }, true, 6500);
+                } else if (!liveOrder.merchantHandedOverAt || !liveOrder.feeSettlementV2At) {
+                    await writeOrderDocFast(trxKey, { merchantHandedOverAt: Number(liveOrder.merchantHandedOverAt || 0) || nowMs, feeSettlementV2At: nowMs }, true, 6500);
                 }
                 const finalMerchBal = await adjustFirestoreAccountBalance('merchants', appState.userData.id, -1500, {}, { orderId: trxKey });
                 lastKnownMerchantBalance = finalMerchBal;

@@ -564,7 +564,7 @@ begin
   end if;
 
   if v_role = 'driver' then
-    if coalesce(nullif(v_order.driver_id, ''), nullif(v_order.data ->> 'driverId', ''), v_account_id) <> v_account_id then
+    if coalesce(nullif(trim(coalesce(v_order.driver_id, '')), ''), nullif(trim(coalesce(v_order.data ->> 'driverId', v_order.data ->> 'driver_id', '')), ''), v_account_id) <> v_account_id then
       raise exception 'Order % bukan milik driver %.', v_order_id, v_account_id;
     end if;
     select balance, is_online, data into v_cur_balance, v_drv_online, v_drv_data
@@ -573,7 +573,7 @@ begin
       raise exception 'Akun driver % tidak ditemukan.', v_account_id;
     end if;
   else
-    if coalesce(nullif(v_order.merchant_id, ''), nullif(v_order.data ->> 'merchantId', ''), nullif(v_order.data ->> 'merchant_id', ''), v_account_id) <> v_account_id then
+    if coalesce(nullif(trim(coalesce(v_order.merchant_id, '')), ''), nullif(trim(coalesce(v_order.data ->> 'merchantId', v_order.data ->> 'merchant_id', '')), ''), v_account_id) <> v_account_id then
       raise exception 'Order % bukan milik merchant %.', v_order_id, v_account_id;
     end if;
     select balance, is_online, data into v_cur_balance, v_drv_online, v_drv_data
@@ -583,11 +583,12 @@ begin
     end if;
   end if;
 
-  v_cur_balance := greatest(0, coalesce(
-    v_cur_balance,
-    case when coalesce(v_drv_data ->> 'balance', '') ~ '^-?[0-9]+$' then (v_drv_data ->> 'balance')::bigint else 0 end,
-    0
-  ));
+  v_cur_balance := greatest(0, case
+    when coalesce(v_cur_balance, 0) > 0 then v_cur_balance
+    when coalesce(v_drv_data ->> 'balance', '') ~ '^[0-9]+$' and (v_drv_data ->> 'balance')::bigint > 0
+      then (v_drv_data ->> 'balance')::bigint
+    else coalesce(v_cur_balance, 0)
+  end);
 
   -- Idempotensi: jika order ini sudah dipotong fee pada siklus aktif sekarang, jangan potong dua kali
   if coalesce(v_order.data ->> v_deduct_key, '') ~ '^[0-9]+$'
@@ -634,7 +635,7 @@ begin
   perform set_config('app.allow_fee_deduct', '0', true);
 
   update public.orders
-  set data = jsonb_set(
+  set data = (jsonb_set(
         jsonb_set(
           coalesce(data, '{}'::jsonb),
           array[v_deduct_key],
@@ -644,7 +645,7 @@ begin
         array[v_amount_key],
         to_jsonb(v_fee),
         true
-      ),
+      ) - case when v_role = 'driver' then 'pendingDriverFeeDeduct' else 'pendingMerchantFeeDeduct' end),
       updated_at = now()
   where id = v_order.id;
 
@@ -674,9 +675,10 @@ declare
   v_status text := lower(trim(coalesce(new.status, v_new_data ->> 'status', '')));
   v_food_status text := lower(trim(coalesce(v_new_data ->> 'foodStatus', '')));
   v_service text := lower(trim(coalesce(new.service_type, v_new_data ->> 'serviceType', v_new_data ->> 'service', '')));
-  v_drv_id text := nullif(trim(coalesce(new.driver_id, v_new_data ->> 'driverId', '')), '');
+  v_drv_id text := nullif(trim(coalesce(new.driver_id, v_new_data ->> 'driverId', v_new_data ->> 'driver_id', '')), '');
   v_merch_id text := nullif(trim(coalesce(new.merchant_id, v_new_data ->> 'merchantId', v_new_data ->> 'merchant_id', '')), '');
   v_is_food boolean := (v_service like '%food%') or (lower(coalesce(v_new_data ->> 'isFoodOrder', 'false')) = 'true') or (v_merch_id is not null);
+  v_handed_over boolean := (coalesce(v_new_data ->> 'merchantHandedOverAt', '') ~ '^[0-9]+$' and (v_new_data ->> 'merchantHandedOverAt')::bigint > 0);
   v_drv_done boolean := (
     (coalesce(v_old_data ->> 'driverFeeDeductedAt', '') ~ '^[0-9]+$' and (v_old_data ->> 'driverFeeDeductedAt')::bigint > 0)
     or (coalesce(v_new_data ->> 'driverFeeDeductedAt', '') ~ '^[0-9]+$' and (v_new_data ->> 'driverFeeDeductedAt')::bigint > 0)
@@ -695,7 +697,12 @@ begin
   if v_status in ('completed', 'selesai') and not v_drv_done and v_drv_id is not null then
     select * into v_drv from public.drivers where id = v_drv_id for update;
     if found then
-      v_cur_bal := greatest(0, coalesce(v_drv.balance, 0));
+      v_cur_bal := greatest(0, case
+        when coalesce(v_drv.balance, 0) > 0 then v_drv.balance
+        when coalesce(v_drv.data ->> 'balance', '') ~ '^[0-9]+$' and (v_drv.data ->> 'balance')::bigint > 0
+          then (v_drv.data ->> 'balance')::bigint
+        else coalesce(v_drv.balance, 0)
+      end);
       v_next_bal := greatest(0, v_cur_bal - 1500);
       v_acc_data := jsonb_set(coalesce(v_drv.data, '{}'::jsonb), '{balance}', to_jsonb(v_next_bal), true);
       v_acc_data := jsonb_set(v_acc_data, '{isBusy}', 'false'::jsonb, true);
@@ -716,16 +723,22 @@ begin
 
       v_new_data := jsonb_set(v_new_data, '{driverFeeDeductedAt}', to_jsonb(v_now_ms), true);
       v_new_data := jsonb_set(v_new_data, '{driverFeeDeducted}', to_jsonb(1500), true);
+      v_new_data := v_new_data - 'pendingDriverFeeDeduct';
     end if;
   end if;
 
   if v_is_food
-     and (v_status in ('completed', 'selesai') or v_food_status in ('courier_delivering', 'arrived', 'completed', 'selesai'))
+     and (v_status in ('completed', 'selesai') or v_food_status in ('courier_delivering', 'arrived', 'completed', 'selesai') or v_handed_over)
      and not v_merch_done
      and v_merch_id is not null then
     select * into v_merch from public.merchants where id = v_merch_id for update;
     if found then
-      v_cur_bal := greatest(0, coalesce(v_merch.balance, 0));
+      v_cur_bal := greatest(0, case
+        when coalesce(v_merch.balance, 0) > 0 then v_merch.balance
+        when coalesce(v_merch.data ->> 'balance', '') ~ '^[0-9]+$' and (v_merch.data ->> 'balance')::bigint > 0
+          then (v_merch.data ->> 'balance')::bigint
+        else coalesce(v_merch.balance, 0)
+      end);
       v_next_bal := greatest(0, v_cur_bal - 1500);
       v_acc_data := jsonb_set(coalesce(v_merch.data, '{}'::jsonb), '{balance}', to_jsonb(v_next_bal), true);
       v_acc_data := jsonb_set(v_acc_data, '{updatedAt}', to_jsonb(v_now_ms), true);
@@ -744,7 +757,15 @@ begin
 
       v_new_data := jsonb_set(v_new_data, '{merchantFeeDeductedAt}', to_jsonb(v_now_ms), true);
       v_new_data := jsonb_set(v_new_data, '{merchantFeeDeducted}', to_jsonb(1500), true);
+      v_new_data := v_new_data - 'pendingMerchantFeeDeduct';
     end if;
+  end if;
+
+  if v_drv_done then
+    v_new_data := v_new_data - 'pendingDriverFeeDeduct';
+  end if;
+  if v_merch_done then
+    v_new_data := v_new_data - 'pendingMerchantFeeDeduct';
   end if;
 
   new.data := v_new_data;
@@ -755,6 +776,84 @@ $$;
 drop trigger if exists trg_orders_z_auto_fee_deduct on public.orders;
 create trigger trg_orders_z_auto_fee_deduct before insert or update on public.orders
 for each row execute function public.auto_deduct_order_fee_on_complete();
+
+-- RPC Rekonsiliasi Otomatis (untuk order dengan penanda pending / penyelesaian terbaru yang belum terpotong)
+create or replace function public.reconcile_unpaid_order_fees(
+  p_lookback_hours integer default 48
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_hours integer := greatest(1, least(168, coalesce(p_lookback_hours, 48)));
+  v_row record;
+  v_res jsonb;
+  v_drv_cnt integer := 0;
+  v_merch_cnt integer := 0;
+begin
+  for v_row in
+    select
+      o.id,
+      lower(trim(coalesce(o.status, o.data ->> 'status', ''))) as st,
+      lower(trim(coalesce(o.data ->> 'foodStatus', ''))) as fst,
+      nullif(trim(coalesce(o.driver_id, o.data ->> 'driverId', o.data ->> 'driver_id', '')), '') as drv_id,
+      nullif(trim(coalesce(o.merchant_id, o.data ->> 'merchantId', o.data ->> 'merchant_id', '')), '') as merch_id,
+      (coalesce(o.data ->> 'driverFeeDeductedAt', '') ~ '^[0-9]+$' and (o.data ->> 'driverFeeDeductedAt')::bigint > 0) as drv_done,
+      (coalesce(o.data ->> 'merchantFeeDeductedAt', '') ~ '^[0-9]+$' and (o.data ->> 'merchantFeeDeductedAt')::bigint > 0) as merch_done,
+      (coalesce(o.data ->> 'pendingDriverFeeDeduct', '') ~ '^[0-9]+$' and (o.data ->> 'pendingDriverFeeDeduct')::bigint > 0) as has_pend_drv,
+      (coalesce(o.data ->> 'pendingMerchantFeeDeduct', '') ~ '^[0-9]+$' and (o.data ->> 'pendingMerchantFeeDeduct')::bigint > 0) as has_pend_merch,
+      (coalesce(o.data ->> 'feeSettlementV2At', '') ~ '^[0-9]+$' and (o.data ->> 'feeSettlementV2At')::bigint > 0) as has_v2
+    from public.orders o
+    where (
+      o.updated_at >= now() - make_interval(hours => v_hours)
+      or (coalesce(o.data ->> 'pendingDriverFeeDeduct', '') ~ '^[0-9]+$' and (o.data ->> 'pendingDriverFeeDeduct')::bigint > 0)
+      or (coalesce(o.data ->> 'pendingMerchantFeeDeduct', '') ~ '^[0-9]+$' and (o.data ->> 'pendingMerchantFeeDeduct')::bigint > 0)
+    )
+    and (
+      lower(trim(coalesce(o.status, o.data ->> 'status', ''))) in ('completed', 'selesai')
+      or lower(trim(coalesce(o.data ->> 'foodStatus', ''))) in ('courier_delivering', 'arrived', 'completed', 'selesai')
+    )
+    limit 60
+  loop
+    if (v_row.has_pend_drv or v_row.has_v2 or v_row.st in ('completed', 'selesai'))
+       and not v_row.drv_done
+       and v_row.drv_id is not null then
+      begin
+        v_res := public.complete_order_deduct_fee('driver', v_row.drv_id, v_row.id, 1500);
+        if coalesce((v_res ->> 'already_deducted')::boolean, false) = false then
+          v_drv_cnt := v_drv_cnt + 1;
+        end if;
+      exception when others then
+        null;
+      end;
+    end if;
+
+    if (v_row.has_pend_merch or v_row.has_v2 or v_row.st in ('completed', 'selesai') or v_row.fst in ('courier_delivering', 'arrived', 'completed', 'selesai'))
+       and not v_row.merch_done
+       and v_row.merch_id is not null then
+      begin
+        v_res := public.complete_order_deduct_fee('merchant', v_row.merch_id, v_row.id, 1500);
+        if coalesce((v_res ->> 'already_deducted')::boolean, false) = false then
+          v_merch_cnt := v_merch_cnt + 1;
+        end if;
+      exception when others then
+        null;
+      end;
+    end if;
+  end loop;
+
+  return jsonb_build_object(
+    'ok', true,
+    'driver_deducted', v_drv_cnt,
+    'merchant_deducted', v_merch_cnt
+  );
+end;
+$$;
+
+grant execute on function public.reconcile_unpaid_order_fees(integer) to anon, authenticated;
+
 
 -- ----------------------------------------------------------------------------
 -- 6. TABEL PENDUKUNG: LOKASI, CS, KONFIGURASI, NOTIFIKASI, BROADCAST, CALLS
@@ -1213,84 +1312,108 @@ create policy call_candidates_rw on public.call_candidates for all to anon, auth
   with check (true);
 
 -- ----------------------------------------------------------------------------
--- 8. KEAMANAN STORAGE BUCKETS (gageh-public & gageh-private)
+-- 8. KEAMANAN STORAGE BUCKETS (gageh-public & gageh-private) — Anti-Rollback
 -- ----------------------------------------------------------------------------
-drop policy if exists "gageh_public_read" on storage.objects;
-create policy "gageh_public_read" on storage.objects for select
-  using (bucket_id = 'gageh-public');
+do $$
+begin
+  execute 'drop policy if exists "gageh_public_read" on storage.objects';
+  execute $p$
+    create policy "gageh_public_read" on storage.objects for select
+      using (bucket_id = 'gageh-public')
+  $p$;
 
-drop policy if exists "gageh_public_insert" on storage.objects;
-create policy "gageh_public_insert" on storage.objects for insert to anon, authenticated
-  with check (
-    bucket_id = 'gageh-public'
-    and (
-      public.is_admin()
-      or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
-      or (storage.foldername(name))[1] in ('anon', 'pax')
-    )
-  );
+  execute 'drop policy if exists "gageh_public_insert" on storage.objects';
+  execute $p$
+    create policy "gageh_public_insert" on storage.objects for insert to anon, authenticated
+      with check (
+        bucket_id = 'gageh-public'
+        and (
+          public.is_admin()
+          or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
+          or (storage.foldername(name))[1] in ('anon', 'pax')
+        )
+      )
+  $p$;
 
-drop policy if exists "gageh_public_update" on storage.objects;
-create policy "gageh_public_update" on storage.objects for update to anon, authenticated
-  using (
-    bucket_id = 'gageh-public'
-    and (
-      public.is_admin()
-      or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
-      or (storage.foldername(name))[1] in ('anon', 'pax')
-    )
-  );
+  execute 'drop policy if exists "gageh_public_update" on storage.objects';
+  execute $p$
+    create policy "gageh_public_update" on storage.objects for update to anon, authenticated
+      using (
+        bucket_id = 'gageh-public'
+        and (
+          public.is_admin()
+          or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
+          or (storage.foldername(name))[1] in ('anon', 'pax')
+        )
+      )
+  $p$;
 
-drop policy if exists "gageh_public_delete" on storage.objects;
-create policy "gageh_public_delete" on storage.objects for delete to authenticated
-  using (
-    bucket_id = 'gageh-public'
-    and (public.is_admin() or (storage.foldername(name))[1] = auth.uid()::text)
-  );
+  execute 'drop policy if exists "gageh_public_delete" on storage.objects';
+  execute $p$
+    create policy "gageh_public_delete" on storage.objects for delete to authenticated
+      using (
+        bucket_id = 'gageh-public'
+        and (public.is_admin() or (storage.foldername(name))[1] = auth.uid()::text)
+      )
+  $p$;
 
-drop policy if exists "gageh_private_select" on storage.objects;
-create policy "gageh_private_select" on storage.objects for select to anon, authenticated
-  using (
-    bucket_id = 'gageh-private'
-    and (
-      public.is_admin()
-      or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
-      or (storage.foldername(name))[1] = 'pax'
-      or (storage.foldername(name))[2] in ('order_messages', 'orders')
-    )
-  );
+  execute 'drop policy if exists "gageh_private_select" on storage.objects';
+  execute $p$
+    create policy "gageh_private_select" on storage.objects for select to anon, authenticated
+      using (
+        bucket_id = 'gageh-private'
+        and (
+          public.is_admin()
+          or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
+          or (storage.foldername(name))[1] = 'pax'
+          or (storage.foldername(name))[2] in ('order_messages', 'orders')
+        )
+      )
+  $p$;
 
-drop policy if exists "gageh_private_insert" on storage.objects;
-create policy "gageh_private_insert" on storage.objects for insert to authenticated
-  with check (
-    bucket_id = 'gageh-private'
-    and (public.is_admin() or (storage.foldername(name))[1] = auth.uid()::text or (storage.foldername(name))[1] = 'pax')
-  );
+  execute 'drop policy if exists "gageh_private_insert" on storage.objects';
+  execute $p$
+    create policy "gageh_private_insert" on storage.objects for insert to authenticated
+      with check (
+        bucket_id = 'gageh-private'
+        and (public.is_admin() or (storage.foldername(name))[1] = auth.uid()::text or (storage.foldername(name))[1] = 'pax')
+      )
+  $p$;
 
-drop policy if exists "gageh_private_pax_insert" on storage.objects;
-create policy "gageh_private_pax_insert" on storage.objects for insert to anon
-  with check (
-    bucket_id = 'gageh-private'
-    and (storage.foldername(name))[1] in ('pax', 'anon')
-  );
+  execute 'drop policy if exists "gageh_private_pax_insert" on storage.objects';
+  execute $p$
+    create policy "gageh_private_pax_insert" on storage.objects for insert to anon
+      with check (
+        bucket_id = 'gageh-private'
+        and (storage.foldername(name))[1] in ('pax', 'anon')
+      )
+  $p$;
 
-drop policy if exists "gageh_private_update" on storage.objects;
-create policy "gageh_private_update" on storage.objects for update to anon, authenticated
-  using (
-    bucket_id = 'gageh-private'
-    and (
-      public.is_admin()
-      or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
-      or (storage.foldername(name))[1] in ('pax', 'anon')
-    )
-  );
+  execute 'drop policy if exists "gageh_private_update" on storage.objects';
+  execute $p$
+    create policy "gageh_private_update" on storage.objects for update to anon, authenticated
+      using (
+        bucket_id = 'gageh-private'
+        and (
+          public.is_admin()
+          or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
+          or (storage.foldername(name))[1] in ('pax', 'anon')
+        )
+      )
+  $p$;
 
-drop policy if exists "gageh_private_delete" on storage.objects;
-create policy "gageh_private_delete" on storage.objects for delete to authenticated
-  using (
-    bucket_id = 'gageh-private'
-    and (public.is_admin() or (storage.foldername(name))[1] = auth.uid()::text)
-  );
+  execute 'drop policy if exists "gageh_private_delete" on storage.objects';
+  execute $p$
+    create policy "gageh_private_delete" on storage.objects for delete to authenticated
+      using (
+        bucket_id = 'gageh-private'
+        and (public.is_admin() or (storage.foldername(name))[1] = auth.uid()::text)
+      )
+  $p$;
+exception when insufficient_privilege or others then
+  raise notice 'Skip storage.objects policies (dapat diatur via menu Storage Policies): %', sqlerrm;
+end;
+$$;
 
 -- ----------------------------------------------------------------------------
 -- 9. AKTIFKAN SUPABASE REALTIME (SINKRON LANGSUNG / INSTAN)
@@ -1320,16 +1443,20 @@ declare
   ];
 begin
   foreach tbl in array tbls loop
-    if not exists (
-      select 1
-      from pg_publication_tables
-      where pubname = 'supabase_realtime'
-        and schemaname = 'public'
-        and tablename = tbl
-    ) then
-      execute format('alter publication supabase_realtime add table public.%I', tbl);
-    end if;
-    execute format('alter table public.%I replica identity full', tbl);
+    begin
+      if not exists (
+        select 1
+        from pg_publication_tables
+        where pubname = 'supabase_realtime'
+          and schemaname = 'public'
+          and tablename = tbl
+      ) then
+        execute format('alter publication supabase_realtime add table public.%I', tbl);
+      end if;
+      execute format('alter table public.%I replica identity full', tbl);
+    exception when insufficient_privilege or others then
+      raise notice 'Skip realtime alter on %: %', tbl, sqlerrm;
+    end;
   end loop;
 end;
 $$;
