@@ -8617,6 +8617,50 @@
             }
         }
 
+        const DRIVER_ONLINE_HEARTBEAT_INTERVAL_MS = 25000;
+        const DRIVER_LAST_SEEN_TOLERANCE_MS = 180000; // 3 menit (UTC epoch ms)
+        let driverHeartbeatTimer = null;
+
+        function normalizeServerKey(val) {
+            return String(val ?? DEFAULT_ACCOUNT_SERVER).trim().toLowerCase() || String(DEFAULT_ACCOUNT_SERVER).trim().toLowerCase();
+        }
+
+        function toUtcEpochMs(val) {
+            if (val === null || val === undefined || val === '') return 0;
+            if (typeof val === 'number' && Number.isFinite(val)) return val < 1e12 ? val * 1000 : val;
+            if (typeof val === 'string') {
+                const trimmed = val.trim();
+                if (!trimmed) return 0;
+                const asNum = Number(trimmed);
+                if (Number.isFinite(asNum) && asNum > 0) return asNum < 1e12 ? asNum * 1000 : asNum;
+                const parsed = Date.parse(trimmed);
+                return Number.isNaN(parsed) ? 0 : parsed;
+            }
+            if (typeof val?.toMillis === 'function') return Number(val.toMillis()) || 0;
+            if (typeof val?.seconds === 'number') return val.seconds * 1000;
+            return 0;
+        }
+
+        function stopDriverHeartbeatLoop() {
+            if (driverHeartbeatTimer) {
+                clearInterval(driverHeartbeatTimer);
+                driverHeartbeatTimer = null;
+            }
+        }
+
+        function startDriverHeartbeatLoop() {
+            if (driverHeartbeatTimer) return;
+            driverHeartbeatTimer = setInterval(() => {
+                if (isLoggingOut || appState.role !== 'driver' || !appState.userData?.id || !appState.userData?.isOnline) {
+                    stopDriverHeartbeatLoop();
+                    return;
+                }
+                if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+                // Tetap kirim heartbeat setiap 25 detik walau layar redup / koneksi lemah
+                syncAccountTelemetryToAdmin(false).catch(() => {});
+            }, DRIVER_ONLINE_HEARTBEAT_INTERVAL_MS);
+        }
+
         async function syncAccountTelemetryToAdmin(forceSync = false) {
             if (!db || !appState.role || !appState.userData || !appState.userData.id) return;
             if (isAccountCurrentlySuspended || isAccountSuspendedData(appState.userData)) return;
@@ -8627,10 +8671,11 @@
             const locUpdatedAt = Number(appState.location.updatedAt) || nowMs;
             const locLabel = getCurrentLocationLabel();
             const serverCode = getActiveAccountServer();
+            const serverNorm = normalizeServerKey(serverCode);
             const driverHasOngoingTx = appState.role === 'driver'
                 ? !!(appState.activeOrderId && (!appState.activeOrderData || ['accepted', 'arrived'].includes(appState.activeOrderData.status)))
                 : false;
-            const statusSig = `${appState.role}:${appState.userData.id}:${(appState.role === 'driver' || appState.role === 'merchant') ? !!appState.userData.isOnline : true}:${driverHasOngoingTx}:${serverCode}`;
+            const statusSig = `${appState.role}:${appState.userData.id}:${(appState.role === 'driver' || appState.role === 'merchant') ? !!appState.userData.isOnline : true}:${driverHasOngoingTx}:${serverNorm}`;
             const statusChanged = statusSig !== lastTelemetrySentState.statusSig;
             const hasValidCoords = Number.isFinite(lat) && Number.isFinite(lng);
             const hasPrevCoords = Number.isFinite(lastTelemetrySentState.lat) && Number.isFinite(lastTelemetrySentState.lng);
@@ -8640,11 +8685,7 @@
             const elapsedMs = nowMs - lastTelemetrySyncMs;
             if (!forceSync && !statusChanged) {
                 if (appState.role === 'driver' && appState.userData.isOnline) {
-                    if (driverHasOngoingTx) {
-                        if (!((movedMeters >= 40 && elapsedMs >= 25000) || elapsedMs >= 90000)) return;
-                    } else {
-                        if (!((movedMeters >= 100 && elapsedMs >= 90000) || elapsedMs >= 300000)) return;
-                    }
+                    if (elapsedMs < DRIVER_ONLINE_HEARTBEAT_INTERVAL_MS) return;
                 } else {
                     if (!((movedMeters >= 120 && elapsedMs >= 120000) || elapsedMs >= 360000)) return;
                 }
@@ -8652,24 +8693,29 @@
             lastTelemetrySyncMs = nowMs;
             lastTelemetrySentState = { lat: hasValidCoords ? lat : null, lng: hasValidCoords ? lng : null, statusSig };
             const verMeta = getAppRuntimeVersionMeta();
+            const isOnlineFlag = (appState.role === 'driver' || appState.role === 'merchant') ? !!appState.userData.isOnline : true;
             const telemetryPayload = {
                 accountId: appState.userData.id,
                 accountName: appState.userData.name || '-',
                 role: appState.role,
                 server: serverCode,
+                server_id: serverNorm,
                 lat: isNaN(lat) ? -1.1167 : lat,
                 lng: isNaN(lng) ? 100.7833 : lng,
                 accuracy: Number.isFinite(acc) ? Math.round(acc) : null,
                 locUpdatedAt,
                 kecamatan: locLabel,
                 currentLocation: locLabel,
-                isOnline: (appState.role === 'driver' || appState.role === 'merchant') ? !!appState.userData.isOnline : true,
+                isOnline: isOnlineFlag,
+                is_online: isOnlineFlag,
                 isBusy: driverHasOngoingTx,
                 vehicle: appState.role === 'driver' ? (appState.userData.vehicle || null) : null,
                 plat: appState.role === 'driver' ? (appState.userData.plat || null) : null,
                 ...verMeta,
                 updatedAt: nowMs,
-                lastSeen: nowMs
+                updated_at: new Date(nowMs).toISOString(),
+                lastSeen: nowMs,
+                last_seen: nowMs
             };
             try {
                 await ensureFirebaseAuth();
@@ -8685,10 +8731,15 @@
                     kecamatan: locLabel,
                     currentLocation: locLabel,
                     server: serverCode,
+                    server_id: serverNorm,
                     ...verMeta,
+                    updatedAt: nowMs,
+                    updated_at: new Date(nowMs).toISOString(),
                     lastSeen: nowMs,
+                    last_seen: nowMs,
                     ...(appState.role === 'driver' ? {
                         isOnline: !!appState.userData.isOnline,
+                        is_online: !!appState.userData.isOnline,
                         isBusy: driverHasOngoingTx,
                         activeOrderId: driverHasOngoingTx ? appState.activeOrderId : null
                     } : {}),
@@ -8702,9 +8753,14 @@
                 } else if (appState.role === 'merchant') {
                     const merchTelemetry = {
                         isOnline: !!appState.userData.isOnline,
+                        is_online: !!appState.userData.isOnline,
                         server: serverCode,
+                        server_id: serverNorm,
                         ...verMeta,
+                        updatedAt: nowMs,
+                        updated_at: new Date(nowMs).toISOString(),
                         lastSeen: nowMs,
+                        last_seen: nowMs,
                         ...(nativeFcmToken ? { fcmToken: nativeFcmToken } : {})
                     };
                     await writeMerchantDocSafe(appState.userData.id, merchTelemetry, true);
@@ -9559,8 +9615,8 @@
         };
 
         const LIGHT_SEARCH_DRIVER_FIELDS = [
-            'id', 'name', 'wa', 'plat', 'vehicle', 'server', 'balance', 'isOnline', 'isBusy',
-            'activeOrderId', 'lat', 'lng', 'locUpdatedAt', 'lastSeen', 'activationStatus',
+            'id', 'name', 'wa', 'plat', 'vehicle', 'server', 'server_id', 'kecamatan', 'balance', 'isOnline', 'is_online', 'isBusy',
+            'activeOrderId', 'lat', 'lng', 'locUpdatedAt', 'lastSeen', 'last_seen', 'updatedAt', 'updated_at', 'activationStatus',
             'isActivated', 'isSuspended', 'status', 'deletedByAdmin', 'hasFormalPhotoCached'
         ];
         const LIGHT_BUSY_ORDER_FIELDS = ['driverId', 'status', 'trxId'];
@@ -9571,31 +9627,43 @@
                 () => runFirestoreQueryViaRest('orders', 'status', 'IN', encodeFirestoreRestValue(['accepted', 'arrived']), 80, timeoutMs, LIGHT_BUSY_ORDER_FIELDS),
                 () => db ? getPublicCol('orders').where('status', 'in', ['accepted', 'arrived']).limit(80).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), trxId: d.data().trxId || d.id }))) : Promise.reject(new Error('No SDK')),
                 timeoutMs
-            ).catch(() => []);
+            ).catch((err) => {
+                console.error('[DriverSearch] Query active orders gagal:', err?.httpStatus || err?.code || '', err?.message || err);
+                return [];
+            });
             return Array.isArray(rows) ? rows : [];
         }
 
         function fetchOrderSearchContext(timeoutMs = 5500) {
             if (orderSearchPrefetchState.inFlight) return orderSearchPrefetchState.inFlight;
             const task = (async () => {
-                // Firestore Single Source of Truth dengan query terfilter & limit
+                let driversError = null;
+                const driversPromise = raceServerFirestoreQuery(
+                    () => runFirestoreQueryViaRest('drivers', 'isOnline', 'EQUAL', encodeFirestoreRestValue(true), 100, timeoutMs, LIGHT_SEARCH_DRIVER_FIELDS),
+                    () => db ? getPublicCol('drivers').where('isOnline', '==', true).limit(100).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
+                    timeoutMs
+                ).catch((err) => {
+                    driversError = err || new Error('Query driver gagal');
+                    console.error('[DriverSearch] Query drivers gagal (cek RLS/permission/koneksi/timeout):', err?.httpStatus || err?.code || '', err?.message || err);
+                    return [];
+                });
+
                 const [driversList, activeOrdersList] = await Promise.all([
-                    raceServerFirestoreQuery(
-                        () => runFirestoreQueryViaRest('drivers', 'isOnline', 'EQUAL', encodeFirestoreRestValue(true), 100, timeoutMs, LIGHT_SEARCH_DRIVER_FIELDS),
-                        () => db ? getPublicCol('drivers').where('isOnline', '==', true).limit(100).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
-                        timeoutMs
-                    ).catch(() => []),
+                    driversPromise,
                     fetchActiveBusyOrdersSafe(timeoutMs)
                 ]);
 
                 const result = {
                     fetchedAt: Date.now(),
                     drivers: Array.isArray(driversList) ? driversList : [],
-                    activeOrders: Array.isArray(activeOrdersList) ? activeOrdersList : []
+                    activeOrders: Array.isArray(activeOrdersList) ? activeOrdersList : [],
+                    driversError
                 };
-                orderSearchPrefetchState.fetchedAt = result.fetchedAt;
-                orderSearchPrefetchState.drivers = result.drivers;
-                orderSearchPrefetchState.activeOrders = result.activeOrders;
+                if (!driversError) {
+                    orderSearchPrefetchState.fetchedAt = result.fetchedAt;
+                    orderSearchPrefetchState.drivers = result.drivers;
+                    orderSearchPrefetchState.activeOrders = result.activeOrders;
+                }
                 return result;
             })().finally(() => {
                 if (orderSearchPrefetchState.inFlight === task) {
@@ -9618,24 +9686,51 @@
                     busyDriverIds.add(String(o.driverId).trim());
                 }
             });
+            const normPaxServer = normalizeServerKey(paxServer);
+            const normVehicleNeeded = String(vehicleNeeded || '').trim().toLowerCase();
+            const nowUtcMs = Date.now();
+            const filterStats = { total: 0, offline: 0, suspended: 0, noPhoto: 0, notActivated: 0, busy: 0, lowBalance: 0, wrongVehicle: 0, wrongServer: 0, stale: 0 };
             const availableDrivers = [];
             (driversList || []).forEach(d => {
                 if (!d) return;
+                filterStats.total++;
                 const drvId = String(d.id || '').trim();
                 if (!drvId) return;
-                const drvServer = String(d.server || DEFAULT_ACCOUNT_SERVER).trim();
+                const drvServerRaw = d.server_id || d.server || DEFAULT_ACCOUNT_SERVER;
+                const normDrvServer = normalizeServerKey(drvServerRaw);
+                const isOnlineFlag = Boolean(d.isOnline === true || d.is_online === true || String(d.status || '').trim().toLowerCase() === 'online');
                 const hasActiveOnDoc = Boolean(d.isBusy) || Boolean(d.activeOrderId);
-                if (!isAccountSuspendedData(d) && !d.deletedByAdmin && d.status !== 'deleted' && hasDriverFormalPhoto(d) && isDriverActivatedByAdmin(d) && d.isOnline && !hasActiveOnDoc && !busyDriverIds.has(drvId) && Number(d.balance || 0) >= 1500 && d.vehicle === vehicleNeeded && drvServer === paxServer) {
-                    const drvLat = Number(d.lat);
-                    const drvLng = Number(d.lng);
-                    const hasValidCoords = Number.isFinite(drvLat) && Number.isFinite(drvLng) && Math.abs(drvLat) > 0.0001 && Math.abs(drvLng) > 0.0001;
-                    const distKm = hasValidCoords ? calculateDistance(paxLat, paxLng, drvLat, drvLng) : 999999;
-                    availableDrivers.push({ ...d, id: drvId, hasValidCoords, distance: distKm });
-                }
+                const normDrvVehicle = String(d.vehicle || '').trim().toLowerCase();
+                const lastSeenUtcMs = Math.max(
+                    toUtcEpochMs(d.lastSeen),
+                    toUtcEpochMs(d.last_seen),
+                    toUtcEpochMs(d.locUpdatedAt),
+                    toUtcEpochMs(d.updatedAt),
+                    toUtcEpochMs(d.updated_at)
+                );
+                // Toleransi 3 menit (UTC epoch ms) hanya bila timestamp lastSeen valid & tidak di masa depan jauh
+                const isStale = lastSeenUtcMs > 0 && (nowUtcMs - lastSeenUtcMs) > DRIVER_LAST_SEEN_TOLERANCE_MS;
+                if (isAccountSuspendedData(d) || d.deletedByAdmin || String(d.status || '').trim().toLowerCase() === 'deleted') { filterStats.suspended++; return; }
+                if (!isOnlineFlag) { filterStats.offline++; return; }
+                if (!hasDriverFormalPhoto(d)) { filterStats.noPhoto++; return; }
+                if (!isDriverActivatedByAdmin(d)) { filterStats.notActivated++; return; }
+                if (hasActiveOnDoc || busyDriverIds.has(drvId)) { filterStats.busy++; return; }
+                if (Number(d.balance || 0) < 1500) { filterStats.lowBalance++; return; }
+                if (normDrvVehicle !== normVehicleNeeded) { filterStats.wrongVehicle++; return; }
+                if (normDrvServer !== normPaxServer) { filterStats.wrongServer++; return; }
+                if (isStale) { filterStats.stale++; return; }
+                const drvLat = Number(d.lat);
+                const drvLng = Number(d.lng);
+                const hasValidCoords = Number.isFinite(drvLat) && Number.isFinite(drvLng) && Math.abs(drvLat) > 0.0001 && Math.abs(drvLng) > 0.0001;
+                const distKm = hasValidCoords ? calculateDistance(paxLat, paxLng, drvLat, drvLng) : 999999;
+                availableDrivers.push({ ...d, id: drvId, hasValidCoords, distance: distKm });
             });
+            if (filterStats.total > 0 && availableDrivers.length === 0) {
+                console.warn('[DriverSearch] Driver online ditemukan tetapi tersaring:', { paxServer: normPaxServer, vehicleNeeded: normVehicleNeeded, ...filterStats });
+            }
             availableDrivers.sort((a, b) => {
                 if (Math.abs(a.distance - b.distance) > 0.0001) return a.distance - b.distance;
-                return (Number(b.locUpdatedAt || b.lastSeen || 0) - Number(a.locUpdatedAt || a.lastSeen || 0));
+                return (Math.max(toUtcEpochMs(b.locUpdatedAt), toUtcEpochMs(b.lastSeen), toUtcEpochMs(b.last_seen)) - Math.max(toUtcEpochMs(a.locUpdatedAt), toUtcEpochMs(a.lastSeen), toUtcEpochMs(a.last_seen)));
             });
             return availableDrivers;
         }
@@ -9794,9 +9889,14 @@
                         paxServer
                     );
 
+                    let activeDriversErr = searchCtx?.driversError || null;
                     if (availableDrivers.length === 0 && searchCtx?.fromPrefetch) {
-                        const freshCtx = await liveSearchPromise.catch(() => null);
+                        const freshCtx = await liveSearchPromise.catch((err) => {
+                            activeDriversErr = err || activeDriversErr;
+                            return null;
+                        });
                         if (freshCtx) {
+                            activeDriversErr = freshCtx.driversError || null;
                             availableDrivers = findAvailableDriversFromContext(
                                 freshCtx.drivers,
                                 freshCtx.activeOrders,
@@ -9819,6 +9919,10 @@
 
                     if (availableDrivers.length === 0) {
                         closeModal('modal-order-form');
+                        if (activeDriversErr) {
+                            console.error('[DriverSearch] Gagal memuat daftar driver:', activeDriversErr);
+                            return showDialog('Gagal Memuat Driver', `Terjadi kendala saat mengambil data driver dari server (${activeDriversErr.message || activeDriversErr.httpStatus || 'timeout/permission'}). Periksa koneksi internet Anda lalu coba lagi.`, 'error');
+                        }
                         return showDialog('Driver Tidak Tersedia', `Maaf, belum ada mitra driver ${vehicleNeeded} yang bebas & aktif di Server ${paxServer} saat ini.`, 'error');
                     }
 
@@ -11706,11 +11810,17 @@
                 setPersistentDriverBalance(appState.userData.id, Number(appState.userData.balance) || 0);
             }
             if (appState.userData && appState.userData.isOnline && appState.userData.balance >= 1500 && !isAccountSuspendedData(appState.userData) && hasDriverFormalPhoto(appState.userData) && isDriverActivatedByAdmin(appState.userData)) {
+                const nowMs = Date.now();
+                const srvCode = getActiveAccountServer();
                 const onlineLocPatch = {
-                    isOnline: true, isOnlineUpdatedAt: Date.now(), lat: appState.location.lat, lng: appState.location.lng,
-                    kecamatan: getCurrentLocationLabel(), currentLocation: getCurrentLocationLabel(), server: getActiveAccountServer(), lastSeen: Date.now()
+                    isOnline: true, is_online: true, isOnlineUpdatedAt: nowMs, lat: appState.location.lat, lng: appState.location.lng,
+                    kecamatan: getCurrentLocationLabel(), currentLocation: getCurrentLocationLabel(), server: srvCode, server_id: normalizeServerKey(srvCode),
+                    lastSeen: nowMs, last_seen: nowMs, updatedAt: nowMs, updated_at: new Date(nowMs).toISOString()
                 };
                 writeDriverDocSafe(appState.userData.id, onlineLocPatch, true).catch(() => {});
+                startDriverHeartbeatLoop();
+            } else {
+                stopDriverHeartbeatLoop();
             }
             if (appState.activeOrderId && appState.activeOrderData && ['accepted', 'arrived'].includes(appState.activeOrderData.status)) {
                 updateActiveDrawerUI(appState.activeOrderData);
@@ -12010,12 +12120,16 @@
                 updateDriverUI(appState.userData);
                 await ensureFirebaseAuth();
                 const currFcmToken = getNativeFcmToken();
+                const srvCode = getActiveAccountServer();
                 const driverUpdateFields = {
-                    isOnline: wantOnline, isOnlineUpdatedAt: onlineChangedAt, lat: appState.location.lat, lng: appState.location.lng,
-                    kecamatan: getCurrentLocationLabel(), currentLocation: getCurrentLocationLabel(), server: getActiveAccountServer(), lastSeen: onlineChangedAt,
+                    isOnline: wantOnline, is_online: wantOnline, isOnlineUpdatedAt: onlineChangedAt, lat: appState.location.lat, lng: appState.location.lng,
+                    kecamatan: getCurrentLocationLabel(), currentLocation: getCurrentLocationLabel(), server: srvCode, server_id: normalizeServerKey(srvCode),
+                    lastSeen: onlineChangedAt, last_seen: onlineChangedAt, updatedAt: onlineChangedAt, updated_at: new Date(onlineChangedAt).toISOString(),
                     ...(currFcmToken ? { fcmToken: currFcmToken } : {})
                 };
                 await writeDriverDocSafe(appState.userData.id, driverUpdateFields, true);
+                if (wantOnline) startDriverHeartbeatLoop();
+                else stopDriverHeartbeatLoop();
                 syncAccountTelemetryToAdmin(true).catch(() => {});
                 if (wantOnline && !window.__exactAlarmPrompted && hasNativeAndroidBridge() &&
                     typeof window.AndroidBridge.canScheduleExactBackgroundAlarms === 'function' &&
@@ -14785,7 +14899,8 @@
                         echoCancellation: true,
                         noiseSuppression: true,
                         autoGainControl: true,
-                        channelCount: 1
+                        channelCount: 1,
+                        sampleRate: 16000
                     },
                     video: false
                 });
@@ -14816,11 +14931,12 @@
                 if (!opusPayload) return sdp;
                 const wantedParams = {
                     minptime: '10',
+                    ptime: '20',
                     useinbandfec: '1',
-                    usedtx: '1',
+                    usedtx: '0',
                     stereo: '0',
                     'sprop-stereo': '0',
-                    maxaveragebitrate: '22000',
+                    maxaveragebitrate: '16000',
                     cbr: '0'
                 };
                 let fmtpIdx = -1;
@@ -14851,10 +14967,12 @@
                 }
                 const audioIdx = lines.findIndex(l => l.startsWith('m=audio '));
                 if (audioIdx !== -1) {
-                    const hasBw = lines.slice(audioIdx + 1, audioIdx + 8).some(l => l.startsWith('b=AS:'));
-                    if (!hasBw) {
+                    const bwIdx = lines.findIndex((l, idx) => idx > audioIdx && idx < audioIdx + 8 && l.startsWith('b=AS:'));
+                    if (bwIdx !== -1) {
+                        lines[bwIdx] = 'b=AS:20';
+                    } else {
                         const cIdx = lines.findIndex((l, idx) => idx > audioIdx && idx < audioIdx + 6 && l.startsWith('c='));
-                        lines.splice((cIdx !== -1 ? cIdx : audioIdx) + 1, 0, 'b=AS:28');
+                        lines.splice((cIdx !== -1 ? cIdx : audioIdx) + 1, 0, 'b=AS:20');
                     }
                 }
                 return lines.join('\r\n');
@@ -14871,7 +14989,7 @@
                 try {
                     const params = sender.getParameters();
                     if (params && Array.isArray(params.encodings) && params.encodings.length > 0) {
-                        params.encodings[0].maxBitrate = 24000;
+                        params.encodings[0].maxBitrate = 16000;
                         await sender.setParameters(params);
                     }
                 } catch (_) {}
@@ -15126,7 +15244,7 @@
             if (peerConnection) { try { peerConnection.close(); } catch (e) {} peerConnection = null; }
             seenRemoteCallIceKeys.clear();
             remoteAudioStream = null; currentCallRole = null; remoteOfferApplied = false; remoteAnswerApplied = false; pendingIceCandidates = []; isMicMuted = false; activeCallSessionId = null; isAnsweringVoiceCall = false; lastHandledOfferUpdatedAt = 0; lastIceRestartAtMs = 0; iceRestartAttempts = 0;
-            const remoteAudioEl = document.getElementById('remote-voice-audio');
+            const remoteAudioEl = document.getElementById('remote-voice-audio') || document.getElementById('remoteAudio');
             if (remoteAudioEl) { remoteAudioEl.pause(); remoteAudioEl.srcObject = null; }
             const inCallCtrl = document.getElementById('in-call-controls');
             if (inCallCtrl) inCallCtrl.classList.add('hidden');
@@ -15159,12 +15277,13 @@
         async function triggerAutoIceRestart(pc, trxId, role, sessionId, reason = 'timeout') {
             if (!pc || peerConnection !== pc || pc.signalingState === 'closed' || currentCallStatus === 'ended') return;
             const nowMs = Date.now();
-            if ((nowMs - lastIceRestartAtMs) < 4000 || iceRestartAttempts >= 4) return;
+            const minCooldownMs = Math.min(12000, 4000 + Math.min(iceRestartAttempts, 4) * 2000);
+            if ((nowMs - lastIceRestartAtMs) < minCooldownMs) return;
             lastIceRestartAtMs = nowMs;
             iceRestartAttempts += 1;
             console.log(`[WebRTC Auto ICE Restart] role=${role} attempt=${iceRestartAttempts} reason=${reason}`);
             const hintEl = document.getElementById('call-audio-hint');
-            if (hintEl) hintEl.innerText = `Menyambung ulang jalur TURN/ICE (#${iceRestartAttempts})...`;
+            if (hintEl) hintEl.innerText = `Sinyal lemah, menyambung ulang audio (#${iceRestartAttempts})...`;
             if (role === 'caller') {
                 await triggerCallerIceRestart(trxId, sessionId);
             } else {
@@ -15343,9 +15462,10 @@
                     const hintEl = document.getElementById('call-audio-hint');
                     if (hintEl) hintEl.innerText = 'Sinyal lemah, menyambung ulang jalur suara...';
                     if (iceReconnectTimer) clearTimeout(iceReconnectTimer);
-                    const delay = (state === 'failed' || connState === 'failed') ? 350 : 2200;
+                    const delay = 4200; // Tunggu > 4 detik sebelum restartIce agar panggilan tidak putus saat sinyal lemah
                     iceReconnectTimer = setTimeout(() => {
-                        if (!peerConnection || peerConnection !== pc) return;
+                        iceReconnectTimer = null;
+                        if (!peerConnection || peerConnection !== pc || currentCallStatus === 'ended') return;
                         const stNow = pc.iceConnectionState;
                         const cnNow = pc.connectionState || '';
                         if (stNow !== 'disconnected' && stNow !== 'failed' && cnNow !== 'disconnected' && cnNow !== 'failed') return;
@@ -15390,7 +15510,7 @@
         };
 
         window.toggleCallSpeaker = () => {
-            const audioEl = document.getElementById('remote-voice-audio');
+            const audioEl = getRemoteVoiceAudioEl();
             isSpeakerLoud = !isSpeakerLoud;
             if (hasNativeAndroidBridge() && typeof window.AndroidBridge.setSpeakerphoneOn === 'function') {
                 window.AndroidBridge.setSpeakerphoneOn(isSpeakerLoud);
@@ -15999,6 +16119,7 @@
                 currentWatchedCallTrxId = null;
                 activeCallDocId = null;
                 if (typeof stopRtdbLiveSyncLoop === 'function') stopRtdbLiveSyncLoop();
+                if (typeof stopDriverHeartbeatLoop === 'function') stopDriverHeartbeatLoop();
                 if (typeof stopUserIncomingCallWatcher === 'function') stopUserIncomingCallWatcher();
                 appState.role = null; appState.userData = null; appState.activeOrderId = null; appState.activeOrderData = null;
                 if (typeof stopMerchantActiveOrdersChatWatchers === 'function') stopMerchantActiveOrdersChatWatchers();
@@ -18781,6 +18902,10 @@
                         availableDrivers = checked.filter(Boolean);
                     }
                     if (availableDrivers.length === 0) {
+                        if (liveCtx?.driversError) {
+                            console.error('[DriverSearch/Food] Gagal memuat daftar driver:', liveCtx.driversError);
+                            return showDialog('Gagal Memuat Driver', `Terjadi kendala saat mengambil data driver dari server (${liveCtx.driversError.message || liveCtx.driversError.httpStatus || 'timeout/permission'}). Periksa koneksi internet Anda lalu coba lagi.`, 'error');
+                        }
                         return showDialog('Driver Tidak Tersedia', `Maaf, belum ada driver motor yang bebas & aktif di Server ${paxServer} saat ini.`, 'error');
                     }
 

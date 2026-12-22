@@ -49,6 +49,8 @@ class WebAppBridge(
     private var audioFocusRequest: AudioFocusRequest? = null
     @Volatile
     private var isCallAudioActive: Boolean = false
+    @Volatile
+    private var lastSpeakerOn: Boolean = true
 
     @JavascriptInterface
     fun isNativeAndroidApp(): Boolean = true
@@ -659,6 +661,7 @@ class WebAppBridge(
     @JavascriptInterface
     fun setCallAudioMode(inCall: Boolean, speakerOn: Boolean) {
         isCallAudioActive = inCall
+        lastSpeakerOn = speakerOn
         mainHandler.post {
             onCallAudioStateChanged(inCall)
             val am = audioManager ?: return@post
@@ -679,14 +682,14 @@ class WebAppBridge(
                     }
                     am.mode = AudioManager.MODE_IN_COMMUNICATION
                     requestCallAudioFocus(am)
-                    applySpeakerRouting(am, speakerOn)
+                    applySpeakerRouting(am, lastSpeakerOn)
                     mainHandler.postDelayed({
                         if (isCallAudioActive) {
                             runCatching {
                                 am.isMicrophoneMute = false
                                 am.mode = AudioManager.MODE_IN_COMMUNICATION
                                 requestCallAudioFocus(am)
-                                applySpeakerRouting(am, speakerOn)
+                                applySpeakerRouting(am, lastSpeakerOn)
                             }
                         }
                     }, 240L)
@@ -702,9 +705,14 @@ class WebAppBridge(
 
     @JavascriptInterface
     fun setSpeakerphoneOn(speakerOn: Boolean) {
+        lastSpeakerOn = speakerOn
         mainHandler.post {
             val am = audioManager ?: return@post
             try {
+                if (isCallAudioActive) {
+                    am.mode = AudioManager.MODE_IN_COMMUNICATION
+                    requestCallAudioFocus(am)
+                }
                 applySpeakerRouting(am, speakerOn)
             } catch (_: Exception) {
             }

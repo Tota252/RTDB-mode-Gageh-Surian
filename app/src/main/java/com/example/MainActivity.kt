@@ -724,7 +724,7 @@ class MainActivity : ComponentActivity() {
             pendingWebPermissionRequest = null
             if (webReq != null) {
                 if (granted && webReq.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
-                    webReq.grant(webReq.resources)
+                    webReq.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
                 } else {
                     webReq.deny()
                 }
@@ -1066,7 +1066,7 @@ class MainActivity : ComponentActivity() {
                         ) == PackageManager.PERMISSION_GRANTED
 
                         if (hasMic) {
-                            request.grant(request.resources)
+                            request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
                         } else {
                             pendingWebPermissionRequest?.deny()
                             pendingWebPermissionRequest = request

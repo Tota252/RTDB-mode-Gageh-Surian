@@ -812,7 +812,19 @@
       if (row.name && !d.name) d.name = row.name;
       if (row.phone && !d.phone && !d.wa) d.phone = row.phone;
       if (row.status !== undefined) d.status = row.status;
-      if (row.is_online !== undefined) d.isOnline = Boolean(row.is_online);
+      if (row.is_online !== undefined) {
+        d.isOnline = Boolean(row.is_online);
+        d.is_online = Boolean(row.is_online);
+      } else if (d.isOnline === undefined && d.is_online !== undefined) {
+        d.isOnline = Boolean(d.is_online);
+      }
+      if (d.server_id && !d.server) d.server = String(d.server_id).trim();
+      if (d.server && !d.server_id) d.server_id = String(d.server).trim().toLowerCase();
+      const seenMs = toMs(d.lastSeen || d.last_seen || row.updated_at);
+      if (seenMs > 0) {
+        if (!d.lastSeen) d.lastSeen = seenMs;
+        if (!d.last_seen) d.last_seen = seenMs;
+      }
       if (row.balance !== undefined) d.balance = Number(row.balance) || 0;
       if (row.suspended_balance !== undefined) d.suspendedBalance = Number(row.suspended_balance) || 0;
       if (row.photo_url) { d.photo = d.photo || row.photo_url; d.photoUrl = d.photoUrl || row.photo_url; d.formalPhoto = d.formalPhoto || row.photo_url; }
@@ -933,13 +945,28 @@
       return s || null;
     };
     if (table === 'drivers') {
+      const onlineBool = Boolean(d.isOnline ?? d.is_online ?? false);
+      const seenMs = toMs(d.lastSeen || d.last_seen || d.updatedAt || nowIso) || Date.now();
+      d.isOnline = onlineBool;
+      d.is_online = onlineBool;
+      if (d.server !== undefined && d.server !== null) {
+        d.server = String(d.server).trim();
+        d.server_id = d.server.toLowerCase();
+      } else if (d.server_id !== undefined && d.server_id !== null) {
+        d.server_id = String(d.server_id).trim().toLowerCase();
+        d.server = d.server_id;
+      }
+      d.lastSeen = seenMs;
+      d.last_seen = seenMs;
+      d.updatedAt = toMs(d.updatedAt || d.updated_at || nowIso) || seenMs;
+      d.updated_at = toIso(d.updatedAt);
       const row = {
         id,
         email: cleanEmail(d.email),
         name: String(d.name || d.fullName || ''),
         phone: d.phone || d.wa || d.no_hp || null,
         status: String(d.status || (d.isActivated ? 'active' : 'pending')),
-        is_online: Boolean(d.isOnline ?? d.is_online ?? false),
+        is_online: onlineBool,
         balance: Math.round(Number(d.balance) || 0),
         suspended_balance: Math.round(Number(d.suspendedBalance) || 0),
         photo_url: d.photoUrl || d.formalPhoto || d.photo || null,
@@ -1279,7 +1306,15 @@
     const targetId = (table === 'order_messages' && parentId && !String(id).includes('__')) ? `${parentId}__${id}` : String(id);
     let existing = null;
     if (merge) {
-      try { existing = await getDocRaw(table, targetId, parentId); } catch (_) {}
+      try {
+        existing = await getDocRaw(table, targetId, parentId);
+      } catch (readErr) {
+        // Jangan menimpa is_online/status dengan default false saat pembacaan existing gagal sementara
+        console.warn('[SupabaseCompat merge read failed]', table, targetId, readErr?.httpStatus || '', readErr?.message || readErr);
+        if (table === 'drivers' || table === 'merchants' || table === 'passengers') {
+          throw readErr;
+        }
+      }
     }
     const scrubbedPatch = await scrubDataUrlsForWrite(table, targetId, patchData);
     const merged = mergeDocData(existing ? stripRawKeys(existing) : null, scrubbedPatch, merge);
