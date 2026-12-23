@@ -1473,7 +1473,7 @@
     </div>
 
     <!-- ADMIN BROADCAST MODAL (RASIO 4:5 + AUTO-CLOSE 5 DETIK + MULTI BROADCAST) -->
-    <div id="modal-broadcast" class="hidden fixed inset-0 bg-slate-950/85 z-[62] flex items-center justify-center p-4 animate-backdrop-fade" onclick="closeBroadcastModal()">
+    <div id="modal-broadcast" class="hidden fixed inset-0 bg-slate-950/85 z-[59] flex items-center justify-center p-4 animate-backdrop-fade" onclick="closeBroadcastModal()">
         <div class="w-full max-w-[340px] flex flex-col items-center animate-slide-up" onclick="event.stopPropagation()">
             <div id="broadcast-card-frame" class="w-full aspect-[4/5] max-h-[78dvh] relative rounded-3xl overflow-hidden bg-slate-900 shadow-2xl border border-white/20 select-none">
                 <div class="absolute top-0 inset-x-0 h-1 bg-white/20 z-30">
@@ -2796,6 +2796,11 @@
             const btn = document.getElementById('btn-settings-menu-merchant-active-orders');
             if (btn) btn.classList.toggle('hidden', appState.role !== 'merchant');
         };
+        window.suppressBroadcastForPriority = function(durationMs = 15000) {
+            const safeMs = Math.max(3000, Number(durationMs) || 15000);
+            window.__suppressBroadcastUntilMs = Math.max(Number(window.__suppressBroadcastUntilMs || 0), Date.now() + safeMs);
+            if (typeof window.closeBroadcastModal === 'function') window.closeBroadcastModal();
+        };
         window.openModal = function(id) {
             const priorityModals = new Set([
                 'modal-incoming-order', 'modal-merchant-order-popup', 'modal-voice-call',
@@ -2805,13 +2810,15 @@
             ]);
             const overlayModals = new Set([
                 'modal-active-detail', 'modal-chat-drawer', 'modal-merchant-order-drawer',
-                'modal-food-progress', 'modal-order-form', 'modal-cs', 'modal-square-cropper'
+                'modal-merchant-active-orders', 'modal-food-progress', 'modal-food-qris',
+                'modal-food-driver-found', 'modal-order-form', 'modal-cs', 'modal-square-cropper'
             ]);
             if (priorityModals.has(id) || overlayModals.has(id)) {
                 if (priorityModals.has(id)) {
-                    window.__suppressBroadcastUntilMs = Math.max(Number(window.__suppressBroadcastUntilMs || 0), Date.now() + 15000);
+                    window.suppressBroadcastForPriority(15000);
+                } else if (typeof window.closeBroadcastModal === 'function') {
+                    window.closeBroadcastModal();
                 }
-                if (typeof window.closeBroadcastModal === 'function') window.closeBroadcastModal();
             }
             const el = document.getElementById(id);
             if (el) {
@@ -3669,10 +3676,14 @@
         async function sendAndroidSystemNotification(title, body, tag = 'gageh-surian-alert', urgent = false, payloadObj = null) {
             try {
                 const tagStr = String(tag || '');
-                const isImportantAlert = Boolean(urgent) || /^(fcm-)?(inc|merch-order|call|chat|acct|admin-push|ota|food-verified|food-arrived|topup)-/i.test(tagStr);
+                const isImportantAlert = Boolean(urgent) || /^(fcm-)?(inc|merch-order|merch-wait|merch-drv-arr|merch-handoff|merch-done|merch-cancel|merch-act|merch-rej|merch-bal|merch-menu|call|chat|acct|account|admin-push|ota|food-verified|food-arrived|topup|pax-status|pax-reactivated|pax-done|pax-cancel|pax-nodrv|drv-cancel|drv-bal|drv-act|drv-rej|drv-force-update|oos)-/i.test(tagStr);
                 if (isImportantAlert) {
-                    window.__suppressBroadcastUntilMs = Math.max(Number(window.__suppressBroadcastUntilMs || 0), Date.now() + 15000);
-                    if (typeof window.closeBroadcastModal === 'function') window.closeBroadcastModal();
+                    if (typeof window.suppressBroadcastForPriority === 'function') {
+                        window.suppressBroadcastForPriority(15000);
+                    } else {
+                        window.__suppressBroadcastUntilMs = Math.max(Number(window.__suppressBroadcastUntilMs || 0), Date.now() + 15000);
+                        if (typeof window.closeBroadcastModal === 'function') window.closeBroadcastModal();
+                    }
                 }
                 if (hasNativeAndroidBridge()) {
                     const payloadJson = payloadObj ? JSON.stringify(payloadObj) : '';
@@ -4757,8 +4768,9 @@
                     const rawServer = String(item.server || item.serverId || 'all').trim();
                     const srvLower = rawServer.toLowerCase();
                     if (rawServer && srvLower !== 'all' && srvLower !== 'semua' && rawServer !== '*' && myServer && myServer !== 'SUSPEND') {
-                        const allowedServers = rawServer.split(',').map(s => s.trim()).filter(Boolean);
-                        if (allowedServers.length > 0 && !allowedServers.includes(myServer)) return;
+                        const normMyServer = typeof normalizeServerKey === 'function' ? normalizeServerKey(myServer) : myServer.replace(/^server\s+/i, '').trim().toLowerCase();
+                        const allowedServers = rawServer.split(',').map(s => (typeof normalizeServerKey === 'function' ? normalizeServerKey(s) : s.replace(/^server\s+/i, '').trim().toLowerCase())).filter(Boolean);
+                        if (allowedServers.length > 0 && !allowedServers.includes(normMyServer)) return;
                     }
 
                     const rawVideo = item.videoUrl || item.videoData || item.mediaVideoUrl || '';
@@ -4841,7 +4853,11 @@
             };
 
             const showTextPoster = () => {
-                imgEl?.classList.add('hidden');
+                if (imgEl) {
+                    imgEl.onerror = null;
+                    imgEl.classList.add('hidden');
+                    imgEl.removeAttribute('src');
+                }
                 stopVideoEl();
                 capBar?.classList.add('hidden');
                 if (posterTitleEl) posterTitleEl.innerText = item.title || 'Info Gageh Surian';
@@ -5016,12 +5032,15 @@
             if (appState.role === 'driver' && appState.incomingOrderData) return false;
             if (appState.role === 'merchant' && typeof activeMerchantPopupOrder !== 'undefined' && activeMerchantPopupOrder) return false;
             if ((typeof activeCallDocId !== 'undefined' && activeCallDocId) || (typeof activeCallSessionId !== 'undefined' && activeCallSessionId)) return false;
+            if (typeof currentCallId !== 'undefined' && currentCallId && typeof currentCallStatus !== 'undefined' && currentCallStatus !== 'ended') return false;
             const blockIds = [
+                'app-startup-loader',
                 'modal-maintenance-mode', 'modal-force-update', 'modal-account-suspended',
                 'modal-driver-photo-required', 'modal-driver-pending-activation', 'modal-merchant-pending-activation',
                 'modal-incoming-order', 'modal-merchant-order-popup', 'modal-voice-call', 'modal-dialog',
                 'modal-square-cropper', 'modal-driver-register-form', 'modal-merchant-register-form',
-                'modal-chat-drawer', 'modal-active-detail', 'modal-merchant-order-drawer'
+                'modal-chat-drawer', 'modal-active-detail', 'modal-merchant-order-drawer',
+                'modal-merchant-active-orders', 'modal-food-progress', 'modal-food-qris', 'modal-food-driver-found'
             ];
             for (const id of blockIds) {
                 const el = document.getElementById(id);
@@ -5030,79 +5049,99 @@
             return true;
         }
 
+        let inFlightBroadcastRefreshPromise = null;
         async function refreshAndShowBroadcastsOnOpen(resetIndex = true, forceRefresh = false) {
-            if (window.__openedFromNotifClick || !canShowBroadcastNow()) return;
-            if (activeBroadcastList.length > 0) {
+            if (window.__openedFromNotifClick) return;
+            const canShowInitial = canShowBroadcastNow();
+            if (canShowInitial && activeBroadcastList.length > 0) {
                 openBroadcastModalWithTimer(resetIndex);
+            }
+
+            if (inFlightBroadcastRefreshPromise) {
+                await inFlightBroadcastRefreshPromise.catch(() => {});
+                if (activeBroadcastList.length > 0 && !window.__openedFromNotifClick && canShowBroadcastNow()) {
+                    openBroadcastModalWithTimer(resetIndex);
+                }
+                return;
             }
 
             const now = Date.now();
             const liveCfgReady = Boolean(unsubBroadcasts && unsubAppConfigUpdate && unsubServerConfigsUpdate);
-            const minFetchGap = forceRefresh ? 5000 : (activeBroadcastList.length > 0 && liveCfgReady ? 45000 : 8000);
+            const minFetchGap = forceRefresh ? 3000 : (activeBroadcastList.length > 0 && liveCfgReady ? 45000 : 8000);
             if ((now - lastBroadcastFetchMs) < minFetchGap) return;
-            lastBroadcastFetchMs = now;
-            try {
-                await ensureFirebaseAuth().catch(() => {});
-                const [bcastRows, notifRows, fsFoodCfg, fsUpdCfg, fsOtaCfg, srvRows] = await Promise.all([
-                    raceServerFirestoreQuery(
-                        () => runFirestoreQueryViaRest('broadcasts', undefined, 'EQUAL', undefined, 40, 4000),
-                        () => db ? getPublicCol('broadcasts').limit(40).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))) : Promise.reject(new Error('No SDK')),
-                        4200
-                    ).catch(() => null),
-                    raceServerFirestoreQuery(
-                        () => runFirestoreQueryViaRest('status_notifications', undefined, 'EQUAL', undefined, 40, 4000),
-                        () => db ? getPublicCol('status_notifications').limit(40).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))) : Promise.reject(new Error('No SDK')),
-                        4200
-                    ).catch(() => null),
-                    fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3500).catch(() => null),
-                    fetchFirestoreDocViaRestSafe('app_config', 'driver_update', 3500).catch(() => null),
-                    fetchFirestoreDocViaRestSafe('app_config', 'web_ota', 3500).catch(() => null),
-                    raceServerFirestoreQuery(
-                        () => runFirestoreQueryViaRest('server_configs', undefined, 'EQUAL', undefined, 30, 3800),
-                        () => db ? getPublicCol('server_configs').limit(30).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))) : Promise.reject(new Error('No SDK')),
-                        4000
-                    ).catch(() => null)
-                ]);
-                if (Array.isArray(notifRows)) {
-                    const nList = notifRows.filter((d) => d && typeof d === 'object').sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
-                    cachedAdminStatusNotifs = nList.slice(0, 20);
-                    if (typeof processAdminStatusNotifications === 'function') processAdminStatusNotifications(cachedAdminStatusNotifs);
-                }
-                if (Array.isArray(srvRows)) {
-                    srvRows.forEach((data) => {
-                        const id = String(data?.serverId || data?.id || data?.docId || '').trim();
-                        if (id && data && typeof data === 'object') globalConfigUpdateDocs[`server_configs:${id}`] = data;
-                    });
-                }
-                if (fsFoodCfg && typeof fsFoodCfg === 'object') {
-                    globalConfigUpdateDocs['app_config:food_config'] = fsFoodCfg;
-                    if (typeof applyFoodConfigFromRemoteDoc === 'function') applyFoodConfigFromRemoteDoc(fsFoodCfg);
-                }
-                if (fsUpdCfg && typeof fsUpdCfg === 'object') globalConfigUpdateDocs['app_config:driver_update'] = fsUpdCfg;
-                if (fsOtaCfg && typeof fsOtaCfg === 'object') globalConfigUpdateDocs['app_config:web_ota'] = fsOtaCfg;
-                if (evaluateAdminUpdateState() || isAppMaintenanceActive) return;
 
-                const rawList = [];
-                if (Array.isArray(bcastRows)) bcastRows.forEach((d) => { if (d && typeof d === 'object') rawList.push(d); });
-                if (globalConfigUpdateDocs['app_config:broadcast'] && typeof globalConfigUpdateDocs['app_config:broadcast'] === 'object') {
-                    rawList.push({ id: 'broadcast', ...globalConfigUpdateDocs['app_config:broadcast'] });
-                }
-                const normalized = normalizeBroadcastDocs(rawList);
-                if (!window.__knownBroadcastIds) window.__knownBroadcastIds = new Set();
-                normalized.forEach((b) => { if (b && b.id) window.__knownBroadcastIds.add(String(b.id)); });
-                activeBroadcastList = normalized;
-                saveBroadcastCache(normalized);
-                if (normalized.length > 0 && !window.__openedFromNotifClick && canShowBroadcastNow()) {
-                    const modalAlreadyOpen = !document.getElementById('modal-broadcast')?.classList.contains('hidden');
-                    if (!modalAlreadyOpen) {
-                        openBroadcastModalWithTimer(resetIndex);
-                    } else {
-                        renderBroadcastCarousel();
+            inFlightBroadcastRefreshPromise = (async () => {
+                try {
+                    await ensureFirebaseAuth().catch(() => {});
+                    const [bcastRows, notifRows, fsFoodCfg, fsUpdCfg, fsOtaCfg, srvRows] = await Promise.all([
+                        raceServerFirestoreQuery(
+                            () => runFirestoreQueryViaRest('broadcasts', undefined, 'EQUAL', undefined, 40, 4000),
+                            () => db ? getPublicCol('broadcasts').limit(40).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))) : Promise.reject(new Error('No SDK')),
+                            4200
+                        ).catch(() => null),
+                        raceServerFirestoreQuery(
+                            () => runFirestoreQueryViaRest('status_notifications', undefined, 'EQUAL', undefined, 40, 4000),
+                            () => db ? getPublicCol('status_notifications').limit(40).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))) : Promise.reject(new Error('No SDK')),
+                            4200
+                        ).catch(() => null),
+                        fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3500).catch(() => null),
+                        fetchFirestoreDocViaRestSafe('app_config', 'driver_update', 3500).catch(() => null),
+                        fetchFirestoreDocViaRestSafe('app_config', 'web_ota', 3500).catch(() => null),
+                        raceServerFirestoreQuery(
+                            () => runFirestoreQueryViaRest('server_configs', undefined, 'EQUAL', undefined, 30, 3800),
+                            () => db ? getPublicCol('server_configs').limit(30).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))) : Promise.reject(new Error('No SDK')),
+                            4000
+                        ).catch(() => null)
+                    ]);
+                    if (Array.isArray(notifRows)) {
+                        const nList = notifRows.filter((d) => d && typeof d === 'object').sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+                        cachedAdminStatusNotifs = nList.slice(0, 20);
+                        if (typeof processAdminStatusNotifications === 'function') processAdminStatusNotifications(cachedAdminStatusNotifs);
                     }
-                } else {
-                    closeBroadcastModal();
+                    if (Array.isArray(srvRows)) {
+                        srvRows.forEach((data) => {
+                            const id = String(data?.serverId || data?.id || data?.docId || '').trim();
+                            if (id && data && typeof data === 'object') globalConfigUpdateDocs[`server_configs:${id}`] = data;
+                        });
+                    }
+                    if (fsFoodCfg && typeof fsFoodCfg === 'object') {
+                        globalConfigUpdateDocs['app_config:food_config'] = fsFoodCfg;
+                        if (typeof applyFoodConfigFromRemoteDoc === 'function') applyFoodConfigFromRemoteDoc(fsFoodCfg);
+                    }
+                    if (fsUpdCfg && typeof fsUpdCfg === 'object') globalConfigUpdateDocs['app_config:driver_update'] = fsUpdCfg;
+                    if (fsOtaCfg && typeof fsOtaCfg === 'object') globalConfigUpdateDocs['app_config:web_ota'] = fsOtaCfg;
+                    if (evaluateAdminUpdateState() || isAppMaintenanceActive) return;
+
+                    if (Array.isArray(bcastRows)) {
+                        lastBroadcastFetchMs = Date.now();
+                        const rawList = [];
+                        bcastRows.forEach((d) => { if (d && typeof d === 'object') rawList.push(d); });
+                        if (globalConfigUpdateDocs['app_config:broadcast'] && typeof globalConfigUpdateDocs['app_config:broadcast'] === 'object') {
+                            rawList.push({ id: 'broadcast', ...globalConfigUpdateDocs['app_config:broadcast'] });
+                        }
+                        const normalized = normalizeBroadcastDocs(rawList);
+                        if (!window.__knownBroadcastIds) window.__knownBroadcastIds = new Set();
+                        normalized.forEach((b) => { if (b && b.id) window.__knownBroadcastIds.add(String(b.id)); });
+                        activeBroadcastList = normalized;
+                        saveBroadcastCache(normalized);
+                    }
+
+                    if (activeBroadcastList.length > 0 && !window.__openedFromNotifClick && canShowBroadcastNow()) {
+                        const modalAlreadyOpen = !document.getElementById('modal-broadcast')?.classList.contains('hidden');
+                        if (!modalAlreadyOpen) {
+                            openBroadcastModalWithTimer(resetIndex);
+                        } else {
+                            renderBroadcastCarousel();
+                        }
+                    } else if (Array.isArray(bcastRows) && activeBroadcastList.length === 0) {
+                        closeBroadcastModal();
+                    }
+                } catch (_) {}
+                finally {
+                    inFlightBroadcastRefreshPromise = null;
                 }
-            } catch (_) {}
+            })();
+            await inFlightBroadcastRefreshPromise;
         }
 
         let cachedAdminStatusNotifs = [];
@@ -6851,10 +6890,16 @@
             window.__openedFromNotifClick = false;
             try {
                 reconcileWithNativeSyncedSession();
-                await fastSyncStateFromFirebase(true);
+                await Promise.race([
+                    fastSyncStateFromFirebase(true).catch(() => {}),
+                    new Promise((r) => setTimeout(r, 2200))
+                ]);
             } catch (_) {}
             try {
-                await ensureActiveOrderRecovered('', 'resume');
+                await Promise.race([
+                    ensureActiveOrderRecovered('', 'resume').catch(() => {}),
+                    new Promise((r) => setTimeout(r, 1500))
+                ]);
             } catch (_) {}
             await refreshAndShowBroadcastsOnOpen(true, true);
         };
@@ -7097,6 +7142,9 @@
                 lower.startsWith('chat-') || lower.startsWith('fcm-chat-');
 
             window.__openedFromNotifClick = true;
+            if (typeof window.suppressBroadcastForPriority === 'function') {
+                window.suppressBroadcastForPriority(15000);
+            }
             if (window.__notifClickResetTimer) clearTimeout(window.__notifClickResetTimer);
             window.__notifClickResetTimer = setTimeout(() => { window.__openedFromNotifClick = false; }, 6000);
 
@@ -8834,14 +8882,17 @@
                     window.onAndroidAppReopened();
                 } else {
                     reconcileWithNativeSyncedSession();
-                    fastSyncStateFromFirebase(true);
-                    void ensureActiveOrderRecovered('', 'visibility');
+                    const syncP = fastSyncStateFromFirebase(true).catch(() => {});
+                    const recP = ensureActiveOrderRecovered('', 'visibility').catch(() => {});
                     if (hiddenDurationMs >= 8000 && !window.__openedFromNotifClick) {
-                        setTimeout(() => {
+                        Promise.all([
+                            Promise.race([syncP, new Promise((r) => setTimeout(r, 2000))]),
+                            Promise.race([recP, new Promise((r) => setTimeout(r, 1400))])
+                        ]).then(() => {
                             if (!window.__openedFromNotifClick && canShowBroadcastNow()) {
                                 refreshAndShowBroadcastsOnOpen(true, true);
                             }
-                        }, 350);
+                        });
                     }
                 }
             }
@@ -9613,6 +9664,15 @@
                 ? fastSyncStateFromFirebase(true).catch(() => {})
                 : Promise.resolve();
 
+            const showStartupBroadcastIfReady = () => {
+                if (window.__openedFromNotifClick) return;
+                if (activeBroadcastList.length > 0 && canShowBroadcastNow()) {
+                    openBroadcastModalWithTimer(true);
+                } else {
+                    refreshAndShowBroadcastsOnOpen(true, true);
+                }
+            };
+
             Promise.race([
                 fastBootSyncPromise,
                 new Promise((r) => setTimeout(r, 1200))
@@ -9620,7 +9680,12 @@
                 const loaderEl = document.getElementById('app-startup-loader');
                 if (loaderEl && !loaderEl.classList.contains('hidden')) {
                     loaderEl.style.opacity = '0';
-                    setTimeout(() => loaderEl.classList.add('hidden'), 180);
+                    setTimeout(() => {
+                        loaderEl.classList.add('hidden');
+                        showStartupBroadcastIfReady();
+                    }, 180);
+                } else {
+                    showStartupBroadcastIfReady();
                 }
             });
 
@@ -9635,7 +9700,10 @@
                 const loaderEl = document.getElementById('app-startup-loader');
                 if (loaderEl && !loaderEl.classList.contains('hidden')) {
                     loaderEl.style.opacity = '0';
-                    setTimeout(() => loaderEl.classList.add('hidden'), 180);
+                    setTimeout(() => {
+                        loaderEl.classList.add('hidden');
+                        showStartupBroadcastIfReady();
+                    }, 180);
                 }
             }, 3500);
         }
