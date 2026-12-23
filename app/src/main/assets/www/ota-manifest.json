@@ -1,5 +1,5 @@
 {
-  "version": "3.1.7",
+  "version": "3.1.8",
   "minNativeVersionCode": 3,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
@@ -7,6 +7,6 @@
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v3.1.7 • Perbaikan Telepon Suara Food",
-  "message": "Memperbaiki suara panggilan dua arah Driver-Merchant, Driver-Penumpang, dan Merchant-Penumpang di fitur Food agar ICE candidate tersimpan terpisah dan tidak menimpa data panggilan."
+  "title": "Gageh Surian v3.1.8 • Share Menu Merchant & Info Transfer Food",
+  "message": "Menambahkan tombol ikon bagikan link di setiap menu akun Merchant (daftar & detail menu) serta rincian nominal transfer, bank, nomor rekening + tombol salin, dan nama penerima Merchant di Admin Kontrol."
 }

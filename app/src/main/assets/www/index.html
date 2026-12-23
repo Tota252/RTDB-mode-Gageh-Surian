@@ -2486,7 +2486,10 @@
                     <h3 id="merch-menu-form-title" class="text-base font-extrabold text-slate-900">Tambah Menu Baru</h3>
                     <p class="text-[11px] text-slate-500">Menu akan tampil setelah disetujui Admin Kontrol</p>
                 </div>
-                <button type="button" onclick="closeModal('modal-merchant-menu-form')" aria-label="Tutup form menu" class="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 flex items-center justify-center shrink-0"><i class="fas fa-times"></i></button>
+                <div class="flex items-center gap-2 shrink-0">
+                    <button type="button" id="btn-share-merch-menu-form" onclick="shareFoodMenuLink(this.dataset.menuId || editingMerchantMenuId)" aria-label="Bagikan link menu" title="Bagikan Link Menu" class="hidden w-9 h-9 rounded-full bg-orange-100 hover:bg-orange-200 text-orange-600 flex items-center justify-center shrink-0 transition active:scale-95"><i class="fas fa-share-nodes text-sm"></i></button>
+                    <button type="button" onclick="closeModal('modal-merchant-menu-form')" aria-label="Tutup form menu" class="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 flex items-center justify-center shrink-0"><i class="fas fa-times"></i></button>
+                </div>
             </div>
 
             <div class="flex-1 min-h-0 overflow-y-auto px-5 py-3.5 space-y-3">
@@ -21609,21 +21612,25 @@
                         ? '<span class="text-[9px] font-extrabold px-2 py-0.5 rounded-full bg-rose-100 text-rose-700">DITOLAK</span>'
                         : '<span class="text-[9px] font-extrabold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">MENUNGGU ADMIN</span>');
                 const isAvail = item.isAvailable !== false;
+                const safeMenuId = escapeHtml(item.id);
                 return `
-                    <div class="p-3 rounded-2xl bg-slate-50 border border-slate-200 flex items-center gap-3">
+                    <div data-menu-id="${safeMenuId}" onclick="openMerchantMenuForm(this.dataset.menuId)" class="p-3 rounded-2xl bg-slate-50 hover:bg-slate-100/80 border border-slate-200 flex items-center gap-3 cursor-pointer transition">
                         ${imgHtml}
                         <div class="min-w-0 flex-1">
-                            <div class="flex items-center gap-1.5 flex-wrap">
-                                ${apprBadge}
-                                <span class="text-[9px] font-bold px-2 py-0.5 rounded-full bg-slate-200 text-slate-700">${escapeHtml(item.category || 'Makanan')}</span>
+                            <div class="flex items-center justify-between gap-2">
+                                <div class="flex items-center gap-1.5 flex-wrap min-w-0">
+                                    ${apprBadge}
+                                    <span class="text-[9px] font-bold px-2 py-0.5 rounded-full bg-slate-200 text-slate-700">${escapeHtml(item.category || 'Makanan')}</span>
+                                </div>
+                                <button type="button" data-menu-id="${safeMenuId}" onclick="event.stopPropagation(); shareFoodMenuLink(this.dataset.menuId)" aria-label="Bagikan link menu" title="Bagikan Link Menu" class="w-8 h-8 rounded-full bg-orange-100 hover:bg-orange-200 text-orange-600 flex items-center justify-center shrink-0 transition active:scale-95"><i class="fas fa-share-nodes text-xs"></i></button>
                             </div>
                             <p class="font-extrabold text-xs text-slate-900 truncate mt-1">${escapeHtml(item.name || '-')}</p>
                             <p class="text-[11px] font-extrabold text-emerald-700">Rp ${formatRupiah(item.price || 0)} · <span class="text-slate-500">Stok ${Number(item.stock || 0)}</span></p>
                             <div class="flex items-center gap-1.5 mt-2 flex-wrap">
-                                <button type="button" onclick="openMerchantMenuForm('${escapeHtml(item.id)}')" class="px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-[10px] font-bold text-slate-700">Edit</button>
-                                <button type="button" onclick="toggleMerchantMenuAvail('${escapeHtml(item.id)}', ${!isAvail})" class="px-2.5 py-1 rounded-lg ${isAvail ? 'bg-emerald-600 text-white' : 'bg-slate-300 text-slate-700'} text-[10px] font-bold">${isAvail ? 'Aktif' : 'Nonaktif'}</button>
-                                ${appr === 'approved' ? `<button type="button" data-menu-id="${escapeHtml(item.id)}" onclick="shareFoodMenuLink(this.dataset.menuId)" class="px-2.5 py-1 rounded-lg bg-orange-100 hover:bg-orange-200 text-orange-700 text-[10px] font-bold flex items-center gap-1"><i class="fas fa-share-nodes text-[9px]"></i>Bagikan</button>` : ''}
-                                <button type="button" onclick="deleteMerchantMenu('${escapeHtml(item.id)}')" class="px-2.5 py-1 rounded-lg bg-rose-100 text-rose-700 text-[10px] font-bold">Hapus</button>
+                                <button type="button" data-menu-id="${safeMenuId}" onclick="event.stopPropagation(); openMerchantMenuForm(this.dataset.menuId)" class="px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-[10px] font-bold text-slate-700">Edit</button>
+                                <button type="button" onclick="event.stopPropagation(); toggleMerchantMenuAvail('${safeMenuId}', ${!isAvail})" class="px-2.5 py-1 rounded-lg ${isAvail ? 'bg-emerald-600 text-white' : 'bg-slate-300 text-slate-700'} text-[10px] font-bold">${isAvail ? 'Aktif' : 'Nonaktif'}</button>
+                                <button type="button" data-menu-id="${safeMenuId}" onclick="event.stopPropagation(); shareFoodMenuLink(this.dataset.menuId)" class="px-2.5 py-1 rounded-lg bg-orange-100 hover:bg-orange-200 text-orange-700 text-[10px] font-bold flex items-center gap-1"><i class="fas fa-share-nodes text-[9px]"></i>Bagikan</button>
+                                <button type="button" onclick="event.stopPropagation(); deleteMerchantMenu('${safeMenuId}')" class="px-2.5 py-1 rounded-lg bg-rose-100 text-rose-700 text-[10px] font-bold">Hapus</button>
                             </div>
                         </div>
                     </div>
@@ -21883,6 +21890,16 @@
             editingMerchantMenuId = editId || null;
             const existing = editId ? merchantMenusCache.find((m) => m.id === editId) : null;
             document.getElementById('merch-menu-form-title').innerText = existing ? 'Edit Menu Gerai' : 'Tambah Menu Baru';
+            const shareFormBtn = document.getElementById('btn-share-merch-menu-form');
+            if (shareFormBtn) {
+                if (existing?.id) {
+                    shareFormBtn.dataset.menuId = String(existing.id);
+                    shareFormBtn.classList.remove('hidden');
+                } else {
+                    shareFormBtn.dataset.menuId = '';
+                    shareFormBtn.classList.add('hidden');
+                }
+            }
 
             const catSelect = document.getElementById('menu-cat-select');
             const catCustom = document.getElementById('menu-cat-custom');
