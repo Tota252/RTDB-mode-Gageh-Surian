@@ -5884,6 +5884,7 @@
             let lastSseEventAt = 0;
             let resolvedSupabaseTable = '';
             let pollInFlight = false;
+            let pollPending = false;
 
             const emitTree = (val, meta = {}) => {
                 if (closed) return;
@@ -5902,7 +5903,11 @@
             };
 
             const pollOnce = async (forceFetch = false) => {
-                if (closed || pollInFlight) return;
+                if (closed) return;
+                if (pollInFlight) {
+                    if (forceFetch) pollPending = true;
+                    return;
+                }
                 const sbLive = Boolean(resolvedSupabaseTable && window.SupabaseCompat?.isTableLive?.(resolvedSupabaseTable));
                 if (!forceFetch && !forcePollDuringLive && (sbLive || (lastSseEventAt > 0 && (Date.now() - lastSseEventAt) < (pollMs * 2)))) return;
                 pollInFlight = true;
@@ -5913,6 +5918,10 @@
                     emitTree(localTree, { source: 'poll' });
                 } finally {
                     pollInFlight = false;
+                    if (pollPending && !closed) {
+                        pollPending = false;
+                        void pollOnce(true);
+                    }
                 }
             };
 
@@ -14308,7 +14317,7 @@
                     }
                     if (waActions) waActions.classList.toggle('hidden', !isVerified || !order.paxWa);
                     const callMerchBtn = document.getElementById('btn-driver-food-call-merchant');
-                    if (callMerchBtn) callMerchBtn.classList.toggle('hidden', !order.merchantId);
+                    if (callMerchBtn) callMerchBtn.classList.toggle('hidden', !(order.merchantId || order.merchant_id));
                     if (swipeWrap) swipeWrap.classList.toggle('hidden', !isVerified);
                     if (cancelBtn) cancelBtn.classList.toggle('hidden', order.status !== 'accepted' || isVerified);
                     if (destNavBtn) destNavBtn.classList.toggle('hidden', !isVerified);
@@ -15811,6 +15820,7 @@
 
         let audioGestureUnlockBound = false;
         let audioPlayInFlight = false;
+        let audioPlayRetryPending = false;
         function bindAudioGestureUnlockOnce() {
             if (audioGestureUnlockBound) return;
             audioGestureUnlockBound = true;
@@ -15957,7 +15967,33 @@
             }, 2000);
         }
 
+        function syncCallControlButtonsUi() {
+            const muteBtn = document.getElementById('btn-toggle-mute');
+            const muteIcon = document.getElementById('icon-call-mute');
+            if (muteBtn) {
+                muteBtn.className = isMicMuted
+                    ? 'w-14 h-14 rounded-full bg-rose-600 text-white flex flex-col items-center justify-center text-lg border border-rose-400 transition'
+                    : 'w-14 h-14 rounded-full bg-slate-800 hover:bg-slate-700 text-white flex flex-col items-center justify-center text-lg border border-slate-700 transition';
+            }
+            if (muteIcon) muteIcon.className = isMicMuted ? 'fas fa-microphone-slash' : 'fas fa-microphone';
+            const spkBtn = document.getElementById('btn-toggle-speaker');
+            const spkIcon = document.getElementById('icon-call-speaker');
+            if (spkBtn) {
+                spkBtn.className = isSpeakerLoud
+                    ? 'w-14 h-14 rounded-full bg-emerald-700/70 hover:bg-emerald-700 text-white flex flex-col items-center justify-center text-lg border border-emerald-500/40 transition'
+                    : 'w-14 h-14 rounded-full bg-slate-800 text-slate-400 flex flex-col items-center justify-center text-lg border border-slate-700 transition';
+            }
+            if (spkIcon) spkIcon.className = isSpeakerLoud ? 'fas fa-volume-high' : 'fas fa-volume-xmark';
+        }
+
         function setRemoteVoiceConnectedUi() {
+            if (peerConnection && !peerConnection.__callAudioModeLockedOnConnect) {
+                peerConnection.__callAudioModeLockedOnConnect = true;
+                if (hasNativeAndroidBridge() && typeof window.AndroidBridge.setCallAudioMode === 'function') {
+                    window.AndroidBridge.setCallAudioMode(true, isSpeakerLoud);
+                }
+            }
+            syncCallControlButtonsUi();
             syncRemoteReceiversToAudioEl(peerConnection);
             ensureRemoteAudioPlaying();
             if (peerConnection) startCallStatsMonitor(peerConnection);
@@ -15972,7 +16008,11 @@
 
         function ensureRemoteAudioPlaying() {
             const remoteAudioEl = getRemoteVoiceAudioEl();
-            if (!remoteAudioEl || !remoteAudioEl.srcObject || audioPlayInFlight) return;
+            if (!remoteAudioEl || !remoteAudioEl.srcObject) return;
+            if (audioPlayInFlight) {
+                audioPlayRetryPending = true;
+                return;
+            }
             remoteAudioEl.setAttribute('autoplay', '');
             remoteAudioEl.setAttribute('playsinline', '');
             remoteAudioEl.muted = false;
@@ -15980,18 +16020,23 @@
             if (!remoteAudioEl.paused && remoteAudioEl.readyState >= 2) return;
             audioPlayInFlight = true;
             const playPromise = remoteAudioEl.play();
+            const finishPlay = () => {
+                audioPlayInFlight = false;
+                if (audioPlayRetryPending) {
+                    audioPlayRetryPending = false;
+                    ensureRemoteAudioPlaying();
+                }
+            };
             if (playPromise && typeof playPromise.then === 'function') {
-                playPromise.then(() => {
-                    audioPlayInFlight = false;
-                }).catch((playErr) => {
-                    audioPlayInFlight = false;
+                playPromise.then(finishPlay).catch((playErr) => {
                     console.warn('[VoiceCall Audio] play() blocked/failed:', playErr?.name || '', playErr?.message || playErr);
                     const hintEl = document.getElementById('call-audio-hint');
                     if (hintEl && peerConnection) hintEl.innerText = 'Ketuk layar untuk mengaktifkan suara panggilan';
                     bindAudioGestureUnlockOnce();
+                    finishPlay();
                 });
             } else {
-                audioPlayInFlight = false;
+                finishPlay();
             }
         }
 
@@ -16005,6 +16050,7 @@
             } else if (!remoteAudioEl.srcObject && remoteAudioStream) {
                 remoteAudioEl.srcObject = remoteAudioStream;
             }
+            if (forceReplace && audioPlayInFlight) audioPlayRetryPending = true;
             ensureRemoteAudioPlaying();
             if (audioPlaybackRetryTimer) { clearInterval(audioPlaybackRetryTimer); audioPlaybackRetryTimer = null; }
             let attempts = 0;
@@ -16177,7 +16223,11 @@
                 const refs = trackedCallCandidateRefs.get(trxId);
                 if (Array.isArray(refs) && refs.length > 0) {
                     trackedCallCandidateRefs.delete(trxId);
-                    await Promise.all(refs.map((r) => r.delete().catch(() => {})));
+                    await Promise.all(
+                        refs
+                            .filter((r) => r && (!r._table || r._table === 'call_candidates'))
+                            .map((r) => r.delete().catch(() => {}))
+                    );
                 }
                 await rtdbRequest(`rtdb_call_candidates/${trxId}`, 'DELETE', null, 3800).catch(() => {});
             } catch (e) {}
@@ -16272,7 +16322,8 @@
                 callIceFlushTimer = setTimeout(() => {
                     callIceFlushTimer = null;
                     if (!peerConnection || peerConnection !== pc || pc.signalingState === 'closed') return;
-                    const payload = {};
+                    const payload = { updatedAt: Date.now() };
+                    if (currentSess) payload.callSessionId = currentSess;
                     payload[callsIceField] = localCallIceBatch.slice(-30);
                     getPublicDoc('calls', trxId).update(payload).catch((err) => {
                         console.warn('[VoiceCall ICE calls update error]', err?.message || err);
@@ -16323,10 +16374,10 @@
                 });
                 scheduleFlushIceToCallsTable();
                 if (db) {
-                    const candRef = getPublicDoc('calls', trxId).collection(candidateColName).doc(candKey);
+                    const candRef = getPublicDoc('calls', trxId).collection('candidates').doc(candKey);
                     if (!trackedCallCandidateRefs.has(trxId)) trackedCallCandidateRefs.set(trxId, []);
                     trackedCallCandidateRefs.get(trxId).push(candRef);
-                    candRef.set(candPayload, { merge: false }).catch((err) => {
+                    candRef.set({ ...candPayload, callId: trxId }, { merge: false }).catch((err) => {
                         console.warn('[VoiceCall ICE save error][table=call_candidates]', err?.message || err);
                     });
                 } else {
@@ -16350,7 +16401,7 @@
                     candPayload.candidateBucket = candidateColName;
                     candPayload.senderId = appState.userData?.id || role;
                     if (currentSess) candPayload.sessionId = currentSess;
-                    const candKey = `c_${Date.now().toString(36)}_${generateRandomCode(5)}`;
+                    const candKey = `${role === 'caller' ? 'cl' : 'ce'}_${Date.now().toString(36)}_${generateRandomCode(6)}`;
                     if (!parentCallReady) {
                         bufferedLocalCands.push({ candKey, candPayload });
                     } else {
@@ -16471,10 +16522,10 @@
                 return showDialog('Order Tidak Ditemukan', 'Buka detail pesanan aktif terlebih dahulu sebelum menelepon.', 'info');
             }
             const cleanPartner = partnerRole === 'pax' ? 'pax' : 'driver';
-            if (cleanPartner === 'pax' && !order.paxId) {
+            if (cleanPartner === 'pax' && !(order.paxId || order.passengerId || order.passenger_id)) {
                 return showDialog('Data Pembeli Kosong', 'ID akun pembeli belum tersedia pada pesanan ini.', 'info');
             }
-            if (cleanPartner === 'driver' && !order.driverId) {
+            if (cleanPartner === 'driver' && !(order.driverId || order.driver_id)) {
                 return showDialog('Kurir Belum Tersedia', 'Pesanan ini belum memiliki kurir/driver aktif.', 'info');
             }
             return await window.initiateVoiceCall(btnEl, order, cleanPartner);
@@ -16545,6 +16596,7 @@
                 document.getElementById('call-timer').innerText = 'Menyiapkan saluran audio...';
                 document.getElementById('call-audio-hint').innerText = 'Audio suara real-time dua arah';
                 document.getElementById('btn-answer-call').classList.add('hidden');
+                syncCallControlButtonsUi();
                 openModal('modal-voice-call');
 
                 if (hasNativeAndroidBridge() && typeof window.AndroidBridge.setCallAudioMode === 'function') {
@@ -16844,6 +16896,7 @@
             cancelNativeCallNotifsSafe(targetCallId);
             document.getElementById('btn-answer-call').classList.add('hidden');
             document.getElementById('in-call-controls').classList.remove('hidden');
+            syncCallControlButtonsUi();
             document.getElementById('call-status-label').innerText = 'Menghubungkan Suara...';
             await window.withFirebaseButtonLoading(btnEl, async () => {
                 unlockRemoteAudioElement();

@@ -1034,8 +1034,9 @@
     if (segs[0] === 'orders' && segs[2] === 'messages') {
       return { table: 'order_messages', docId: segs[3] || '', parentCol: 'orders', parentId: segs[1] || '' };
     }
-    if (segs[0] === 'calls' && segs[2] === 'candidates') {
-      return { table: 'call_candidates', docId: segs[3] || '', parentCol: 'calls', parentId: segs[1] || '' };
+    if (segs[0] === 'calls' && (segs[2] === 'candidates' || segs[2] === 'callerCandidates' || segs[2] === 'calleeCandidates')) {
+      const bucket = segs[2] === 'candidates' ? '' : segs[2];
+      return { table: 'call_candidates', docId: segs[3] || '', parentCol: 'calls', parentId: segs[1] || '', candidateBucket: bucket };
     }
     if (segs[0] === 'device_locations') {
       return { table: 'account_locations', docId: segs[1] || '', parentCol: '', parentId: '' };
@@ -1847,10 +1848,28 @@
       );
       return hasPax && hasSvc && hasLocOrPrice;
     };
-    // Cegah overwrite destruktif pada baris order oleh patch parsial (mis. update FCM token dengan merge=false)
-    const effectiveMerge = (isOrderTable && !merge && !hasOrderCore(patchData)) ? true : Boolean(merge);
+    const isCandidateOnlyObj = (obj) => Boolean(
+      obj && typeof obj === 'object' && obj.candidate &&
+      !obj.offer && !obj.answer && !obj.callerId && !obj.receiverId && !obj.calleeId
+    );
+    if (isCallTable && isCandidateOnlyObj(patchData)) {
+      console.warn('[SupabaseCompat blocked candidate write to calls table]', targetId);
+      return patchData || {};
+    }
+    const hasCallCore = (obj) => Boolean(
+      obj && typeof obj === 'object' &&
+      (obj.offer || obj.answer || obj.callerId || obj.receiverId || obj.calleeId)
+    );
+    // Cegah overwrite destruktif pada baris order/calls oleh patch parsial (mis. update FCM token / status / ICE dengan merge=false)
+    const effectiveMerge = (
+      (isOrderTable && !merge && !hasOrderCore(patchData)) ||
+      (isCallTable && !merge && !hasCallCore(patchData))
+    ) ? true : Boolean(merge);
     if (isOrderTable && !merge && effectiveMerge) {
       console.warn('[SupabaseCompat forced merge=true for partial order write]', targetId, Object.keys(patchData || {}));
+    }
+    if (isCallTable && !merge && effectiveMerge) {
+      console.warn('[SupabaseCompat forced merge=true for partial call write]', targetId, Object.keys(patchData || {}));
     }
     let existing = null;
     if (effectiveMerge) {
@@ -2448,7 +2467,14 @@
       },
       set: async (data, opts) => {
         const merge = Boolean(opts && (opts.merge || opts.mergeFields));
-        await writeDocRaw(info.table, id, data, merge, info.parentId);
+        const payload = (info.table === 'call_candidates' && info.candidateBucket && data && typeof data === 'object' && !data.candidateBucket)
+          ? {
+              ...data,
+              candidateBucket: info.candidateBucket,
+              candidateRole: data.candidateRole || (info.candidateBucket === 'callerCandidates' ? 'caller' : 'callee'),
+            }
+          : data;
+        await writeDocRaw(info.table, id, payload, merge, info.parentId);
       },
       update: async (dataOrField, ...rest) => {
         let patch = {};
@@ -2458,7 +2484,14 @@
         } else {
           patch = dataOrField || {};
         }
-        await writeDocRaw(info.table, id, patch, true, info.parentId);
+        const payload = (info.table === 'call_candidates' && info.candidateBucket && patch && typeof patch === 'object' && !patch.candidateBucket)
+          ? {
+              ...patch,
+              candidateBucket: info.candidateBucket,
+              candidateRole: patch.candidateRole || (info.candidateBucket === 'callerCandidates' ? 'caller' : 'callee'),
+            }
+          : patch;
+        await writeDocRaw(info.table, id, payload, true, info.parentId);
       },
       delete: async () => {
         await deleteDocRaw(info.table, id, info.parentId);

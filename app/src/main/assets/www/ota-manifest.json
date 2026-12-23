@@ -1,5 +1,5 @@
 {
-  "version": "3.1.6",
+  "version": "3.1.7",
   "minNativeVersionCode": 3,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
@@ -7,6 +7,6 @@
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v3.1.6 • Broadcast Otomatis & Anti-Tabrakan",
-  "message": "Menampilkan pop-up broadcast media setiap kali aplikasi dibuka setelah sinkronisasi awal dan menahannya otomatis saat orderan masuk, telepon, atau notifikasi penting tiba."
+  "title": "Gageh Surian v3.1.7 • Perbaikan Telepon Suara Food",
+  "message": "Memperbaiki suara panggilan dua arah Driver-Merchant, Driver-Penumpang, dan Merchant-Penumpang di fitur Food agar ICE candidate tersimpan terpisah dan tidak menimpa data panggilan."
 }
