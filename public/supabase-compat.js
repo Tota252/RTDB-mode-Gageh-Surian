@@ -1099,12 +1099,25 @@
         const resolvedVehicle = String(d.vehicleType || d.vehicle_type || d.armada || '').trim();
         if (resolvedVehicle) d.vehicle = resolvedVehicle;
       }
+      const isDrvSusp = Boolean(
+        d.isSuspended === true || String(d.isSuspended).toLowerCase() === 'true' ||
+        d.suspended === true || String(d.suspended).toLowerCase() === 'true' ||
+        d.suspendedByAdmin === true || String(d.suspendedByAdmin).toLowerCase() === 'true' ||
+        rowStatusLower === 'suspended' || rowStatusLower === 'suspend' ||
+        String(d.server || row.server || '').trim().toUpperCase() === 'SUSPEND'
+      );
       if (row.status !== undefined && row.status !== null && row.status !== '') {
         d.rowStatus = row.status;
         // Jangan timpa status 'online' dari JSONB dengan status kolom 'active'
-        if (dataStatusLower !== 'online' || rowStatusLower === 'suspended' || rowStatusLower === 'suspend' || rowStatusLower === 'deleted') {
+        if (isDrvSusp) {
+          d.isSuspended = true;
+          d.status = 'suspended';
+        } else if (dataStatusLower !== 'online' || rowStatusLower === 'deleted') {
           d.status = row.status;
         }
+      } else if (isDrvSusp) {
+        d.isSuspended = true;
+        d.status = 'suspended';
       }
       if (d.activationStatus === undefined && d.activation_status !== undefined) {
         d.activationStatus = d.activation_status;
@@ -1113,7 +1126,7 @@
         d.isActivated = Boolean(d.is_activated);
       }
       const actLower = String(d.activationStatus || '').trim().toLowerCase();
-      if (actLower !== 'pending' && actLower !== 'rejected') {
+      if (!isDrvSusp && actLower !== 'pending' && actLower !== 'rejected') {
         if (actLower === 'approved' || actLower === 'active' || rowStatusLower === 'active' || rowStatusLower === 'approved' || dataStatusLower === 'active' || dataStatusLower === 'approved') {
           if (d.isActivated !== true) d.isActivated = true;
           if (!d.activationStatus) d.activationStatus = 'approved';
@@ -1147,26 +1160,51 @@
         d.balance = parseLooseBalance(d.saldo);
       }
       if (row.suspended_balance !== undefined) d.suspendedBalance = parseLooseBalance(row.suspended_balance);
-      const anyPhoto = row.photo_url || d.formalPhoto || d.formal_photo || d.photoUrl || d.photo_url || d.photo || '';
-      if (anyPhoto) {
-        if (row.photo_url) {
-          d.photo = d.photo || row.photo_url;
-          d.photoUrl = d.photoUrl || row.photo_url;
-          d.formalPhoto = d.formalPhoto || row.photo_url;
-        } else if (!d.formalPhoto) {
-          d.formalPhoto = anyPhoto;
-        }
-        if (anyPhoto !== '[CACHED_PHOTO]' || d.hasFormalPhotoCached) {
-          d.hasFormalPhotoCached = true;
+      const reuploadPending = Boolean(d.formalPhotoReuploadRequested === true && !String(d.formalPhoto || '').trim());
+      if (reuploadPending) {
+        d.formalPhoto = '';
+        d.formal_photo = '';
+        d.photoUrl = '';
+        d.photo_url = '';
+        d.photo = '';
+        d.hasFormalPhotoCached = false;
+      } else {
+        const anyPhoto = row.photo_url || d.formalPhoto || d.formal_photo || d.photoUrl || d.photo_url || d.photo || '';
+        if (anyPhoto) {
+          if (row.photo_url) {
+            d.photo = d.photo || row.photo_url;
+            d.photoUrl = d.photoUrl || row.photo_url;
+            d.formalPhoto = d.formalPhoto || row.photo_url;
+          } else if (!d.formalPhoto) {
+            d.formalPhoto = anyPhoto;
+          }
+          if (anyPhoto !== '[CACHED_PHOTO]' || d.hasFormalPhotoCached) {
+            d.hasFormalPhotoCached = true;
+          }
         }
       }
       if (row.fcm_token) d.fcmToken = row.fcm_token;
       if (row.auth_uid) d.authUid = row.auth_uid;
     } else if (table === 'passengers') {
+      const pRowStatusLower = String(row.status || '').trim().toLowerCase();
       if (row.email && !d.email) d.email = row.email;
       if (row.name && !d.name) d.name = row.name;
       if (row.phone && !d.phone && !d.wa) d.phone = row.phone;
-      if (row.status !== undefined) d.status = row.status;
+      const isPaxSusp = Boolean(
+        d.isSuspended === true || String(d.isSuspended).toLowerCase() === 'true' ||
+        d.suspended === true || String(d.suspended).toLowerCase() === 'true' ||
+        d.suspendedByAdmin === true || String(d.suspendedByAdmin).toLowerCase() === 'true' ||
+        pRowStatusLower === 'suspended' || pRowStatusLower === 'suspend' ||
+        String(d.server || '').trim().toUpperCase() === 'SUSPEND'
+      );
+      if (row.status !== undefined) {
+        d.rowStatus = row.status;
+        d.status = isPaxSusp ? 'suspended' : row.status;
+      }
+      if (isPaxSusp) {
+        d.isSuspended = true;
+        d.status = 'suspended';
+      }
       if (row.photo_url) { d.photo = d.photo || row.photo_url; d.photoUrl = d.photoUrl || row.photo_url; }
       if (row.fcm_token) d.fcmToken = row.fcm_token;
       if (row.auth_uid) d.authUid = row.auth_uid;
@@ -1177,9 +1215,20 @@
       if (row.name && !d.name) d.name = row.name;
       if (row.store_name && !d.storeName && !d.merchantName) { d.storeName = row.store_name; d.merchantName = row.store_name; }
       if (row.phone && !d.phone && !d.wa) d.phone = row.phone;
+      const isMerchSusp = Boolean(
+        d.isSuspended === true || String(d.isSuspended).toLowerCase() === 'true' ||
+        d.suspended === true || String(d.suspended).toLowerCase() === 'true' ||
+        d.suspendedByAdmin === true || String(d.suspendedByAdmin).toLowerCase() === 'true' ||
+        mRowStatusLower === 'suspended' || mRowStatusLower === 'suspend' ||
+        String(d.server || '').trim().toUpperCase() === 'SUSPEND'
+      );
       if (row.status !== undefined && row.status !== null && row.status !== '') {
         d.rowStatus = row.status;
-        d.status = row.status;
+        d.status = isMerchSusp ? 'suspended' : row.status;
+      }
+      if (isMerchSusp) {
+        d.isSuspended = true;
+        d.status = 'suspended';
       }
       if (d.activationStatus === undefined && d.activation_status !== undefined) {
         d.activationStatus = d.activation_status;
@@ -1188,7 +1237,7 @@
         d.isActivated = Boolean(d.is_activated);
       }
       const mActLower = String(d.activationStatus || '').trim().toLowerCase();
-      if (mActLower !== 'pending' && mActLower !== 'rejected' && mRowStatusLower !== 'deleted' && mRowStatusLower !== 'rejected') {
+      if (!isMerchSusp && mActLower !== 'pending' && mActLower !== 'rejected' && mRowStatusLower !== 'deleted' && mRowStatusLower !== 'rejected') {
         if (mActLower === 'approved' || mActLower === 'active' || mRowStatusLower === 'active' || mRowStatusLower === 'approved' || mDataStatusLower === 'active' || mDataStatusLower === 'approved' || d.isActivated === true) {
           d.isActivated = true;
           if (!d.activationStatus) d.activationStatus = 'approved';
@@ -1359,6 +1408,18 @@
         if (!d.wa) d.wa = safePhone;
         if (!d.phone) d.phone = safePhone;
       }
+      const explicitClearDrvPhoto = Boolean(
+        d.formalPhotoReuploadRequested === true ||
+        (Object.prototype.hasOwnProperty.call(d, 'formalPhoto') && d.formalPhoto === '' && !d.photoUrl && !d.photo)
+      );
+      if (explicitClearDrvPhoto && !String(d.formalPhoto || '').trim()) {
+        d.formalPhoto = '';
+        d.formal_photo = '';
+        d.photoUrl = '';
+        d.photo_url = '';
+        d.photo = '';
+        d.hasFormalPhotoCached = false;
+      }
       const safeStatus = String(d.status || (d.isActivated ? 'active' : (d.rowStatus || 'pending'))).trim() || 'pending';
       const row = {
         id,
@@ -1369,7 +1430,7 @@
         is_online: onlineBool,
         balance: Math.round(parseLooseBalance(d.balance)),
         suspended_balance: Math.round(parseLooseBalance(d.suspendedBalance)),
-        photo_url: d.photoUrl || d.formalPhoto || d.photo || null,
+        photo_url: explicitClearDrvPhoto && !String(d.formalPhoto || '').trim() ? null : (d.photoUrl || d.formalPhoto || d.photo || null),
         fcm_token: d.fcmToken || d.fcm_token || null,
         data: d,
         updated_at: toIso(d.updatedAt || nowIso),
@@ -1964,10 +2025,16 @@
         }
       }
     }
+    const explicitDrvPhotoClear = table === 'drivers' && Boolean(
+      scrubbedPatch?.formalPhotoReuploadRequested === true ||
+      (scrubbedPatch && Object.prototype.hasOwnProperty.call(scrubbedPatch, 'formalPhoto') && scrubbedPatch.formalPhoto === '')
+    );
     // Lindungi field identitas akun agar patch parsial/kosong tidak menghapus nilai lama yang valid
     if (effectiveMerge && existing && isAccountTable) {
       const preserveKeys = table === 'drivers'
-        ? ['name', 'fullName', 'driverName', 'wa', 'phone', 'plat', 'vehicle', 'email', 'formalPhoto', 'photoUrl', 'photo']
+        ? (explicitDrvPhotoClear
+          ? ['name', 'fullName', 'driverName', 'wa', 'phone', 'plat', 'vehicle', 'email']
+          : ['name', 'fullName', 'driverName', 'wa', 'phone', 'plat', 'vehicle', 'email', 'formalPhoto', 'photoUrl', 'photo'])
         : (table === 'merchants'
           ? ['name', 'ownerName', 'storeName', 'merchantName', 'wa', 'phone', 'email', 'ownerPhoto', 'storeFrontPhoto', 'storeSidePhoto']
           : ['name', 'fullName', 'wa', 'phone', 'email', 'photoUrl', 'photo']);
@@ -1979,10 +2046,27 @@
           merged[k] = prevVal;
         }
       }
+      if (explicitDrvPhotoClear) {
+        merged.formalPhoto = '';
+        merged.formal_photo = '';
+        merged.photoUrl = '';
+        merged.photo_url = '';
+        merged.photo = '';
+        merged.hasFormalPhotoCached = false;
+        delete merged.__raw_formalPhoto;
+        delete merged.__raw_formal_photo;
+        delete merged.__raw_photoUrl;
+        delete merged.__raw_photo_url;
+        delete merged.__raw_photo;
+      } else if (table === 'drivers' && scrubbedPatch?.formalPhotoReuploadRequested === false && String(merged.formalPhoto || '').trim()) {
+        merged.formalPhotoReuploadRequested = false;
+        merged.formalPhotoRejectedAt = null;
+        merged.hasFormalPhotoCached = true;
+      }
       // Jangan pernah menurunkan driver/merchant yang sudah approved/active kembali ke pending kecuali eksplisit
       if (table === 'drivers' || table === 'merchants') {
         const patchAct = String(scrubbedPatch?.activationStatus || '').trim().toLowerCase();
-        if (patchAct !== 'pending' && patchAct !== 'rejected') {
+        if (patchAct !== 'pending' && patchAct !== 'rejected' && !explicitDrvPhotoClear) {
           if (existing.isActivated === true) merged.isActivated = true;
           if (existing.activationStatus === 'approved' && !merged.activationStatus) merged.activationStatus = 'approved';
         }
@@ -1993,6 +2077,7 @@
       for (const [k, v] of Object.entries(existing)) {
         if (k.startsWith('__raw_')) {
           const origKey = k.slice(6);
+          if (explicitDrvPhotoClear && ['formalPhoto', 'formal_photo', 'photoUrl', 'photo_url', 'photo'].includes(origKey)) continue;
           if (merged[origKey] === existing[origKey]) merged[k] = v;
         }
       }

@@ -1559,9 +1559,9 @@
             <div class="w-16 h-16 rounded-2xl bg-amber-100 text-amber-600 flex items-center justify-center text-3xl mx-auto mb-3 shadow-sm">
                 <i class="fas fa-user-tie"></i>
             </div>
-            <span class="inline-block bg-amber-100 text-amber-800 text-[10px] font-extrabold uppercase tracking-wider px-3 py-1 rounded-full mb-2">Kelengkapan Profil Mitra Driver</span>
-            <h3 class="text-lg font-extrabold text-slate-900">Wajib Upload Foto Formal</h3>
-            <p class="text-xs text-slate-600 mt-1.5 leading-relaxed">
+            <span id="drv-req-formal-badge" class="inline-block bg-amber-100 text-amber-800 text-[10px] font-extrabold uppercase tracking-wider px-3 py-1 rounded-full mb-2">Kelengkapan Profil Mitra Driver</span>
+            <h3 id="drv-req-formal-title" class="text-lg font-extrabold text-slate-900">Wajib Upload Foto Formal</h3>
+            <p id="drv-req-formal-desc" class="text-xs text-slate-600 mt-1.5 leading-relaxed">
                 Seluruh mitra driver wajib melampirkan foto formal yang tampak jelas dari <strong>bahu hingga wajah</strong> untuk ditampilkan kepada penumpang dan verifikasi Admin Kontrol.
             </p>
 
@@ -4345,7 +4345,8 @@
             if (!data || typeof data !== 'object') return false;
             const st = String(data.status || '').trim().toLowerCase();
             const srv = String(data.server || '').trim().toUpperCase();
-            return !!(data.suspended || data.isSuspended || data.suspendedByAdmin || st === 'suspended' || st === 'suspend' || srv === 'SUSPEND');
+            const isTrueLike = (v) => v === true || String(v).trim().toLowerCase() === 'true';
+            return !!(isTrueLike(data.suspended) || isTrueLike(data.isSuspended) || isTrueLike(data.suspendedByAdmin) || st === 'suspended' || st === 'suspend' || srv === 'SUSPEND');
         }
 
         function showAccountSuspendedLock(data) {
@@ -4999,10 +5000,15 @@
             lastBroadcastFetchMs = now;
             try {
                 await ensureFirebaseAuth().catch(() => {});
-                const [bcastRows, fsFoodCfg, fsUpdCfg, fsOtaCfg, srvRows] = await Promise.all([
+                const [bcastRows, notifRows, fsFoodCfg, fsUpdCfg, fsOtaCfg, srvRows] = await Promise.all([
                     raceServerFirestoreQuery(
                         () => runFirestoreQueryViaRest('broadcasts', undefined, 'EQUAL', undefined, 40, 4000),
                         () => db ? getPublicCol('broadcasts').limit(40).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))) : Promise.reject(new Error('No SDK')),
+                        4200
+                    ).catch(() => null),
+                    raceServerFirestoreQuery(
+                        () => runFirestoreQueryViaRest('status_notifications', undefined, 'EQUAL', undefined, 40, 4000),
+                        () => db ? getPublicCol('status_notifications').limit(40).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))) : Promise.reject(new Error('No SDK')),
                         4200
                     ).catch(() => null),
                     fetchFirestoreDocViaRestSafe('app_config', 'food_config', 3500).catch(() => null),
@@ -5014,6 +5020,11 @@
                         4000
                     ).catch(() => null)
                 ]);
+                if (Array.isArray(notifRows)) {
+                    const nList = notifRows.filter((d) => d && typeof d === 'object').sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+                    cachedAdminStatusNotifs = nList.slice(0, 20);
+                    if (typeof processAdminStatusNotifications === 'function') processAdminStatusNotifications(cachedAdminStatusNotifs);
+                }
                 if (Array.isArray(srvRows)) {
                     srvRows.forEach((data) => {
                         const id = String(data?.serverId || data?.id || data?.docId || '').trim();
@@ -5034,6 +5045,8 @@
                     rawList.push({ id: 'broadcast', ...globalConfigUpdateDocs['app_config:broadcast'] });
                 }
                 const normalized = normalizeBroadcastDocs(rawList);
+                if (!window.__knownBroadcastIds) window.__knownBroadcastIds = new Set();
+                normalized.forEach((b) => { if (b && b.id) window.__knownBroadcastIds.add(String(b.id)); });
                 activeBroadcastList = normalized;
                 saveBroadcastCache(normalized);
                 if (normalized.length > 0 && !window.__openedFromNotifClick && canShowBroadcastNow()) {
@@ -5085,9 +5098,15 @@
                 }
                 if (!isMatch) return;
 
-                const createdAt = Number(n.createdAt || 0);
+                const toSafeMs = (v) => {
+                    const n = Number(v || 0);
+                    if (!Number.isFinite(n) || n <= 0) return 0;
+                    return n < 1e12 ? n * 1000 : n;
+                };
+                const createdAt = toSafeMs(n.createdAt || n.created_at);
+                const acctCreatedMs = toSafeMs(accountCreatedAt);
                 if (!targetIds.includes(myId)) {
-                    if (createdAt > 0 && accountCreatedAt > 0 && createdAt < (accountCreatedAt - 300000)) return;
+                    if (createdAt > 0 && acctCreatedMs > 0 && createdAt < (acctCreatedMs - (24 * 3600 * 1000))) return;
                     if (createdAt > 0 && (nowMs - createdAt) > (7 * 24 * 3600 * 1000)) return;
                 }
 
@@ -5109,11 +5128,12 @@
 
                 const deliveredList = Array.isArray(n.deliveredTo) ? n.deliveredTo.map(x => String(x)) : [];
                 const delivSeenKey = `admin-deliv-${docId}-${myId}`;
+                const arrUnionFn = window.SupabaseCompat?.FieldValue?.arrayUnion || (typeof firebase !== 'undefined' ? firebase.firestore?.FieldValue?.arrayUnion : null);
                 if (!deliveredList.includes(myId) && !hasPersistentSeenEvent(delivSeenKey)) {
                     markPersistentSeenEvent(delivSeenKey);
-                    if (db && typeof firebase !== 'undefined' && firebase.firestore?.FieldValue?.arrayUnion) {
+                    if (db && typeof arrUnionFn === 'function') {
                         getPublicDoc('status_notifications', docId).update({
-                            deliveredTo: firebase.firestore.FieldValue.arrayUnion(myId)
+                            deliveredTo: arrUnionFn(myId)
                         }).catch(() => {});
                     }
                 }
@@ -5136,6 +5156,7 @@
 
         function startAdminBroadcastAndUpdateListeners() {
             if (!db) return;
+            if (!window.__knownBroadcastIds) window.__knownBroadcastIds = new Set();
             if (!unsubBroadcasts) {
                 unsubBroadcasts = getPublicCol('broadcasts').limit(40).onSnapshot((snap) => {
                     if (snap?.metadata?.fromCache && snap.empty && activeBroadcastList.length > 0) return;
@@ -5143,14 +5164,28 @@
                     if (globalConfigUpdateDocs['app_config:broadcast'] && typeof globalConfigUpdateDocs['app_config:broadcast'] === 'object') {
                         rawList.push({ id: 'broadcast', ...globalConfigUpdateDocs['app_config:broadcast'] });
                     }
-                    const prevCount = activeBroadcastList.length;
-                    activeBroadcastList = normalizeBroadcastDocs(rawList);
+                    const prevKnown = window.__knownBroadcastIds;
+                    const nextList = normalizeBroadcastDocs(rawList);
+                    const hasNewRealtimeItem = Boolean(
+                        window.__broadcastInitialSnapDone &&
+                        !snap?.metadata?.fromCache &&
+                        nextList.some((b) => b && b.id && !prevKnown.has(String(b.id)))
+                    );
+                    nextList.forEach((b) => { if (b && b.id) prevKnown.add(String(b.id)); });
+                    window.__broadcastInitialSnapDone = true;
+                    activeBroadcastList = nextList;
                     saveBroadcastCache(activeBroadcastList);
                     const modalEl = document.getElementById('modal-broadcast');
                     if (modalEl && !modalEl.classList.contains('hidden')) {
                         if (activeBroadcastList.length === 0) closeBroadcastModal();
-                        else renderBroadcastCarousel();
-                    } else if (prevCount === 0 && activeBroadcastList.length > 0 && !window.__openedFromNotifClick && canShowBroadcastNow() && !window.__initialBroadcastPromptDone) {
+                        else {
+                            if (hasNewRealtimeItem) currentBroadcastIndex = 0;
+                            renderBroadcastCarousel();
+                        }
+                    } else if (hasNewRealtimeItem && !window.__openedFromNotifClick && canShowBroadcastNow()) {
+                        currentBroadcastIndex = 0;
+                        openBroadcastModalWithTimer(true);
+                    } else if (activeBroadcastList.length > 0 && !window.__openedFromNotifClick && canShowBroadcastNow() && !window.__initialBroadcastPromptDone) {
                         window.__initialBroadcastPromptDone = true;
                         openBroadcastModalWithTimer(true);
                     }
@@ -6462,12 +6497,18 @@
                                 } : {})
                             };
                             if (role === 'driver') {
-                                if (isSafeImageSrc(d.formalPhoto)) {
+                                const reuploadNow = Boolean(d.formalPhotoReuploadRequested === true && !isSafeImageSrc(d.formalPhoto));
+                                if (reuploadNow || (d.formalPhoto === '' && Boolean(serverDriverObj))) {
+                                    driverPhotoCache.delete(d.id);
+                                    mergedProf.formalPhoto = '';
+                                    mergedProf.formal_photo = '';
+                                    mergedProf.photoUrl = '';
+                                    mergedProf.photo_url = '';
+                                    mergedProf.photo = '';
+                                    mergedProf.hasFormalPhotoCached = false;
+                                } else if (isSafeImageSrc(d.formalPhoto)) {
                                     driverPhotoCache.set(d.id, d.formalPhoto);
                                     mergedProf.hasFormalPhotoCached = true;
-                                } else if (d.formalPhoto === '' && Boolean(serverDriverObj)) {
-                                    driverPhotoCache.delete(d.id);
-                                    mergedProf.hasFormalPhotoCached = false;
                                 } else if (d.hasFormalPhotoCached || appState.userData?.hasFormalPhotoCached) {
                                     mergedProf.hasFormalPhotoCached = true;
                                 }
@@ -10822,6 +10863,7 @@
 
         function hasDriverFormalPhoto(driver) {
             if (!driver) return false;
+            if (driver.formalPhotoReuploadRequested === true && !isSafeImageSrc(driver.formalPhoto)) return false;
             if (isSafeImageSrc(driver.formalPhoto) || isSafeImageSrc(driver.formal_photo) || isSafeImageSrc(driver.photoUrl) || isSafeImageSrc(driver.photo_url) || isSafeImageSrc(driver.photo)) return true;
             if (driver.__lightProjection && isDriverActivatedByAdmin(driver) && driver.formalPhoto !== '') return true;
             if (driver.formalPhoto === '[CACHED_PHOTO]' && driver.hasFormalPhotoCached) return true;
@@ -10830,7 +10872,7 @@
                 if (localAct && localAct.hasPhoto) return true;
             }
             if (driver.hasFormalPhotoCached && driver.formalPhoto !== '') return true;
-            if (driver.id && isSafeImageSrc(driverPhotoCache.get(driver.id))) return true;
+            if (driver.id && driver.formalPhoto !== '' && isSafeImageSrc(driverPhotoCache.get(driver.id))) return true;
             return false;
         }
 
@@ -10944,8 +10986,25 @@
                 return false;
             }
             const wasPending = isDriverPendingActivationLocked;
-            if (!hasDriverFormalPhoto(driver)) {
+            const reuploadReq = Boolean(driver.formalPhotoReuploadRequested === true && !isSafeImageSrc(driver.formalPhoto));
+            if (reuploadReq || !hasDriverFormalPhoto(driver)) {
                 isDriverPendingActivationLocked = true;
+                if (driver.id) {
+                    driverPhotoCache.delete(driver.id);
+                    setLocalDriverApprovalState(driver.id, false, false);
+                }
+                const badgeEl = document.getElementById('drv-req-formal-badge');
+                const titleEl = document.getElementById('drv-req-formal-title');
+                const descEl = document.getElementById('drv-req-formal-desc');
+                if (reuploadReq) {
+                    if (badgeEl) badgeEl.innerText = 'Permintaan Upload Ulang Admin';
+                    if (titleEl) titleEl.innerText = 'Upload Ulang Foto Formal';
+                    if (descEl) descEl.innerHTML = 'Admin Kontrol meminta Anda mengunggah ulang foto formal baru yang tampak jelas dari <strong>bahu hingga wajah</strong> agar akun driver Anda dapat diaktifkan.';
+                } else {
+                    if (badgeEl) badgeEl.innerText = 'Kelengkapan Profil Mitra Driver';
+                    if (titleEl) titleEl.innerText = 'Wajib Upload Foto Formal';
+                    if (descEl) descEl.innerHTML = 'Seluruh mitra driver wajib melampirkan foto formal yang tampak jelas dari <strong>bahu hingga wajah</strong> untuk ditampilkan kepada penumpang dan verifikasi Admin Kontrol.';
+                }
                 document.getElementById('modal-driver-pending-activation')?.classList.add('hidden');
                 document.getElementById('modal-driver-photo-required')?.classList.remove('hidden');
                 if (driver.isOnline && driver.id) {
@@ -11598,6 +11657,13 @@
                     const nowTs = Date.now();
                     const updateData = {
                         formalPhoto: pendingMissingDriverFormalPhotoDataUrl,
+                        formal_photo: pendingMissingDriverFormalPhotoDataUrl,
+                        photoUrl: pendingMissingDriverFormalPhotoDataUrl,
+                        photo_url: pendingMissingDriverFormalPhotoDataUrl,
+                        photo: pendingMissingDriverFormalPhotoDataUrl,
+                        hasFormalPhotoCached: true,
+                        formalPhotoReuploadRequested: false,
+                        formalPhotoRejectedAt: null,
                         formalPhotoUpdatedAt: nowTs,
                         ...(keepApproved ? {} : { activationRequestedAt: Number(appState.userData?.activationRequestedAt) || nowTs }),
                         activationStatus: nextActivation,
@@ -11607,7 +11673,7 @@
                     };
                     await writeDriverDocSafe(appState.userData.id, updateData, true);
                     hasInitialFirebaseDriverSync = true;
-                    appState.userData = { ...appState.userData, ...updateData, hasFormalPhotoCached: true };
+                    appState.userData = { ...appState.userData, ...updateData, hasFormalPhotoCached: true, formalPhotoReuploadRequested: false };
                     driverPhotoCache.set(appState.userData.id, pendingMissingDriverFormalPhotoDataUrl);
                     setLocalDriverApprovalState(appState.userData.id, keepApproved, true);
                     pendingMissingDriverFormalPhotoDataUrl = '';
@@ -12194,9 +12260,11 @@
                         appState.userData?.id === (freshData.id || watchedDrvId) &&
                         (appState.userData?.hasFormalPhotoCached || Boolean(prevFormalPhoto) || localAct?.hasPhoto)
                     );
+                    const reuploadRequestedNow = Boolean(freshData.formalPhotoReuploadRequested === true && !isSafeImageSrc(freshData.formalPhoto));
+                    const explicitPhotoCleared = reuploadRequestedNow || freshData.formalPhoto === '';
                     if (freshData.id && isSafeImageSrc(freshData.formalPhoto)) {
                         driverPhotoCache.set(freshData.id, freshData.formalPhoto);
-                    } else if (freshData.formalPhoto === '' && freshData.id) {
+                    } else if (explicitPhotoCleared && freshData.id) {
                         driverPhotoCache.delete(freshData.id);
                     }
                     const suspendedNow = isAccountSuspendedData(freshData);
@@ -12215,10 +12283,12 @@
                         : rawFreshBal;
                     const knownPrev = getPersistentDriverBalance(freshData.id || watchedDrvId, nextBalance);
                     const nextServer = freshData.server ? String(freshData.server).trim() : (appState.userData?.server || DEFAULT_ACCOUNT_SERVER);
-                    const preservePhotoFlag = isSafeImageSrc(freshData.formalPhoto) || Boolean(freshData.hasFormalPhotoCached) || (freshData.formalPhoto !== '' && hadPhotoBefore);
-                    const resolvedPhotoForState = isSafeImageSrc(freshData.formalPhoto)
-                        ? freshData.formalPhoto
-                        : (freshData.formalPhoto !== '' && isSafeImageSrc(prevFormalPhoto) ? prevFormalPhoto : '');
+                    const preservePhotoFlag = !explicitPhotoCleared && (isSafeImageSrc(freshData.formalPhoto) || Boolean(freshData.hasFormalPhotoCached) || hadPhotoBefore);
+                    const resolvedPhotoForState = explicitPhotoCleared
+                        ? ''
+                        : (isSafeImageSrc(freshData.formalPhoto)
+                            ? freshData.formalPhoto
+                            : (isSafeImageSrc(prevFormalPhoto) ? prevFormalPhoto : ''));
                     const localPref = window.__driverOnlineLocalPref;
                     const serverOnlineTs = Math.max(Number(freshData.isOnlineUpdatedAt || 0), Number(freshData.updatedAt || 0));
                     const keepLocalOnline = Boolean(
@@ -12236,11 +12306,11 @@
                         balance: nextBalance,
                         id: freshData.id || watchedDrvId,
                         ...(keepLocalOnline ? { isOnline: Boolean(localPref.isOnline), isOnlineUpdatedAt: Number(localPref.ts) } : {}),
-                        ...(resolvedPhotoForState ? { formalPhoto: resolvedPhotoForState } : {}),
+                        ...(explicitPhotoCleared ? { formalPhoto: '', formal_photo: '', photoUrl: '', photo_url: '', photo: '', hasFormalPhotoCached: false } : (resolvedPhotoForState ? { formalPhoto: resolvedPhotoForState } : {})),
                         server: nextServer,
                         ...(preservePhotoFlag ? { hasFormalPhotoCached: true } : {})
                     };
-                    if (!resolvedPhotoForState && preservePhotoFlag) {
+                    if (!explicitPhotoCleared && !resolvedPhotoForState && preservePhotoFlag) {
                         fetchDriverPhotoById(appState.userData.id).then((ph) => {
                             if (ph && appState.role === 'driver' && appState.userData?.id === watchedDrvId) {
                                 appState.userData.formalPhoto = ph;

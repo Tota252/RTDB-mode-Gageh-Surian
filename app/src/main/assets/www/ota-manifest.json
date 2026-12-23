@@ -1,5 +1,5 @@
 {
-  "version": "3.1.4",
+  "version": "3.1.5",
   "minNativeVersionCode": 3,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
@@ -7,6 +7,6 @@
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v3.1.4 • Fix Bukti Transfer",
-  "message": "Memperbaiki seluruh penampil bukti transfer di aplikasi Merchant, Driver, Penumpang, dan Admin Kontrol (termasuk auto-refresh tautan privat, muat ulang jika gagal, dan pratinjau layar penuh)."
+  "title": "Gageh Surian v3.1.5 • Fix Notif, Broadcast, Suspend & Foto Driver",
+  "message": "Memperbaiki pengiriman notifikasi realtime, pop-up broadcast media otomatis, suspend & pemulihan akun Driver/Penumpang/Merchant, serta permintaan upload ulang foto formal driver baru."
 }
