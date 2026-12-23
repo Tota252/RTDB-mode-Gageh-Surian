@@ -2797,6 +2797,22 @@
             if (btn) btn.classList.toggle('hidden', appState.role !== 'merchant');
         };
         window.openModal = function(id) {
+            const priorityModals = new Set([
+                'modal-incoming-order', 'modal-merchant-order-popup', 'modal-voice-call',
+                'modal-dialog', 'modal-force-update', 'modal-maintenance-mode',
+                'modal-account-suspended', 'modal-driver-photo-required',
+                'modal-driver-pending-activation', 'modal-merchant-pending-activation'
+            ]);
+            const overlayModals = new Set([
+                'modal-active-detail', 'modal-chat-drawer', 'modal-merchant-order-drawer',
+                'modal-food-progress', 'modal-order-form', 'modal-cs', 'modal-square-cropper'
+            ]);
+            if (priorityModals.has(id) || overlayModals.has(id)) {
+                if (priorityModals.has(id)) {
+                    window.__suppressBroadcastUntilMs = Math.max(Number(window.__suppressBroadcastUntilMs || 0), Date.now() + 15000);
+                }
+                if (typeof window.closeBroadcastModal === 'function') window.closeBroadcastModal();
+            }
             const el = document.getElementById(id);
             if (el) {
                 el.classList.remove('hidden');
@@ -3652,6 +3668,12 @@
 
         async function sendAndroidSystemNotification(title, body, tag = 'gageh-surian-alert', urgent = false, payloadObj = null) {
             try {
+                const tagStr = String(tag || '');
+                const isImportantAlert = Boolean(urgent) || /^(fcm-)?(inc|merch-order|call|chat|acct|admin-push|ota|food-verified|food-arrived|topup)-/i.test(tagStr);
+                if (isImportantAlert) {
+                    window.__suppressBroadcastUntilMs = Math.max(Number(window.__suppressBroadcastUntilMs || 0), Date.now() + 15000);
+                    if (typeof window.closeBroadcastModal === 'function') window.closeBroadcastModal();
+                }
                 if (hasNativeAndroidBridge()) {
                     const payloadJson = payloadObj ? JSON.stringify(payloadObj) : '';
                     if (payloadJson && typeof window.AndroidBridge.showStatusNotificationWithPayload === 'function') {
@@ -4937,9 +4959,17 @@
 
         function openBroadcastModalWithTimer(resetIndex = false) {
             if (!activeBroadcastList.length || !canShowBroadcastNow()) return;
+            const modalEl = document.getElementById('modal-broadcast');
+            const alreadyOpen = Boolean(modalEl && !modalEl.classList.contains('hidden'));
+            if (alreadyOpen && window.__lastBroadcastShownAtMs && (Date.now() - window.__lastBroadcastShownAtMs) < 2500) {
+                renderBroadcastCarousel();
+                return;
+            }
+            window.__lastBroadcastShownAtMs = Date.now();
+            window.__initialBroadcastPromptDone = true;
             if (resetIndex) currentBroadcastIndex = 0;
             renderBroadcastCarousel();
-            document.getElementById('modal-broadcast')?.classList.remove('hidden');
+            modalEl?.classList.remove('hidden');
             startBroadcastAutoCloseTimer();
         }
 
@@ -4978,8 +5008,21 @@
         };
 
         function canShowBroadcastNow() {
-            if (isAccountCurrentlySuspended || isAppMaintenanceActive) return false;
-            const blockIds = ['modal-maintenance-mode', 'modal-force-update', 'modal-account-suspended', 'modal-incoming-order', 'modal-voice-call'];
+            if (window.__openedFromNotifClick || window.__notifIncomingTrxId) return false;
+            if (Date.now() < Number(window.__notifIncomingGraceUntil || 0)) return false;
+            if (Date.now() < Number(window.__suppressBroadcastUntilMs || 0)) return false;
+            if (isAccountCurrentlySuspended || isAppMaintenanceActive || isDriverPendingActivationLocked) return false;
+            if (typeof isAcceptingIncomingOrder !== 'undefined' && isAcceptingIncomingOrder) return false;
+            if (appState.role === 'driver' && appState.incomingOrderData) return false;
+            if (appState.role === 'merchant' && typeof activeMerchantPopupOrder !== 'undefined' && activeMerchantPopupOrder) return false;
+            if ((typeof activeCallDocId !== 'undefined' && activeCallDocId) || (typeof activeCallSessionId !== 'undefined' && activeCallSessionId)) return false;
+            const blockIds = [
+                'modal-maintenance-mode', 'modal-force-update', 'modal-account-suspended',
+                'modal-driver-photo-required', 'modal-driver-pending-activation', 'modal-merchant-pending-activation',
+                'modal-incoming-order', 'modal-merchant-order-popup', 'modal-voice-call', 'modal-dialog',
+                'modal-square-cropper', 'modal-driver-register-form', 'modal-merchant-register-form',
+                'modal-chat-drawer', 'modal-active-detail', 'modal-merchant-order-drawer'
+            ];
             for (const id of blockIds) {
                 const el = document.getElementById(id);
                 if (el && !el.classList.contains('hidden')) return false;
@@ -4987,16 +5030,16 @@
             return true;
         }
 
-        async function refreshAndShowBroadcastsOnOpen(resetIndex = true) {
-            if (window.__openedFromNotifClick) return;
-            if (activeBroadcastList.length > 0 && canShowBroadcastNow()) {
+        async function refreshAndShowBroadcastsOnOpen(resetIndex = true, forceRefresh = false) {
+            if (window.__openedFromNotifClick || !canShowBroadcastNow()) return;
+            if (activeBroadcastList.length > 0) {
                 openBroadcastModalWithTimer(resetIndex);
             }
 
             const now = Date.now();
             const liveCfgReady = Boolean(unsubBroadcasts && unsubAppConfigUpdate && unsubServerConfigsUpdate);
-            if (liveCfgReady && resetIndex) return;
-            if ((now - lastBroadcastFetchMs) < (liveCfgReady ? 300000 : 12000)) return;
+            const minFetchGap = forceRefresh ? 5000 : (activeBroadcastList.length > 0 && liveCfgReady ? 45000 : 8000);
+            if ((now - lastBroadcastFetchMs) < minFetchGap) return;
             lastBroadcastFetchMs = now;
             try {
                 await ensureFirebaseAuth().catch(() => {});
@@ -6813,7 +6856,7 @@
             try {
                 await ensureActiveOrderRecovered('', 'resume');
             } catch (_) {}
-            await refreshAndShowBroadcastsOnOpen(true);
+            await refreshAndShowBroadcastsOnOpen(true, true);
         };
 
         (function setupBroadcastSwipe() {
@@ -8781,15 +8824,25 @@
         window.addEventListener('pagehide', () => { if (!isLoggingOut) window.persistFullAppState(); });
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'hidden' && !isLoggingOut) {
+                window.__lastHiddenVisibilityAtMs = Date.now();
                 window.persistFullAppState();
             } else if (document.visibilityState === 'visible') {
                 if (typeof window.__gsReconnectRtdbSse === 'function') window.__gsReconnectRtdbSse();
+                const hiddenDurationMs = window.__lastHiddenVisibilityAtMs ? (Date.now() - Number(window.__lastHiddenVisibilityAtMs)) : 0;
+                window.__lastHiddenVisibilityAtMs = 0;
                 if (!hasNativeAndroidBridge()) {
                     window.onAndroidAppReopened();
                 } else {
                     reconcileWithNativeSyncedSession();
                     fastSyncStateFromFirebase(true);
                     void ensureActiveOrderRecovered('', 'visibility');
+                    if (hiddenDurationMs >= 8000 && !window.__openedFromNotifClick) {
+                        setTimeout(() => {
+                            if (!window.__openedFromNotifClick && canShowBroadcastNow()) {
+                                refreshAndShowBroadcastsOnOpen(true, true);
+                            }
+                        }, 350);
+                    }
                 }
             }
         });
@@ -9572,9 +9625,8 @@
             });
 
             setTimeout(() => {
-                window.__initialBroadcastPromptDone = true;
                 if (!window.__openedFromNotifClick) {
-                    refreshAndShowBroadcastsOnOpen(true);
+                    refreshAndShowBroadcastsOnOpen(true, true);
                 }
                 if (typeof captureUrlFoodDeepLinkOnStartup === 'function') captureUrlFoodDeepLinkOnStartup();
                 if (typeof tryDispatchPendingFoodMenuDeepLink === 'function') tryDispatchPendingFoodMenuDeepLink();
