@@ -11776,12 +11776,25 @@
                 }
                 if (window.SupabaseCompat && window.SupabaseCompat.loadSession()) {
                     const existing = window.SupabaseCompat.loadSession();
+                    const reqMail = String(gRes?.email || '').trim().toLowerCase();
+                    const sessMail = String(existing?.email || '').trim().toLowerCase();
+                    if (!reqMail || (sessMail && reqMail === sessMail)) {
+                        currentUserAuth = {
+                            uid: existing.userId,
+                            email: existing.email,
+                            displayName: existing.displayName,
+                            photoURL: existing.photoUrl,
+                            getIdToken: async () => await window.SupabaseCompat.getValidAccessToken()
+                        };
+                        return currentUserAuth;
+                    }
+                    // Jangan pernah menempelkan sesi akun Google lama ke akun Google baru yang berbeda email.
                     currentUserAuth = {
-                        uid: existing.userId,
-                        email: existing.email,
-                        displayName: existing.displayName,
-                        photoURL: existing.photoUrl,
-                        getIdToken: async () => await window.SupabaseCompat.getValidAccessToken()
+                        uid: String(gRes?.uid || ('guest-' + Date.now())),
+                        email: reqMail,
+                        displayName: String(gRes?.displayName || ''),
+                        photoURL: String(gRes?.photoUrl || ''),
+                        getIdToken: async () => ''
                     };
                     return currentUserAuth;
                 }
@@ -18083,15 +18096,21 @@
 
         function isMerchantActiveForFoodCatalog(m) {
             if (!m || typeof m !== 'object') return false;
-            const approved = m.activationStatus === 'approved' || m.activationStatus === 'active' || m.isActivated === true;
+            const actStatus = String(m.activationStatus || '').trim().toLowerCase();
+            const rowStatus = String(m.status || '').trim().toLowerCase();
+            const approved = actStatus === 'approved' || actStatus === 'active' || m.isActivated === true || rowStatus === 'active' || rowStatus === 'approved';
             const isOnline = m.isOnline === true || m.isOnline === 'true';
-            return approved && !m.deletedByAdmin && m.status !== 'deleted' && !isAccountSuspendedData(m) && isOnline && Number(m.balance || 0) >= 1500;
+            return approved && !m.deletedByAdmin && rowStatus !== 'deleted' && actStatus !== 'rejected' && rowStatus !== 'rejected' && !isAccountSuspendedData(m) && isOnline && Number(m.balance || 0) >= 1500;
         }
 
         function isMenuSellableForFoodCatalog(item) {
             if (!item || typeof item !== 'object') return false;
             const stockVal = item.stock === undefined || item.stock === null || item.stock === '' ? 1 : Number(item.stock);
-            return item.approvalStatus === 'approved' && item.isAvailable !== false && stockVal > 0 && !item.deletedByAdmin && item.status !== 'deleted';
+            const appr = String(item.approvalStatus || '').trim().toLowerCase();
+            const st = String(item.status || '').trim().toLowerCase();
+            const isApproved = appr === 'approved' || st === 'approved';
+            const isBlocked = Boolean(item.deletedByAdmin) || appr === 'rejected' || st === 'rejected' || st === 'deleted';
+            return isApproved && !isBlocked && item.isAvailable !== false && stockVal > 0;
         }
 
         let unsubRtdbFoodConfig = null;
@@ -20587,6 +20606,12 @@
                     await syncWebFirebaseAuthWithGoogle(pendingMerchantGoogleAuth);
                     const id = 'MRC' + generateRandomCode(6);
                     const fcmToken = getNativeFcmToken();
+                    const curSess = window.SupabaseCompat?.loadSession?.() || null;
+                    const targetMail = String(pendingMerchantGoogleAuth.email || '').trim().toLowerCase();
+                    const sessMail = String(curSess?.email || '').trim().toLowerCase();
+                    const matchingAuthUid = (curSess?.userId && targetMail && sessMail && targetMail === sessMail)
+                        ? String(curSess.userId).trim()
+                        : '';
                     const merchDoc = {
                         id,
                         role: 'merchant',
@@ -20596,6 +20621,7 @@
                         wa,
                         googleUid: pendingMerchantGoogleAuth.uid,
                         email: pendingMerchantGoogleAuth.email,
+                        ...(matchingAuthUid ? { authUid: matchingAuthUid } : {}),
                         ownerPhoto: pendingMerchantRegPhotos.owner,
                         frontPhoto: pendingMerchantRegPhotos.front,
                         sidePhoto: pendingMerchantRegPhotos.side,
@@ -20610,6 +20636,7 @@
                         bankAccountHolder,
                         balance: 0,
                         isOnline: false,
+                        status: 'pending',
                         activationStatus: 'pending',
                         isActivated: false,
                         server: DEFAULT_ACCOUNT_SERVER,
@@ -20623,7 +20650,29 @@
                     await completeMerchantLoginSession(merchDoc, pendingMerchantGoogleAuth);
                     showDialog('Pendaftaran Terkirim', 'Data gerai Merchant berhasil dikirim ke Admin Kontrol. Tunggu verifikasi & persetujuan Admin.', 'info');
                 } catch (err) {
-                    showDialog('Gagal Mendaftar Merchant', `Terjadi kendala: ${err?.message || 'Periksa koneksi internet Anda.'}`, 'error');
+                    const errMsg = String(err?.message || '');
+                    if (errMsg.toLowerCase().includes('merchants_auth_uid_key')) {
+                        try {
+                            const existingAuthMerch = await findMerchantByGoogleAccount(
+                                pendingMerchantGoogleAuth.uid,
+                                pendingMerchantGoogleAuth.email,
+                                pendingMerchantGoogleAuth
+                            );
+                            if (existingAuthMerch) {
+                                closeModal('modal-merchant-register-form');
+                                await completeMerchantLoginSession(existingAuthMerch, pendingMerchantGoogleAuth);
+                                showDialog('Akun Sudah Terdaftar', 'Akun Merchant untuk Google ini sudah ada di server dan berhasil dihubungkan kembali.', 'info');
+                                return;
+                            }
+                        } catch (_) {}
+                        showDialog(
+                            'Akun Pernah Terdaftar / Terhapus',
+                            'Akun Google ini masih terikat pada data Merchant lama yang sudah dihapus di database. Minta Admin menjalankan file SQL "supabase/fix_merchants_catalog_and_register.sql" di Supabase SQL Editor lalu coba daftar ulang.',
+                            'error'
+                        );
+                        return;
+                    }
+                    showDialog('Gagal Mendaftar Merchant', `Terjadi kendala: ${errMsg || 'Periksa koneksi internet Anda.'}`, 'error');
                 }
             }, { fallbackId: 'btn-register-merchant', loadingText: 'Mengirim...' });
         };
@@ -21498,6 +21547,7 @@
                         variants,
                         photos,
                         isAvailable: existing ? existing.isAvailable !== false : true,
+                        status: 'pending',
                         approvalStatus: 'pending',
                         createdAt: existing?.createdAt || Date.now(),
                         updatedAt: Date.now()

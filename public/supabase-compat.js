@@ -1022,12 +1022,36 @@
       if (row.fcm_token) d.fcmToken = row.fcm_token;
       if (row.auth_uid) d.authUid = row.auth_uid;
     } else if (table === 'merchants') {
+      const mRowStatusLower = String(row.status || '').trim().toLowerCase();
+      const mDataStatusLower = String(d.status || '').trim().toLowerCase();
       if (row.email && !d.email) d.email = row.email;
       if (row.name && !d.name) d.name = row.name;
       if (row.store_name && !d.storeName && !d.merchantName) { d.storeName = row.store_name; d.merchantName = row.store_name; }
       if (row.phone && !d.phone && !d.wa) d.phone = row.phone;
-      if (row.status !== undefined) d.status = row.status;
-      if (row.is_online !== undefined && row.is_online !== null) d.isOnline = Boolean(row.is_online);
+      if (row.status !== undefined && row.status !== null && row.status !== '') {
+        d.rowStatus = row.status;
+        d.status = row.status;
+      }
+      if (d.activationStatus === undefined && d.activation_status !== undefined) {
+        d.activationStatus = d.activation_status;
+      }
+      if (d.isActivated === undefined && d.is_activated !== undefined) {
+        d.isActivated = Boolean(d.is_activated);
+      }
+      const mActLower = String(d.activationStatus || '').trim().toLowerCase();
+      if (mActLower !== 'pending' && mActLower !== 'rejected' && mRowStatusLower !== 'deleted' && mRowStatusLower !== 'rejected') {
+        if (mActLower === 'approved' || mActLower === 'active' || mRowStatusLower === 'active' || mRowStatusLower === 'approved' || mDataStatusLower === 'active' || mDataStatusLower === 'approved' || d.isActivated === true) {
+          d.isActivated = true;
+          if (!d.activationStatus) d.activationStatus = 'approved';
+        }
+      }
+      if (row.is_online !== undefined && row.is_online !== null) {
+        d.isOnline = Boolean(row.is_online);
+        d.is_online = d.isOnline;
+      } else if (d.isOnline === undefined && d.is_online !== undefined) {
+        d.isOnline = Boolean(d.is_online);
+        d.is_online = d.isOnline;
+      }
       if (row.balance !== undefined && row.balance !== null) {
         d.balance = parseLooseBalance(row.balance);
       } else if (d.balance !== undefined && d.balance !== null) {
@@ -1049,7 +1073,21 @@
       if (row.price !== undefined) d.price = Number(row.price) || 0;
       if (row.description !== undefined && !d.description) d.description = row.description;
       if (row.status !== undefined) d.status = row.status;
-      if (row.is_available !== undefined) d.isAvailable = Boolean(row.is_available);
+      const fmRowSt = String(row.status || '').trim().toLowerCase();
+      const fmApprSt = String(d.approvalStatus || '').trim().toLowerCase();
+      if (fmRowSt === 'deleted') {
+        d.deletedByAdmin = true;
+      } else if (['approved', 'rejected', 'pending'].includes(fmRowSt)) {
+        if (!fmApprSt || (fmRowSt === 'approved' && fmApprSt === 'pending') || fmRowSt === 'rejected') {
+          d.approvalStatus = fmRowSt;
+        }
+      } else if (['approved', 'rejected', 'pending'].includes(fmApprSt)) {
+        d.status = fmApprSt;
+      }
+      if (row.is_available !== undefined) {
+        d.isAvailable = Boolean(row.is_available);
+        d.is_available = d.isAvailable;
+      }
       if (Array.isArray(row.photo_urls) && row.photo_urls.length) d.photos = row.photo_urls;
     } else if (table === 'orders') {
       d.trxId = d.trxId || row.id;
@@ -1179,7 +1217,9 @@
         data: d,
         updated_at: toIso(d.updatedAt || nowIso),
       };
-      if (d.authUid || (sess?.userId && cleanEmail(d.email) === sess.email)) row.auth_uid = d.authUid || sess.userId;
+      const drvMail = cleanEmail(d.email);
+      const sessMail = cleanEmail(sess?.email);
+      if (d.authUid || (sess?.userId && drvMail && sessMail && drvMail === sessMail)) row.auth_uid = d.authUid || sess.userId;
       return row;
     }
     if (table === 'passengers') {
@@ -1196,18 +1236,37 @@
         data: d,
         updated_at: toIso(d.updatedAt || nowIso),
       };
-      if (d.authUid || (sess?.userId && cleanEmail(d.email) === sess.email)) row.auth_uid = d.authUid || sess.userId;
+      const paxMail = cleanEmail(d.email);
+      const sessMail = cleanEmail(sess?.email);
+      if (d.authUid || (sess?.userId && paxMail && sessMail && paxMail === sessMail)) row.auth_uid = d.authUid || sess.userId;
       return row;
     }
     if (table === 'merchants') {
+      const mActLower = String(d.activationStatus || '').trim().toLowerCase();
+      const mDelFlag = Boolean(d.deletedByAdmin === true || String(d.status || '').trim().toLowerCase() === 'deleted');
+      const mSuspFlag = Boolean(d.isSuspended === true || d.suspended === true || d.suspendedByAdmin === true || String(d.server || '').trim().toUpperCase() === 'SUSPEND');
+      let mSafeStatus = 'pending';
+      if (mSuspFlag || mDelFlag) {
+        mSafeStatus = 'deleted';
+      } else if (mActLower === 'rejected') {
+        mSafeStatus = 'rejected';
+      } else if (mActLower === 'approved' || mActLower === 'active' || d.isActivated === true) {
+        mSafeStatus = 'active';
+      } else {
+        mSafeStatus = String(d.status || d.rowStatus || 'pending').trim().toLowerCase() || 'pending';
+      }
+      const mOnlineBool = Boolean(d.isOnline ?? d.is_online ?? false);
+      d.isOnline = mOnlineBool;
+      d.is_online = mOnlineBool;
+      d.status = mSafeStatus;
       const row = {
         id,
         email: cleanEmail(d.email),
         name: String(d.ownerName || d.name || '').trim(),
         store_name: String(d.storeName || d.merchantName || d.name || '').trim(),
         phone: d.phone || d.wa || d.no_hp || null,
-        status: String(d.status || (d.isActivated ? 'active' : (d.rowStatus || 'pending'))),
-        is_online: Boolean(d.isOnline ?? d.is_online ?? false),
+        status: mSafeStatus,
+        is_online: mOnlineBool,
         balance: Math.round(parseLooseBalance(d.balance)),
         suspended_balance: Math.round(parseLooseBalance(d.suspendedBalance)),
         owner_photo_url: d.ownerPhoto || d.photo || null,
@@ -1217,11 +1276,30 @@
         data: d,
         updated_at: toIso(d.updatedAt || nowIso),
       };
-      if (d.authUid || (sess?.userId && cleanEmail(d.email) === sess.email)) row.auth_uid = d.authUid || sess.userId;
+      const mMail = cleanEmail(d.email);
+      const sessMail = cleanEmail(sess?.email);
+      if (mDelFlag && !mSuspFlag) {
+        row.auth_uid = null;
+      } else if (Object.prototype.hasOwnProperty.call(d, 'authUid') && d.authUid === null) {
+        row.auth_uid = null;
+      } else if (d.authUid || (sess?.userId && mMail && sessMail && mMail === sessMail)) {
+        row.auth_uid = d.authUid || sess.userId;
+      }
       return row;
     }
     if (table === 'food_menus') {
       const photos = Array.isArray(d.photos) ? d.photos : (Array.isArray(d.images) ? d.images : []);
+      const fmDel = Boolean(d.deletedByAdmin === true || String(d.status || '').trim().toLowerCase() === 'deleted');
+      const fmAppr = String(d.approvalStatus || '').trim().toLowerCase();
+      const fmSt = fmDel
+        ? 'deleted'
+        : (['approved', 'rejected', 'pending'].includes(fmAppr)
+          ? fmAppr
+          : (String(d.status || 'pending').trim().toLowerCase() || 'pending'));
+      if (['approved', 'rejected', 'pending'].includes(fmSt)) {
+        d.approvalStatus = fmSt;
+      }
+      d.status = fmSt;
       return {
         id,
         merchant_id: String(d.merchantId || d.merchant_id || ''),
@@ -1229,7 +1307,7 @@
         category: String(d.category || ''),
         price: Math.round(Number(d.price) || 0),
         description: String(d.description || d.desc || ''),
-        status: String(d.status || 'pending'),
+        status: fmSt,
         is_available: Boolean(d.isAvailable ?? d.available ?? true),
         photo_urls: photos,
         data: d,

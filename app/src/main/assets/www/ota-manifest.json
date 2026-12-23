@@ -1,5 +1,5 @@
 {
-  "version": "3.1.2",
+  "version": "3.1.3",
   "minNativeVersionCode": 3,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
@@ -7,6 +7,6 @@
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v3.1.2 • Sistem Anti-Gagal Pemotongan Saldo Otomatis",
-  "message": "Perbaikan 3 lapis anti-gagal Rp 1.500 (Driver & Merchant): (1) Fix error 401 Invalid JWT pada header Authorization non-JWT, (2) Perbaikan trigger & skrip SQL anti-rollback di Supabase, (3) Mesin penyelesaian otomatis di Admin Kontrol yang tetap memotong saldo order tertunda secara idempoten tanpa potong ganda."
+  "title": "Gageh Surian v3.1.3 • Fix Katalog & Daftar Merchant",
+  "message": "Menyelaraskan status gerai online & menu approved agar semua merchant aktif tampil di aplikasi penumpang, serta memperbaiki error merchants_auth_uid_key saat mendaftar akun merchant baru."
 }
