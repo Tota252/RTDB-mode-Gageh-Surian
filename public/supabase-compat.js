@@ -40,7 +40,7 @@
   ]);
 
   const PRIVATE_FIELD_RE = /ktp|sim|stnk|proof|bukti|verif|forwardedpayment/i;
-  const PRIVATE_PATH_PREFIXES = ['migrated/', 'admin/', 'pax/'];
+  const PRIVATE_PATH_PREFIXES = ['migrated/', 'admin/', 'pax/', 'anon/', 'topups/', 'orders/', 'order_messages/', 'gageh-private/', 'sb-private://'];
 
   const isUuidPrefix = (s) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\//i.test(s);
 
@@ -656,94 +656,212 @@
     }
   }
 
-  async function signPrivatePath(objectPath, expiresIn = 3600) {
-    const cleanPath = String(objectPath || '').replace(/^\/+/, '').replace(/^sb-private:\/\//, '');
-    if (!cleanPath) return '';
-    if (/^https?:\/\//i.test(cleanPath) || cleanPath.startsWith('data:')) return cleanPath;
-    const cached = signedUrlCache.get(cleanPath);
-    if (cached && cached.expMs > Date.now() + 60000) return cached.url;
+  function encodeObjectPathSegments(p) {
+    return String(p || '')
+      .split('/')
+      .filter((seg) => seg.length > 0)
+      .map((seg) => {
+        try { return encodeURIComponent(decodeURIComponent(seg)); } catch (_) { return encodeURIComponent(seg); }
+      })
+      .join('/');
+  }
+
+  function isExpiredSupabaseSignedUrl(val) {
+    if (typeof val !== 'string') return false;
+    const s = val.trim();
+    if (!s.includes('/storage/v1/object/sign/')) return false;
+    const m = s.match(/[?&]token=([^&#]+)/i);
+    if (!m) return true;
+    try {
+      const payload = parseJwtPayload(decodeURIComponent(m[1]));
+      if (!payload || !payload.exp) return false;
+      return (Number(payload.exp) * 1000) <= (Date.now() + 60000);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function extractPrivateStorageObjectPath(val, fieldName = '') {
+    if (typeof val !== 'string') return '';
+    const s = val.trim();
+    if (!s || s.startsWith('data:') || s.startsWith('blob:')) return '';
+    if (s.startsWith('sb-private://')) {
+      return s.slice('sb-private://'.length).replace(/^\/+/, '');
+    }
+    if (/^https?:\/\//i.test(s)) {
+      const m = s.match(/\/storage\/v1\/object\/(?:sign|public|authenticated)\/gageh-private\/([^?#]+)/i);
+      if (m && m[1]) {
+        try { return decodeURIComponent(m[1]).replace(/^\/+/, ''); } catch (_) { return m[1].replace(/^\/+/, ''); }
+      }
+      return '';
+    }
+    if (s.startsWith(`${PRIVATE_BUCKET}/`)) {
+      return s.slice(PRIVATE_BUCKET.length + 1).replace(/^\/+/, '');
+    }
+    const clean = s.replace(/^\/+/, '');
+    const hasPrivatePrefix = PRIVATE_PATH_PREFIXES.some((p) => p !== 'sb-private://' && clean.startsWith(p));
+    const hasPrivateSegment = clean.includes('/orders/') || clean.includes('/topups/') || clean.includes('/proof') || clean.includes('/messages/') || clean.includes('/order_messages/');
+    if (hasPrivatePrefix || isUuidPrefix(clean)) {
+      if (PRIVATE_FIELD_RE.test(fieldName) || hasPrivateSegment || clean.startsWith('migrated/') || clean.startsWith('topups/') || clean.startsWith('orders/') || clean.startsWith('order_messages/')) {
+        return clean;
+      }
+    }
+    return '';
+  }
+
+  function invalidateSignedUrl(val) {
+    const cleanPath = extractPrivateStorageObjectPath(val, 'proof');
+    if (cleanPath) signedUrlCache.delete(cleanPath);
+  }
+
+  function normalizeStoredProofPath(rawVal, currentVal) {
+    const fromRaw = extractPrivateStorageObjectPath(rawVal, 'proof');
+    if (fromRaw) return fromRaw;
+    if (typeof rawVal === 'string' && rawVal.trim() && !rawVal.includes('/sign/')) return rawVal.trim();
+    const fromCur = extractPrivateStorageObjectPath(currentVal, 'proof');
+    if (fromCur) return fromCur;
+    if (typeof currentVal === 'string' && currentVal.trim() && !currentVal.includes('/sign/')) return currentVal.trim();
+    return null;
+  }
+
+  async function signPrivatePath(objectPath, expiresIn = 3600, opts = {}) {
+    const rawStr = String(objectPath || '').trim();
+    if (!rawStr) return '';
+    if (rawStr.startsWith('data:image/')) return rawStr;
+    const extracted = extractPrivateStorageObjectPath(rawStr, 'proof');
+    const cleanPath = extracted || (/^https?:\/\//i.test(rawStr) ? '' : rawStr.replace(/^\/+/, '').replace(/^sb-private:\/\//, ''));
+    if (!cleanPath) {
+      if (/^https?:\/\//i.test(rawStr) && !rawStr.includes(`/object/sign/${PRIVATE_BUCKET}/`) && !rawStr.includes(`/object/public/${PRIVATE_BUCKET}/`)) {
+        return rawStr;
+      }
+      return '';
+    }
+    const forceRefresh = Boolean(opts && opts.forceRefresh);
+    if (!forceRefresh) {
+      const cached = signedUrlCache.get(cleanPath);
+      if (cached && cached.expMs > Date.now() + 60000) return cached.url;
+    } else {
+      signedUrlCache.delete(cleanPath);
+    }
     const cfg = getConfig();
     if (!cfg.url || !cfg.publishableKey) return '';
+    const encodedPath = encodeObjectPathSegments(cleanPath);
+    const trySignOnce = async (bearerToken) => {
+      const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const tid = ac ? setTimeout(() => { try { ac.abort(); } catch (_) {} }, 9000) : null;
+      try {
+        const signHeaders = {
+          'apikey': cfg.publishableKey,
+          'Content-Type': 'application/json',
+        };
+        if (bearerToken) signHeaders['Authorization'] = `Bearer ${bearerToken}`;
+        const resp = await fetch(`${cfg.url}/storage/v1/object/sign/${PRIVATE_BUCKET}/${encodedPath}`, {
+          method: 'POST',
+          headers: signHeaders,
+          body: JSON.stringify({ expiresIn }),
+          signal: ac ? ac.signal : undefined,
+        });
+        if (!resp.ok) return { ok: false, status: resp.status, url: '' };
+        const rawText = await resp.text().catch(() => '');
+        if (!rawText) return { ok: false, status: resp.status, url: '' };
+        const json = JSON.parse(rawText);
+        const signedPath = String(json?.signedURL || json?.signedUrl || '');
+        if (!signedPath) return { ok: false, status: resp.status, url: '' };
+        const fullUrl = signedPath.startsWith('http')
+          ? signedPath
+          : `${cfg.url}/storage/v1${signedPath.startsWith('/') ? '' : '/'}${signedPath}`;
+        signedUrlCache.set(cleanPath, { url: fullUrl, expMs: Date.now() + (expiresIn - 120) * 1000 });
+        return { ok: true, status: resp.status, url: fullUrl };
+      } catch (_) {
+        return { ok: false, status: 0, url: '' };
+      } finally {
+        if (tid) clearTimeout(tid);
+      }
+    };
+
     const tok = await getValidAccessToken();
-    const authBearer = isJwtToken(tok) ? tok : (isJwtToken(cfg.publishableKey) ? cfg.publishableKey : '');
-    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const tid = ac ? setTimeout(() => { try { ac.abort(); } catch (_) {} }, 8000) : null;
-    try {
-      const signHeaders = {
-        'apikey': cfg.publishableKey,
-        'Content-Type': 'application/json',
-      };
-      if (authBearer) signHeaders['Authorization'] = `Bearer ${authBearer}`;
-      const resp = await fetch(`${cfg.url}/storage/v1/object/sign/${PRIVATE_BUCKET}/${cleanPath}`, {
-        method: 'POST',
-        headers: signHeaders,
-        body: JSON.stringify({ expiresIn }),
-        signal: ac ? ac.signal : undefined,
-      });
-      if (!resp.ok) return '';
-      const rawText = await resp.text().catch(() => '');
-      if (!rawText) return '';
-      const json = JSON.parse(rawText);
-      const signedPath = String(json?.signedURL || json?.signedUrl || '');
-      if (!signedPath) return '';
-      const fullUrl = signedPath.startsWith('http')
-        ? signedPath
-        : `${cfg.url}/storage/v1${signedPath.startsWith('/') ? '' : '/'}${signedPath}`;
-      signedUrlCache.set(cleanPath, { url: fullUrl, expMs: Date.now() + (expiresIn - 120) * 1000 });
-      return fullUrl;
-    } catch (_) {
-      return '';
-    } finally {
-      if (tid) clearTimeout(tid);
+    const userBearer = isJwtToken(tok) ? tok : '';
+    const anonBearer = isJwtToken(cfg.publishableKey) ? cfg.publishableKey : '';
+    let res = await trySignOnce(userBearer || anonBearer);
+    if (res.ok && res.url) return res.url;
+
+    // Bila token JWT kedaluwarsa, refresh sekali lalu coba ulang
+    if ((res.status === 401 || res.status === 403 || res.status === 400) && loadSession()?.refreshToken) {
+      const renewed = await refreshAccessToken().catch(() => null);
+      if (renewed?.accessToken && isJwtToken(renewed.accessToken) && renewed.accessToken !== userBearer) {
+        res = await trySignOnce(renewed.accessToken);
+        if (res.ok && res.url) return res.url;
+      }
     }
+    // Fallback terakhir dengan kunci anon/publishable jika objek berada di folder publik-order/pax/anon/topups
+    if (anonBearer && anonBearer !== userBearer) {
+      res = await trySignOnce(anonBearer);
+      if (res.ok && res.url) return res.url;
+    }
+    return '';
   }
 
   function looksLikePrivateStoragePath(val, fieldName = '') {
     if (typeof val !== 'string') return false;
     const s = val.trim();
-    if (!s || s.startsWith('http://') || s.startsWith('https://') || s.startsWith('data:') || s.startsWith('blob:')) return false;
-    if (s.startsWith('sb-private://')) return true;
-    if (PRIVATE_PATH_PREFIXES.some(p => s.startsWith(p)) || isUuidPrefix(s)) {
-      if (PRIVATE_FIELD_RE.test(fieldName) || s.includes('/orders/') || s.includes('/topups/') || s.includes('/proof') || s.includes('/messages/') || s.includes('/order_messages/')) {
-        return true;
-      }
+    if (!s || s.startsWith('data:') || s.startsWith('blob:')) return false;
+    if (/^https?:\/\//i.test(s)) {
+      if (/\/storage\/v1\/object\/(?:public|authenticated)\/gageh-private\//i.test(s)) return true;
+      if (/\/storage\/v1\/object\/sign\/gageh-private\//i.test(s) && isExpiredSupabaseSignedUrl(s)) return true;
+      return false;
     }
-    return false;
+    return Boolean(extractPrivateStorageObjectPath(s, fieldName));
   }
 
-  async function resolveMediaUrl(val, fieldName = '') {
-    if (looksLikePrivateStoragePath(val, fieldName)) {
-      const signed = await signPrivatePath(val);
-      return signed || val;
+  async function resolveMediaUrl(val, fieldName = '', opts = {}) {
+    if (typeof val !== 'string') return '';
+    const s = val.trim();
+    if (!s) return '';
+    if (s.startsWith('data:image/')) return s;
+    const forceRefresh = Boolean(opts && opts.forceRefresh);
+    const privPath = extractPrivateStorageObjectPath(s, fieldName);
+    if (privPath && (forceRefresh || looksLikePrivateStoragePath(s, fieldName))) {
+      const signed = await signPrivatePath(privPath, 3600, { forceRefresh });
+      if (signed) return signed;
+      return '';
     }
-    return val;
+    if (/^https?:\/\//i.test(s)) return s;
+    if (PRIVATE_FIELD_RE.test(fieldName)) {
+      const signed = await signPrivatePath(s, 3600, { forceRefresh });
+      if (signed) return signed;
+      return '';
+    }
+    return s;
   }
 
-  async function scrubDataUrlsForWrite(table, docId, obj, prefix = '') {
+  async function scrubDataUrlsForWrite(table, docId, obj, prefix = '', uploadDedup = new Map()) {
     if (obj === null || obj === undefined) return obj;
     if (typeof obj === 'string') {
       if (obj.startsWith('data:image/')) {
+        if (uploadDedup.has(obj)) return uploadDedup.get(obj);
         const sess = loadSession();
         const sensitive = PRIVATE_FIELD_RE.test(prefix) || table === 'topups' || table === 'order_messages' || (table === 'orders' && /proof|bukti/i.test(prefix));
         const folder = sess?.userId || (sensitive ? 'pax' : 'anon');
         const bucket = sensitive ? PRIVATE_BUCKET : PUBLIC_BUCKET;
         const cleanField = sanitizeStorageSegment(prefix || 'img');
         const path = `${folder}/${sanitizeStorageSegment(table)}/${sanitizeStorageSegment(docId)}/${cleanField}_${Date.now()}`;
-        return await uploadDataUrl(obj, bucket, path);
+        const uploaded = await uploadDataUrl(obj, bucket, path);
+        uploadDedup.set(obj, uploaded);
+        return uploaded;
       }
       return obj;
     }
     if (Array.isArray(obj)) {
       const out = [];
       for (let i = 0; i < obj.length; i++) {
-        out.push(await scrubDataUrlsForWrite(table, docId, obj[i], `${prefix}_${i}`));
+        out.push(await scrubDataUrlsForWrite(table, docId, obj[i], `${prefix}_${i}`, uploadDedup));
       }
       return out;
     }
     if (typeof obj === 'object' && obj.constructor === Object) {
       const out = {};
       for (const [k, v] of Object.entries(obj)) {
-        out[k] = await scrubDataUrlsForWrite(table, docId, v, prefix ? `${prefix}_${k}` : k);
+        out[k] = await scrubDataUrlsForWrite(table, docId, v, prefix ? `${prefix}_${k}` : k, uploadDedup);
       }
       return out;
     }
@@ -753,19 +871,50 @@
   async function hydratePrivateMediaInDoc(table, doc) {
     if (!doc || typeof doc !== 'object') return doc;
     const targets = [];
-    if (table === 'topups') targets.push('proofImage', 'proof_path', 'proofUrl');
-    if (table === 'orders') targets.push('buyerPaymentProofUrl', 'adminToMerchantProofUrl', 'forwardedPaymentProofUrl', 'buyer_payment_proof_path', 'admin_to_merchant_proof_path');
+    if (table === 'topups') {
+      const fallbackTopup = doc.proofImage || doc.proofUrl || doc.buktiTransfer || doc.transferProof || doc.proof_path || '';
+      if (fallbackTopup && !doc.proofImage) doc.proofImage = fallbackTopup;
+      targets.push('proofImage', 'proof_path', 'proofUrl', 'buktiTransfer', 'transferProof');
+    }
+    if (table === 'orders') {
+      const buyerRaw = doc.buyerPaymentProofUrl || doc.buyer_payment_proof_path || '';
+      if (buyerRaw && !doc.buyerPaymentProofUrl) doc.buyerPaymentProofUrl = buyerRaw;
+      const merchRaw = doc.adminToMerchantProofUrl || doc.admin_to_merchant_proof_path || (doc.forwardedPaymentProofUrl && doc.forwardedPaymentProofUrl !== doc.buyerPaymentProofUrl ? doc.forwardedPaymentProofUrl : '');
+      if (merchRaw && !doc.adminToMerchantProofUrl) doc.adminToMerchantProofUrl = merchRaw;
+      if (merchRaw && !doc.forwardedPaymentProofUrl) doc.forwardedPaymentProofUrl = merchRaw;
+      targets.push('buyerPaymentProofUrl', 'adminToMerchantProofUrl', 'forwardedPaymentProofUrl', 'buyer_payment_proof_path', 'admin_to_merchant_proof_path');
+    }
     if (table === 'order_messages') targets.push('image', 'imageData', 'imageUrl', 'photo', 'photoUrl', 'mediaUrl', 'image_path');
     if (table === 'drivers' || table === 'merchants') targets.push('ktpPhoto', 'simPhoto', 'stnkPhoto');
     await Promise.all(targets.map(async (f) => {
-      if (looksLikePrivateStoragePath(doc[f], f)) {
-        const signed = await signPrivatePath(doc[f]);
+      const val = doc[f];
+      if (!val || typeof val !== 'string') return;
+      const privPath = extractPrivateStorageObjectPath(val, f);
+      if (privPath && !doc[`__raw_${f}`]) {
+        doc[`__raw_${f}`] = privPath;
+      }
+      if (looksLikePrivateStoragePath(val, f)) {
+        const signed = await signPrivatePath(privPath || val);
         if (signed) {
-          doc[`__raw_${f}`] = doc[f];
+          doc[`__raw_${f}`] = privPath || val;
           doc[f] = signed;
         }
       }
     }));
+    // Sinkronkan URL signed yang sudah berhasil antar alias field
+    if (table === 'topups') {
+      const best = doc.proofImage || doc.proofUrl || doc.proof_path || '';
+      if (best && !doc.proofImage) doc.proofImage = best;
+      const bestRaw = doc.__raw_proofImage || doc.__raw_proofUrl || doc.__raw_proof_path || '';
+      if (bestRaw && !doc.__raw_proofImage) doc.__raw_proofImage = bestRaw;
+    }
+    if (table === 'orders') {
+      if (doc.adminToMerchantProofUrl && doc.forwardedPaymentProofUrl && extractPrivateStorageObjectPath(doc.adminToMerchantProofUrl, 'proof') === extractPrivateStorageObjectPath(doc.forwardedPaymentProofUrl, 'proof')) {
+        if (/^https?:\/\//i.test(doc.adminToMerchantProofUrl) && !/^https?:\/\//i.test(doc.forwardedPaymentProofUrl)) {
+          doc.forwardedPaymentProofUrl = doc.adminToMerchantProofUrl;
+        }
+      }
+    }
     return doc;
   }
 
@@ -1103,11 +1252,17 @@
       if (row.target_driver_id !== undefined && row.target_driver_id !== null && String(row.target_driver_id).trim() !== '') d.targetDriverId = row.target_driver_id;
       else if (row.target_driver_id === null) d.targetDriverId = null;
       if (row.total_price !== undefined && d.totalPrice === undefined) d.totalPrice = Number(row.total_price) || 0;
-      if (row.buyer_payment_proof_path && !d.buyerPaymentProofUrl) d.buyerPaymentProofUrl = row.buyer_payment_proof_path;
-      if (row.admin_to_merchant_proof_path && !d.adminToMerchantProofUrl) {
-        d.adminToMerchantProofUrl = row.admin_to_merchant_proof_path;
-        d.forwardedPaymentProofUrl = d.forwardedPaymentProofUrl || row.admin_to_merchant_proof_path;
+      if (row.buyer_payment_proof_path && (!d.buyerPaymentProofUrl || isExpiredSupabaseSignedUrl(d.buyerPaymentProofUrl))) {
+        d.buyerPaymentProofUrl = row.buyer_payment_proof_path;
       }
+      if (row.buyer_payment_proof_path && !d.buyer_payment_proof_path) d.buyer_payment_proof_path = row.buyer_payment_proof_path;
+      if (row.admin_to_merchant_proof_path && (!d.adminToMerchantProofUrl || isExpiredSupabaseSignedUrl(d.adminToMerchantProofUrl))) {
+        d.adminToMerchantProofUrl = row.admin_to_merchant_proof_path;
+      }
+      if (row.admin_to_merchant_proof_path && (!d.forwardedPaymentProofUrl || isExpiredSupabaseSignedUrl(d.forwardedPaymentProofUrl))) {
+        d.forwardedPaymentProofUrl = row.admin_to_merchant_proof_path;
+      }
+      if (row.admin_to_merchant_proof_path && !d.admin_to_merchant_proof_path) d.admin_to_merchant_proof_path = row.admin_to_merchant_proof_path;
     } else if (table === 'order_messages') {
       if (row.order_id) d.orderId = row.order_id;
       if (row.sender_id && !d.senderId) d.senderId = row.sender_id;
@@ -1127,7 +1282,9 @@
       }
       if (row.account_name && !d.accountName) d.accountName = row.account_name;
       if (row.amount !== undefined) d.amount = Number(row.amount) || 0;
-      if (row.proof_path && !d.proofImage) d.proofImage = row.proof_path;
+      const topupProofFallback = row.proof_path || d.proofUrl || d.buktiTransfer || d.transferProof || '';
+      if (topupProofFallback && (!d.proofImage || isExpiredSupabaseSignedUrl(d.proofImage))) d.proofImage = topupProofFallback;
+      if (row.proof_path && !d.proof_path) d.proof_path = row.proof_path;
       if (row.status !== undefined) d.status = row.status;
       if (row.reject_reason && !d.rejectReason) d.rejectReason = row.reject_reason;
     } else if (table === 'account_locations' || table === 'device_locations') {
@@ -1315,6 +1472,17 @@
       };
     }
     if (table === 'orders') {
+      const buyerStored = normalizeStoredProofPath(
+        d.__raw_buyerPaymentProofUrl || d.__raw_buyer_payment_proof_path,
+        d.buyerPaymentProofUrl || d.buyer_payment_proof_path
+      );
+      const adminMerchStored = normalizeStoredProofPath(
+        d.__raw_adminToMerchantProofUrl || d.__raw_forwardedPaymentProofUrl || d.__raw_admin_to_merchant_proof_path,
+        d.adminToMerchantProofUrl || (d.forwardedPaymentProofUrl && d.forwardedPaymentProofUrl !== d.buyerPaymentProofUrl ? d.forwardedPaymentProofUrl : null) || d.admin_to_merchant_proof_path
+      );
+      if (buyerStored && typeof d.buyerPaymentProofUrl === 'string' && d.buyerPaymentProofUrl.includes('/sign/')) d.buyerPaymentProofUrl = buyerStored;
+      if (adminMerchStored && typeof d.adminToMerchantProofUrl === 'string' && d.adminToMerchantProofUrl.includes('/sign/')) d.adminToMerchantProofUrl = adminMerchStored;
+      if (adminMerchStored && typeof d.forwardedPaymentProofUrl === 'string' && d.forwardedPaymentProofUrl.includes('/sign/')) d.forwardedPaymentProofUrl = adminMerchStored;
       return {
         id,
         service_type: String(d.serviceType || d.service || 'ride'),
@@ -1324,34 +1492,44 @@
         merchant_id: d.merchantId || null,
         target_driver_id: d.targetDriverId || null,
         total_price: Math.round(Number(d.totalPrice ?? d.price ?? d.fare) || 0),
-        buyer_payment_proof_path: d.__raw_buyerPaymentProofUrl || (typeof d.buyerPaymentProofUrl === 'string' && !d.buyerPaymentProofUrl.includes('/sign/') ? d.buyerPaymentProofUrl : null),
-        admin_to_merchant_proof_path: d.__raw_adminToMerchantProofUrl || (typeof d.adminToMerchantProofUrl === 'string' && !d.adminToMerchantProofUrl.includes('/sign/') ? d.adminToMerchantProofUrl : null),
+        buyer_payment_proof_path: buyerStored,
+        admin_to_merchant_proof_path: adminMerchStored,
         data: d,
         updated_at: toIso(d.updatedAt || nowIso),
       };
     }
     if (table === 'order_messages') {
       const oid = extraMeta.parentId || d.orderId || '';
+      const imgStored = normalizeStoredProofPath(
+        d.__raw_imageData || d.__raw_image || d.__raw_imageUrl || d.__raw_image_path,
+        d.imageData || d.image || d.imageUrl || d.image_path
+      );
+      if (imgStored && typeof d.imageData === 'string' && d.imageData.includes('/sign/')) d.imageData = imgStored;
+      if (imgStored && typeof d.image === 'string' && d.image.includes('/sign/')) d.image = imgStored;
+      if (imgStored && typeof d.imageUrl === 'string' && d.imageUrl.includes('/sign/')) d.imageUrl = imgStored;
       return {
         id: id.includes('__') ? id : `${oid}__${id}`,
         order_id: oid,
         sender_id: d.senderId || d.fromId || null,
         sender_role: d.senderRole || d.role || null,
         text: String(d.text || d.message || ''),
-        image_path: d.__raw_imageData || d.__raw_image || (typeof d.imageData === 'string' && !d.imageData.includes('/sign/') ? d.imageData : (typeof d.image === 'string' && !d.image.includes('/sign/') ? d.image : null)),
+        image_path: imgStored,
         data: d,
         created_at: toIso(d.createdAt || d.timestamp || nowIso),
       };
     }
     if (table === 'topups') {
       const role = String(d.accountRole || '').toLowerCase() === 'merchant' || (!d.driverId && d.merchantId) ? 'merchant' : 'driver';
+      const proofStored = normalizeStoredProofPath(d.__raw_proofImage || d.__raw_proof_path, d.proofImage || d.proofUrl || d.proof_path);
+      if (proofStored && typeof d.proofImage === 'string' && d.proofImage.includes('/sign/')) d.proofImage = proofStored;
+      if (proofStored && typeof d.proofUrl === 'string' && d.proofUrl.includes('/sign/')) d.proofUrl = proofStored;
       return {
         id,
         account_role: role,
         account_id: String(d.accountId || d.driverId || d.merchantId || ''),
         account_name: String(d.accountName || d.driverName || d.merchantName || ''),
         amount: Math.max(0, Math.round(Number(d.amount) || 0)),
-        proof_path: d.__raw_proofImage || (typeof d.proofImage === 'string' && !d.proofImage.includes('/sign/') ? d.proofImage : null),
+        proof_path: proofStored,
         status: String(d.status || 'pending'),
         reject_reason: d.rejectReason || d.reason || null,
         data: d,
@@ -2505,6 +2683,9 @@
           }
           map[doc.id] = doc;
         }
+        if (m.table === 'orders' || m.table === 'topups' || m.table === 'order_messages') {
+          await Promise.all(Object.values(map).map((doc) => hydratePrivateMediaInDoc(m.table, doc)));
+        }
         return { ok: true, status: 200, data: Object.keys(map).length ? map : null };
       }
       if (verb === 'DELETE') {
@@ -2597,6 +2778,9 @@
     deleteDocRaw,
     uploadDataUrl,
     signPrivatePath,
+    invalidateSignedUrl,
+    extractPrivateStorageObjectPath,
+    isExpiredSupabaseSignedUrl,
     resolveMediaUrl,
     hydratePrivateMediaInDoc,
     subscribeTable,

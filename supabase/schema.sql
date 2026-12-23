@@ -1439,8 +1439,8 @@ begin
         and (
           public.is_admin()
           or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
-          or (storage.foldername(name))[1] = 'pax'
-          or (storage.foldername(name))[2] in ('order_messages', 'orders')
+          or (storage.foldername(name))[1] in ('pax', 'anon')
+          or (storage.foldername(name))[2] in ('order_messages', 'orders', 'topups')
         )
       )
   $p$;
@@ -1450,7 +1450,11 @@ begin
     create policy "gageh_private_insert" on storage.objects for insert to authenticated
       with check (
         bucket_id = 'gageh-private'
-        and (public.is_admin() or (storage.foldername(name))[1] = auth.uid()::text or (storage.foldername(name))[1] = 'pax')
+        and (
+          public.is_admin()
+          or (storage.foldername(name))[1] = auth.uid()::text
+          or (storage.foldername(name))[1] in ('pax', 'anon')
+        )
       )
   $p$;
 

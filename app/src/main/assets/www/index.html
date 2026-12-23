@@ -1772,8 +1772,12 @@
                 <span id="chat-zoom-title" class="text-xs font-extrabold uppercase tracking-wider text-emerald-400 truncate">Pratinjau Gambar</span>
                 <button type="button" onclick="closeModal('modal-chat-image-zoom')" aria-label="Tutup pratinjau gambar" class="w-9 h-9 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center shrink-0"><i class="fas fa-times"></i></button>
             </div>
-            <div class="flex-1 min-h-0 flex items-center justify-center overflow-hidden rounded-2xl bg-slate-950 p-2">
+            <div class="flex-1 min-h-0 flex flex-col items-center justify-center overflow-hidden rounded-2xl bg-slate-950 p-2 gap-2">
                 <img id="chat-zoom-img" src="" alt="Preview Foto" style="max-width: 100%; max-height: min(56dvh, 420px); width: auto; height: auto; object-fit: contain; display: block;" class="rounded-xl">
+                <div id="chat-zoom-status" class="hidden text-center text-[11px] font-bold text-slate-300 px-3 py-2 space-y-2">
+                    <p id="chat-zoom-status-text">Memuat gambar bukti...</p>
+                    <button type="button" id="chat-zoom-retry-btn" class="hidden px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-extrabold">Muat Ulang Gambar</button>
+                </div>
             </div>
             <div class="pt-3 shrink-0">
                 <button type="button" onclick="closeModal('modal-chat-image-zoom')" class="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-extrabold">Tutup Pratinjau</button>
@@ -13392,11 +13396,45 @@
 
         window.showTrxDetail = (item) => {
             const container = document.getElementById('trx-detail-content');
+            const bindDetailProof = (rawSrc, fieldName, table, docId, pickFn) => {
+                const box = container.querySelector('[data-trx-proof-wrap]');
+                const img = container.querySelector('[data-trx-proof-img]');
+                const btnZoom = container.querySelector('[data-trx-proof-zoom]');
+                const btnWrap = container.querySelector('[data-trx-proof-click]');
+                const openZoom = () => {
+                    const srcToOpen = img?.dataset?.resolvedSrc || img?.getAttribute('src') || rawSrc || '';
+                    if (srcToOpen) openChatImageZoom(srcToOpen, fieldName === 'proofImage' ? 'Bukti Transfer Top Up' : (fieldName === 'buyerPaymentProofUrl' ? 'Bukti Pembayaran QRIS' : 'Bukti Transfer dari Admin'), fieldName);
+                };
+                if (btnZoom) btnZoom.onclick = openZoom;
+                if (btnWrap) btnWrap.onclick = openZoom;
+                if (box && img && rawSrc) {
+                    applyProofImgWithRetry(img, rawSrc, fieldName, box, (resolved) => {
+                        if (resolved) img.dataset.resolvedSrc = resolved;
+                    });
+                } else if (table && docId && window.SupabaseCompat?.getDocRaw) {
+                    window.SupabaseCompat.getDocRaw(table, docId).then((fresh) => {
+                        if (!fresh || !document.getElementById('modal-trx-detail') || document.getElementById('modal-trx-detail').classList.contains('hidden')) return;
+                        const freshSrc = pickFn(fresh);
+                        if (!freshSrc) return;
+                        const curImg = container.querySelector('[data-trx-proof-img]');
+                        const curBox = container.querySelector('[data-trx-proof-wrap]');
+                        if (curBox && curImg) {
+                            curImg.dataset.rawProof = freshSrc;
+                            applyProofImgWithRetry(curImg, freshSrc, fieldName, curBox, (resolved) => {
+                                if (resolved) curImg.dataset.resolvedSrc = resolved;
+                            });
+                        }
+                    }).catch(() => {});
+                }
+            };
+
             if (item.category === 'Top Up Saldo') {
                 const isMerchTopup = String(item.accountRole || '').toLowerCase() === 'merchant' || Boolean(item.merchantId);
                 const idDisplay = isMerchTopup ? (item.merchantId || item.accountId || '-') : (item.driverId || item.accountId || '-');
-                const proofHtml = item.proofImage ? `<div data-proof-wrap class="pt-1"><div class="flex items-center justify-between mb-1"><span class="text-slate-400">Bukti Transfer:</span><button type="button" onclick="openChatImageZoom(this.closest('[data-proof-wrap]')?.querySelector('img')?.src, 'Bukti Transfer Top Up')" class="text-[11px] font-bold text-blue-600 hover:underline">Perbesar</button></div><div onclick="openChatImageZoom(this.querySelector('img')?.src, 'Bukti Transfer Top Up')" style="height: 152px; max-height: 152px;" class="w-full rounded-xl border border-slate-200 bg-slate-900 flex items-center justify-center overflow-hidden p-1.5 cursor-pointer"><img src="${escapeHtml(item.proofImage)}" alt="Bukti Transfer" style="max-width: 100%; max-height: 140px; width: auto; height: auto; object-fit: contain; display: block;"></div></div>` : '';
-                container.innerHTML = `<div class="p-3 bg-slate-50 rounded-xl space-y-2"><p><span class="text-slate-400 block">ID Transaksi:</span><strong class="font-mono">${item.trxId || '-'}</strong></p><p><span class="text-slate-400 block">${isMerchTopup ? 'ID Merchant' : 'ID Driver'}:</span><strong class="font-mono">${escapeHtml(idDisplay)}</strong></p><p><span class="text-slate-400 block">Jenis:</span><strong>Top Up Saldo ${isMerchTopup ? 'Merchant' : 'Mitra Driver'}</strong></p><p><span class="text-slate-400 block">Nominal:</span><strong class="text-emerald-600 text-sm">Rp ${formatRupiah(item.amount || 0)}</strong></p><p><span class="text-slate-400 block">Status:</span><strong>${String(item.status || '-').toUpperCase()}</strong></p><p><span class="text-slate-400 block">Waktu:</span><strong>${new Date(item.createdAt || Date.now()).toLocaleString('id-ID')}</strong></p>${proofHtml}</div>`;
+                const rawTopupProof = String(item.__raw_proofImage || item.proofImage || item.proofUrl || item.proof_path || '').trim();
+                const proofHtml = `<div data-trx-proof-wrap class="${rawTopupProof ? '' : 'hidden '}pt-1"><div class="flex items-center justify-between mb-1"><span class="text-slate-400">Bukti Transfer:</span><button type="button" data-trx-proof-zoom class="text-[11px] font-bold text-blue-600 hover:underline">Perbesar</button></div><div data-trx-proof-click style="height: 152px; max-height: 152px;" class="w-full rounded-xl border border-slate-200 bg-slate-900 flex items-center justify-center overflow-hidden p-1.5 cursor-pointer relative"><img data-trx-proof-img src="" alt="Bukti Transfer" style="max-width: 100%; max-height: 140px; width: auto; height: auto; object-fit: contain; display: block;"></div></div>`;
+                container.innerHTML = `<div class="p-3 bg-slate-50 rounded-xl space-y-2"><p><span class="text-slate-400 block">ID Transaksi:</span><strong class="font-mono">${escapeHtml(item.trxId || '-')}</strong></p><p><span class="text-slate-400 block">${isMerchTopup ? 'ID Merchant' : 'ID Driver'}:</span><strong class="font-mono">${escapeHtml(idDisplay)}</strong></p><p><span class="text-slate-400 block">Jenis:</span><strong>Top Up Saldo ${isMerchTopup ? 'Merchant' : 'Mitra Driver'}</strong></p><p><span class="text-slate-400 block">Nominal:</span><strong class="text-emerald-600 text-sm">Rp ${formatRupiah(item.amount || 0)}</strong></p><p><span class="text-slate-400 block">Status:</span><strong>${escapeHtml(String(item.status || '-').toUpperCase())}</strong></p><p><span class="text-slate-400 block">Waktu:</span><strong>${new Date(item.createdAt || Date.now()).toLocaleString('id-ID')}</strong></p>${proofHtml}</div>`;
+                bindDetailProof(rawTopupProof, 'proofImage', 'topups', item.trxId || item.id, (f) => String(f.__raw_proofImage || f.proofImage || f.proofUrl || f.proof_path || '').trim());
             } else if (isFoodOrderService(item)) {
                 const itemsHtml = Array.isArray(item.items)
                     ? item.items.map(it => {
@@ -13405,9 +13443,17 @@
                     }).join('')
                     : '';
                 if (appState.role === 'merchant') {
-                    container.innerHTML = `<div class="p-3 bg-slate-50 rounded-xl space-y-2"><p><span class="text-slate-400 block">ID Transaksi:</span><strong class="font-mono">${escapeHtml(item.trxId || '-')}</strong></p><p><span class="text-slate-400 block">Pembeli:</span><strong>${escapeHtml(item.paxName || '-')}</strong></p><div class="pt-1 space-y-1"><span class="text-slate-400 block">Rincian Makanan:</span>${itemsHtml}</div>${item.merchantNote ? `<p><span class="text-slate-400 block">Catatan:</span><strong>${escapeHtml(item.merchantNote)}</strong></p>` : ''}<p><span class="text-slate-400 block">Subtotal Makanan:</span><strong class="text-emerald-600 text-sm">Rp ${formatRupiah(item.foodSubtotal || 0)}</strong></p><p><span class="text-slate-400 block">Status:</span><strong>${String(item.foodStatus || item.status || '-').toUpperCase()}</strong></p></div>`;
+                    const pickMerchProof = (o) => String(o.adminToMerchantProofUrl || o.__raw_adminToMerchantProofUrl || o.admin_to_merchant_proof_path || (o.forwardedPaymentProofUrl && o.forwardedPaymentProofUrl !== o.buyerPaymentProofUrl ? (o.__raw_forwardedPaymentProofUrl || o.forwardedPaymentProofUrl) : '') || '').trim();
+                    const rawMerchProof = pickMerchProof(item);
+                    const proofHtml = `<div data-trx-proof-wrap class="${rawMerchProof ? '' : 'hidden '}pt-1"><div class="flex items-center justify-between mb-1"><span class="text-slate-400">Bukti Transfer Admin:</span><button type="button" data-trx-proof-zoom class="text-[11px] font-bold text-blue-600 hover:underline">Perbesar</button></div><div data-trx-proof-click style="height: 152px; max-height: 152px;" class="w-full rounded-xl border border-slate-200 bg-slate-900 flex items-center justify-center overflow-hidden p-1.5 cursor-pointer relative"><img data-trx-proof-img src="" alt="Bukti Transfer Admin" style="max-width: 100%; max-height: 140px; width: auto; height: auto; object-fit: contain; display: block;"></div></div>`;
+                    container.innerHTML = `<div class="p-3 bg-slate-50 rounded-xl space-y-2"><p><span class="text-slate-400 block">ID Transaksi:</span><strong class="font-mono">${escapeHtml(item.trxId || '-')}</strong></p><p><span class="text-slate-400 block">Pembeli:</span><strong>${escapeHtml(item.paxName || '-')}</strong></p><div class="pt-1 space-y-1"><span class="text-slate-400 block">Rincian Makanan:</span>${itemsHtml}</div>${item.merchantNote ? `<p><span class="text-slate-400 block">Catatan:</span><strong>${escapeHtml(item.merchantNote)}</strong></p>` : ''}<p><span class="text-slate-400 block">Subtotal Makanan:</span><strong class="text-emerald-600 text-sm">Rp ${formatRupiah(item.foodSubtotal || 0)}</strong></p><p><span class="text-slate-400 block">Status:</span><strong>${escapeHtml(String(item.foodStatus || item.status || '-').toUpperCase())}</strong></p>${proofHtml}</div>`;
+                    bindDetailProof(rawMerchProof, 'adminToMerchantProofUrl', 'orders', item.trxId || item.id, pickMerchProof);
                 } else {
-                    container.innerHTML = `<div class="p-3 bg-slate-50 rounded-xl space-y-2"><p><span class="text-slate-400 block">ID Transaksi:</span><strong class="font-mono">${escapeHtml(item.trxId || '-')}</strong></p><p><span class="text-slate-400 block">Gerai Merchant:</span><strong>${escapeHtml(item.merchantName || '-')}</strong></p><p><span class="text-slate-400 block">Driver:</span><strong>${escapeHtml(item.driverName || '-')} (${escapeHtml(item.driverPlat || '-')})</strong></p><p><span class="text-slate-400 block">Tujuan:</span><strong>${escapeHtml(item.destination || '-')}</strong></p><div class="pt-1 space-y-1"><span class="text-slate-400 block">Rincian Item:</span>${itemsHtml}</div><p><span class="text-slate-400 block">Subtotal Makanan:</span><strong>Rp ${formatRupiah(item.foodSubtotal || 0)}</strong></p><p><span class="text-slate-400 block">Ongkos Kirim Driver (Cash):</span><strong>Rp ${formatRupiah(item.shippingFee || item.fare || 0)}</strong></p><p><span class="text-slate-400 block">Biaya Aplikasi:</span><strong>Rp ${formatRupiah(item.appFee || 1000)}</strong></p><p><span class="text-slate-400 block">Total Keseluruhan:</span><strong class="text-emerald-600 text-sm">Rp ${formatRupiah(item.totalBuyerPay || ((item.foodSubtotal || 0) + (item.shippingFee || item.fare || 0) + (item.appFee || 1000)))}</strong></p><p><span class="text-slate-400 block">Status:</span><strong>${String(item.foodStatus || item.status || '-').toUpperCase()}</strong></p></div>`;
+                    const pickBuyerProof = (o) => String(o.buyerPaymentProofUrl || o.__raw_buyerPaymentProofUrl || o.buyer_payment_proof_path || '').trim();
+                    const rawBuyerProof = pickBuyerProof(item);
+                    const proofHtml = `<div data-trx-proof-wrap class="${rawBuyerProof ? '' : 'hidden '}pt-1"><div class="flex items-center justify-between mb-1"><span class="text-slate-400">Bukti Pembayaran QRIS:</span><button type="button" data-trx-proof-zoom class="text-[11px] font-bold text-blue-600 hover:underline">Perbesar</button></div><div data-trx-proof-click style="height: 152px; max-height: 152px;" class="w-full rounded-xl border border-slate-200 bg-slate-900 flex items-center justify-center overflow-hidden p-1.5 cursor-pointer relative"><img data-trx-proof-img src="" alt="Bukti Pembayaran QRIS" style="max-width: 100%; max-height: 140px; width: auto; height: auto; object-fit: contain; display: block;"></div></div>`;
+                    container.innerHTML = `<div class="p-3 bg-slate-50 rounded-xl space-y-2"><p><span class="text-slate-400 block">ID Transaksi:</span><strong class="font-mono">${escapeHtml(item.trxId || '-')}</strong></p><p><span class="text-slate-400 block">Gerai Merchant:</span><strong>${escapeHtml(item.merchantName || '-')}</strong></p><p><span class="text-slate-400 block">Driver:</span><strong>${escapeHtml(item.driverName || '-')} (${escapeHtml(item.driverPlat || '-')})</strong></p><p><span class="text-slate-400 block">Tujuan:</span><strong>${escapeHtml(item.destination || '-')}</strong></p><div class="pt-1 space-y-1"><span class="text-slate-400 block">Rincian Item:</span>${itemsHtml}</div><p><span class="text-slate-400 block">Subtotal Makanan:</span><strong>Rp ${formatRupiah(item.foodSubtotal || 0)}</strong></p><p><span class="text-slate-400 block">Ongkos Kirim Driver (Cash):</span><strong>Rp ${formatRupiah(item.shippingFee || item.fare || 0)}</strong></p><p><span class="text-slate-400 block">Biaya Aplikasi:</span><strong>Rp ${formatRupiah(item.appFee || 1000)}</strong></p><p><span class="text-slate-400 block">Total Keseluruhan:</span><strong class="text-emerald-600 text-sm">Rp ${formatRupiah(item.totalBuyerPay || ((item.foodSubtotal || 0) + (item.shippingFee || item.fare || 0) + (item.appFee || 1000)))}</strong></p><p><span class="text-slate-400 block">Status:</span><strong>${escapeHtml(String(item.foodStatus || item.status || '-').toUpperCase())}</strong></p>${proofHtml}</div>`;
+                    bindDetailProof(rawBuyerProof, 'buyerPaymentProofUrl', 'orders', item.trxId || item.id, pickBuyerProof);
                 }
             } else {
                 const armada = item.vehicleNeeded || item.serviceType || '-';
@@ -15242,12 +15288,58 @@
             }
         }
 
-        window.openChatImageZoom = (src, title = 'Pratinjau Gambar') => {
+        window.openChatImageZoom = (src, title = 'Pratinjau Gambar', fieldName = 'proofImage') => {
             if (!src) return;
             const titleEl = document.getElementById('chat-zoom-title');
             if (titleEl) titleEl.innerText = title || 'Pratinjau Gambar';
-            document.getElementById('chat-zoom-img').src = src;
+            const imgEl = document.getElementById('chat-zoom-img');
+            const stBox = document.getElementById('chat-zoom-status');
+            const stText = document.getElementById('chat-zoom-status-text');
+            const retryBtn = document.getElementById('chat-zoom-retry-btn');
+            const setStatus = (mode, msg = '') => {
+                if (!stBox || !imgEl) return;
+                if (mode === 'ok') {
+                    imgEl.style.display = 'block';
+                    stBox.classList.add('hidden');
+                    if (retryBtn) retryBtn.classList.add('hidden');
+                } else if (mode === 'loading') {
+                    imgEl.style.display = 'none';
+                    stBox.classList.remove('hidden');
+                    if (stText) stText.innerText = msg || 'Memuat gambar bukti...';
+                    if (retryBtn) retryBtn.classList.add('hidden');
+                } else {
+                    imgEl.style.display = 'none';
+                    stBox.classList.remove('hidden');
+                    if (stText) stText.innerText = msg || 'Gambar bukti gagal dimuat. Periksa koneksi lalu coba lagi.';
+                    if (retryBtn) retryBtn.classList.remove('hidden');
+                }
+            };
+            const loadZoom = async (forceRefresh = false) => {
+                setStatus('loading', 'Memuat gambar bukti...');
+                const resolved = await resolveProofImageSrc(src, fieldName, forceRefresh);
+                if (!resolved || !isSafeImageSrc(resolved)) {
+                    setStatus('error', 'Bukti gambar tidak tersedia atau sesi akses kedaluwarsa.');
+                    return;
+                }
+                let triedRetry = forceRefresh;
+                imgEl.onload = () => setStatus('ok');
+                imgEl.onerror = async () => {
+                    if (!triedRetry && window.SupabaseCompat?.invalidateSignedUrl) {
+                        triedRetry = true;
+                        window.SupabaseCompat.invalidateSignedUrl(src);
+                        const renewed = await resolveProofImageSrc(src, fieldName, true);
+                        if (renewed && isSafeImageSrc(renewed)) {
+                            imgEl.src = renewed;
+                            return;
+                        }
+                    }
+                    setStatus('error', 'Gagal memuat foto bukti transfer.');
+                };
+                imgEl.src = resolved;
+            };
+            if (retryBtn) retryBtn.onclick = () => { void loadZoom(true); };
             openModal('modal-chat-image-zoom');
+            void loadZoom(false);
         };
 
         window.handleChatImageUpload = async (inputEl) => {
@@ -17172,6 +17264,74 @@
 
         function isSafeImageSrc(src) {
             return typeof src === 'string' && (src.startsWith('data:image/') || src.startsWith('https://'));
+        }
+
+        async function resolveProofImageSrc(rawSrc, fieldName = 'proofImage', forceRefresh = false) {
+            const s = String(rawSrc || '').trim();
+            if (!s) return '';
+            if (s.startsWith('data:image/')) return s;
+            const compat = window.SupabaseCompat;
+            const isExpired = Boolean(compat?.isExpiredSupabaseSignedUrl?.(s));
+            const hasPrivPath = Boolean(compat?.extractPrivateStorageObjectPath?.(s, fieldName));
+            if (compat?.resolveMediaUrl && (forceRefresh || isExpired || !isSafeImageSrc(s) || (hasPrivPath && s.includes('/object/public/gageh-private/')))) {
+                try {
+                    const out = await compat.resolveMediaUrl(s, fieldName, { forceRefresh });
+                    if (isSafeImageSrc(out)) return out;
+                    return '';
+                } catch (_) {
+                    return '';
+                }
+            }
+            return isSafeImageSrc(s) ? s : '';
+        }
+
+        function applyProofImgWithRetry(imgEl, rawSrc, fieldName = 'proofImage', boxEl = null, onResolved = null) {
+            if (!imgEl) return;
+            const s = String(rawSrc || '').trim();
+            if (!s) {
+                imgEl.src = '';
+                if (boxEl) boxEl.classList.add('hidden');
+                return;
+            }
+            const reqSeq = String((Number(imgEl.dataset.proofSeq || 0) + 1));
+            imgEl.dataset.proofSeq = reqSeq;
+            imgEl.dataset.rawProof = s;
+            imgEl.dataset.proofField = fieldName;
+            if (boxEl) boxEl.classList.remove('hidden');
+            let retried = false;
+            imgEl.onerror = async () => {
+                if (imgEl.dataset.proofSeq !== reqSeq || retried) return;
+                retried = true;
+                try {
+                    window.SupabaseCompat?.invalidateSignedUrl?.(s);
+                    const renewed = await resolveProofImageSrc(s, fieldName, true);
+                    if (imgEl.dataset.proofSeq !== reqSeq) return;
+                    if (isSafeImageSrc(renewed)) {
+                        imgEl.dataset.resolvedSrc = renewed;
+                        imgEl.src = renewed;
+                        if (typeof onResolved === 'function') onResolved(renewed);
+                        return;
+                    }
+                } catch (_) {}
+                if (boxEl) boxEl.classList.add('hidden');
+            };
+            const applyUrl = (url) => {
+                if (imgEl.dataset.proofSeq !== reqSeq) return;
+                if (isSafeImageSrc(url)) {
+                    imgEl.dataset.resolvedSrc = url;
+                    imgEl.src = url;
+                    if (typeof onResolved === 'function') onResolved(url);
+                } else {
+                    imgEl.src = '';
+                    if (boxEl) boxEl.classList.add('hidden');
+                }
+            };
+            const isExpired = Boolean(window.SupabaseCompat?.isExpiredSupabaseSignedUrl?.(s));
+            if (isSafeImageSrc(s) && !isExpired && !s.includes('/object/public/gageh-private/')) {
+                applyUrl(s);
+            } else {
+                resolveProofImageSrc(s, fieldName, false).then(applyUrl);
+            }
         }
 
         function renderPartnerChatHistoryBody() {
@@ -21855,12 +22015,20 @@
 
             const proofBox = document.getElementById('merch-drawer-proof-box');
             const proofImg = document.getElementById('merch-drawer-proof-img');
-            const proofSrc = order.adminToMerchantProofUrl || (order.forwardedPaymentProofUrl && order.forwardedPaymentProofUrl !== order.buyerPaymentProofUrl ? order.forwardedPaymentProofUrl : '');
-            if (proofBox && proofImg && isSafeImageSrc(proofSrc)) {
-                proofImg.src = proofSrc;
-                proofBox.classList.remove('hidden');
+            const pickMerchProofSrc = (o) => String(o?.adminToMerchantProofUrl || o?.__raw_adminToMerchantProofUrl || o?.admin_to_merchant_proof_path || (o?.forwardedPaymentProofUrl && o?.forwardedPaymentProofUrl !== o?.buyerPaymentProofUrl ? (o?.__raw_forwardedPaymentProofUrl || o?.forwardedPaymentProofUrl) : '') || '').trim();
+            const proofSrc = pickMerchProofSrc(order);
+            if (proofBox && proofImg && proofSrc) {
+                applyProofImgWithRetry(proofImg, proofSrc, 'adminToMerchantProofUrl', proofBox);
             } else if (proofBox) {
                 proofBox.classList.add('hidden');
+                if (order?.trxId && window.SupabaseCompat?.getDocRaw) {
+                    const reqTrx = order.trxId;
+                    window.SupabaseCompat.getDocRaw('orders', reqTrx).then((fresh) => {
+                        if (!fresh || activeMerchantDrawerTrxId !== reqTrx) return;
+                        const freshSrc = pickMerchProofSrc(fresh);
+                        if (freshSrc) applyProofImgWithRetry(proofImg, freshSrc, 'adminToMerchantProofUrl', proofBox);
+                    }).catch(() => {});
+                }
             }
 
             const swipeWrap = document.getElementById('merch-drawer-swipe-wrap');
@@ -21910,12 +22078,20 @@
 
             const proofBox = document.getElementById('merch-popup-proof-box');
             const proofImg = document.getElementById('merch-popup-proof-img');
-            const proofSrc = order.adminToMerchantProofUrl || (order.forwardedPaymentProofUrl && order.forwardedPaymentProofUrl !== order.buyerPaymentProofUrl ? order.forwardedPaymentProofUrl : '');
-            if (proofBox && proofImg && isSafeImageSrc(proofSrc)) {
-                proofImg.src = proofSrc;
-                proofBox.classList.remove('hidden');
+            const pickMerchPopupProof = (o) => String(o?.adminToMerchantProofUrl || o?.__raw_adminToMerchantProofUrl || o?.admin_to_merchant_proof_path || (o?.forwardedPaymentProofUrl && o?.forwardedPaymentProofUrl !== o?.buyerPaymentProofUrl ? (o?.__raw_forwardedPaymentProofUrl || o?.forwardedPaymentProofUrl) : '') || '').trim();
+            const proofSrc = pickMerchPopupProof(order);
+            if (proofBox && proofImg && proofSrc) {
+                applyProofImgWithRetry(proofImg, proofSrc, 'adminToMerchantProofUrl', proofBox);
             } else if (proofBox) {
                 proofBox.classList.add('hidden');
+                if (order?.trxId && window.SupabaseCompat?.getDocRaw) {
+                    const reqTrx = order.trxId;
+                    window.SupabaseCompat.getDocRaw('orders', reqTrx).then((fresh) => {
+                        if (!fresh || activeMerchantPopupOrder?.trxId !== reqTrx) return;
+                        const freshSrc = pickMerchPopupProof(fresh);
+                        if (freshSrc) applyProofImgWithRetry(proofImg, freshSrc, 'adminToMerchantProofUrl', proofBox);
+                    }).catch(() => {});
+                }
             }
 
             setupMerchantPopupSwipe(order);
