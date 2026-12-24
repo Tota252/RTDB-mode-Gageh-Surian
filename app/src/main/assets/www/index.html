@@ -669,13 +669,59 @@
                 <h3 class="text-lg font-extrabold text-slate-800">Masuk Penumpang</h3>
                 <button type="button" onclick="closeModal('modal-passenger-auth')" class="w-8 h-8 rounded-full bg-slate-100 text-slate-500 flex items-center justify-center"><i class="fas fa-times"></i></button>
             </div>
-            <div class="space-y-4">
+
+            <div id="pax-auth-inline-notice" class="hidden mb-4 p-3 rounded-xl border text-xs font-semibold leading-relaxed"></div>
+
+            <div id="pax-google-auth-step" class="space-y-4">
+                <div class="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-center space-y-2">
+                    <div class="w-12 h-12 rounded-2xl bg-white border border-slate-200 shadow-sm mx-auto flex items-center justify-center">
+                        <svg class="w-6 h-6" viewBox="0 0 24 24" aria-hidden="true">
+                            <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"/>
+                            <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"/>
+                            <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"/>
+                            <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"/>
+                        </svg>
+                    </div>
+                    <h4 class="text-sm font-extrabold text-slate-800">Wajib Login Akun Google</h4>
+                    <p class="text-xs text-slate-500 leading-relaxed">Pilih Akun Google Anda untuk masuk. Jika akun belum terdaftar, Anda akan diminta melengkapi Nama dan nomor WhatsApp aktif.</p>
+                </div>
+
+                <button type="button" id="btn-pax-google-signin" onclick="startPassengerGoogleAuth(this)" class="w-full bg-white hover:bg-slate-50 border-2 border-slate-200 hover:border-emerald-500 text-slate-800 font-extrabold py-3.5 px-4 rounded-xl shadow-sm transition flex items-center justify-center gap-3">
+                    <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                        <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"/>
+                        <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"/>
+                        <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"/>
+                        <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"/>
+                    </svg>
+                    <span>Masuk dengan Akun Google</span>
+                </button>
+            </div>
+
+            <div id="pax-google-register-step" class="hidden space-y-4">
+                <div class="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-2.5">
+                    <div class="flex items-center gap-2.5 min-w-0">
+                        <img id="pax-google-avatar" src="" alt="Foto Google" class="hidden w-10 h-10 rounded-full object-cover border border-emerald-200 shrink-0">
+                        <div id="pax-google-avatar-fallback" class="w-10 h-10 rounded-full bg-emerald-600 text-white font-extrabold text-sm flex items-center justify-center shrink-0">G</div>
+                        <div class="min-w-0">
+                            <p id="pax-google-display-name" class="text-xs font-extrabold text-slate-800 truncate">Akun Google</p>
+                            <p id="pax-google-email" class="text-[11px] font-semibold text-emerald-700 truncate">-</p>
+                        </div>
+                    </div>
+                    <button type="button" onclick="resetPassengerGoogleAuthStep()" class="shrink-0 px-2.5 py-1.5 rounded-lg bg-white border border-emerald-200 text-[11px] font-bold text-slate-600 hover:text-emerald-700 transition">Ganti</button>
+                </div>
+
+                <p class="text-xs text-slate-600 font-medium leading-relaxed">Akun Google ini belum terdaftar. Silakan lengkapi data berikut untuk melanjutkan:</p>
+
                 <div>
                     <label class="block text-xs font-bold text-slate-600 mb-1.5">Nama Lengkap Anda</label>
                     <input type="text" id="input-pax-name" placeholder="Contoh: Budi Santoso" class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-emerald-500 focus:outline-none text-sm font-semibold">
                 </div>
-                <button type="button" id="btn-login-passenger" onclick="loginPassenger(this)" class="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3.5 rounded-xl shadow-lg transition">
-                    Masuk ke Dashboard
+                <div>
+                    <label class="block text-xs font-bold text-slate-600 mb-1.5">Nomor WhatsApp Aktif</label>
+                    <input type="tel" id="input-pax-wa" inputmode="tel" placeholder="Contoh: 081234567890" class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-emerald-500 focus:outline-none text-sm font-semibold">
+                </div>
+                <button type="button" id="btn-login-passenger" onclick="completePassengerGoogleRegistration(this)" class="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3.5 rounded-xl shadow-lg transition">
+                    Simpan &amp; Masuk Penumpang
                 </button>
             </div>
         </div>
@@ -1038,6 +1084,16 @@
                         </div>
                     </div>
                     <div id="act-food-items-preview" class="p-2.5 rounded-xl bg-white border border-slate-200 text-xs text-slate-700 space-y-1"></div>
+                    <div id="act-food-nav-actions" class="grid grid-cols-2 gap-2">
+                        <button type="button" id="btn-driver-food-nav-merchant" onclick="openFoodMerchantGoogleMapsNav('active')" class="py-2.5 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-xs flex items-center justify-center gap-1.5 shadow">
+                            <i class="fas fa-diamond-turn-right text-sm"></i>
+                            <span>Navigasi Merchant</span>
+                        </button>
+                        <button type="button" id="btn-driver-food-nav-buyer" onclick="openFoodBuyerGoogleMapsNav('active')" class="py-2.5 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs flex items-center justify-center gap-1.5 shadow">
+                            <i class="fas fa-location-dot text-sm"></i>
+                            <span>Navigasi Pembeli</span>
+                        </button>
+                    </div>
                     <div id="act-food-wa-actions" class="hidden grid grid-cols-2 gap-2">
                         <button type="button" id="btn-driver-food-wa-call" onclick="openFoodBuyerWhatsApp('call')" class="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs flex items-center justify-center gap-1.5 shadow">
                             <i class="fab fa-whatsapp text-sm"></i>
@@ -1369,7 +1425,46 @@
                     </div>
                     <i class="fas fa-chevron-right text-xs text-sky-600 shrink-0"></i>
                 </button>
+                <button type="button" id="btn-settings-menu-about" onclick="closeModal('modal-account-history'); openAboutAppModal();" class="w-full px-4 py-3.5 rounded-2xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-left transition flex items-center justify-between gap-3">
+                    <div class="min-w-0">
+                        <p class="text-sm font-extrabold text-slate-900 leading-tight">Tentang</p>
+                        <p class="text-[11px] text-slate-500 truncate mt-0.5">Nama akun &amp; versi aplikasi</p>
+                    </div>
+                    <i class="fas fa-chevron-right text-xs text-slate-500 shrink-0"></i>
+                </button>
             </div>
+        </div>
+    </div>
+
+    <!-- MENU TENTANG APLIKASI -->
+    <div id="modal-about-app" class="hidden fixed inset-0 bg-slate-950/75 z-[56] flex items-center justify-center p-4 overflow-y-auto" onclick="closeModal('modal-about-app')">
+        <div class="bg-white w-full max-w-sm rounded-3xl p-5 animate-slide-up shadow-2xl my-auto" onclick="event.stopPropagation()">
+            <div class="flex justify-between items-center mb-4">
+                <div class="flex items-center gap-2.5 min-w-0">
+                    <div class="w-9 h-9 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                        <i class="fas fa-circle-info text-sm"></i>
+                    </div>
+                    <h3 class="text-base font-extrabold text-slate-800 truncate">Tentang</h3>
+                </div>
+                <button type="button" onclick="closeModal('modal-about-app')" class="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 flex items-center justify-center transition"><i class="fas fa-times"></i></button>
+            </div>
+            <div class="space-y-3">
+                <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                    <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Nama Akun</p>
+                    <p id="about-account-name" class="text-sm font-extrabold text-slate-900 mt-0.5 break-words">-</p>
+                    <p id="about-account-role-id" class="text-[11px] font-semibold text-slate-500 mt-0.5">-</p>
+                </div>
+                <div id="about-account-email-wrap" class="hidden p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                    <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Email Google</p>
+                    <p id="about-account-email" class="text-xs font-bold text-slate-800 mt-0.5 break-all">-</p>
+                </div>
+                <div class="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200">
+                    <p class="text-[10px] font-bold uppercase tracking-wider text-emerald-700">Versi Aplikasi</p>
+                    <p id="about-app-version" class="text-sm font-mono font-extrabold text-emerald-900 mt-0.5">-</p>
+                    <p id="about-app-source" class="text-[11px] font-semibold text-emerald-700 mt-0.5">-</p>
+                </div>
+            </div>
+            <button type="button" onclick="closeModal('modal-about-app')" class="mt-4 w-full py-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold transition">Tutup</button>
         </div>
     </div>
 
@@ -2777,7 +2872,7 @@
                 'modal-active-detail', 'modal-chat-drawer', 'modal-voice-call',
                 'modal-delivery-proof', 'modal-chat-image-zoom', 'modal-activity',
                 'modal-chat-contacts', 'modal-chat-history-popup', 'modal-topup',
-                'modal-account-history', 'modal-trx-detail', 'modal-order-form', 'modal-cs',
+                'modal-account-history', 'modal-about-app', 'modal-trx-detail', 'modal-order-form', 'modal-cs',
                 'modal-driver-photo-required', 'modal-driver-pending-activation',
                 'modal-merchant-pending-activation', 'modal-food-home',
                 'modal-food-item-detail', 'modal-food-share', 'modal-food-cart-switch', 'modal-food-checkout',
@@ -2831,6 +2926,9 @@
             if (id === 'modal-account-history') {
                 window.syncMerchantSettingsMenuButton();
             }
+            if (id === 'modal-passenger-auth' && typeof window.resetPassengerGoogleAuthStep === 'function' && !pendingPassengerGoogleAuth) {
+                window.resetPassengerGoogleAuthStep();
+            }
             if (id === 'modal-cs') {
                 const csNameEl = document.getElementById('cs-name');
                 const csWaEl = document.getElementById('cs-wa');
@@ -2851,6 +2949,9 @@
                 el.classList.remove('active', 'open', 'show', 'drawer-dragging');
                 el.style.display = '';
                 el.style.transform = '';
+            }
+            if (id === 'modal-passenger-auth' && typeof pendingPassengerGoogleAuth !== 'undefined') {
+                pendingPassengerGoogleAuth = null;
             }
             if (id === 'modal-active-detail') {
                 const chatEl = document.getElementById('modal-chat-drawer');
@@ -3206,6 +3307,7 @@
                 'modal-activity',
                 'modal-dialog',
                 'modal-topup',
+                'modal-about-app',
                 'modal-account-history',
                 'modal-food-share',
                 'modal-food-cart-switch',
@@ -4342,6 +4444,8 @@
             return { code, name };
         }
 
+        const BUNDLED_OTA_VERSION = '3.1.9';
+
         function getAppRuntimeVersionMeta() {
             const { code, name } = getAppVersionInfo();
             let otaVersion = '';
@@ -4356,6 +4460,7 @@
                     }
                 }
             } catch (_) {}
+            if (!otaVersion) otaVersion = BUNDLED_OTA_VERSION;
             return {
                 appVersion: String(name || '1.0'),
                 appVersionCode: Number(code || 1),
@@ -8849,7 +8954,7 @@
             [unsubDriverDoc, unsubPassengerDoc, unsubDriverTopups, unsubOrders, unsubPassengerOrdersWatch, unsubDriverAssignedOrders, unsubChats, unsubGlobalActiveChat, unsubCalls, unsubMerchantDoc, unsubMerchantTopups, unsubMerchantMenus, unsubMerchantOrders].forEach(fn => { if (fn) fn(); });
             unsubDriverDoc = unsubPassengerDoc = unsubDriverTopups = unsubOrders = unsubPassengerOrdersWatch = unsubDriverAssignedOrders = unsubChats = unsubGlobalActiveChat = unsubCalls = unsubMerchantDoc = unsubMerchantTopups = unsubMerchantMenus = unsubMerchantOrders = null;
             stopPartnerLiveLocationListener();
-            ['modal-active-detail', 'modal-incoming-order', 'modal-voice-call', 'modal-topup', 'modal-account-history', 'modal-activity', 'modal-chat-contacts', 'modal-chat-history-popup', 'modal-order-form', 'modal-trx-detail', 'modal-cs', 'modal-driver-register-form', 'modal-driver-auth', 'modal-account-suspended', 'modal-driver-photo-required', 'modal-driver-pending-activation', 'modal-force-update', 'modal-food-home', 'modal-food-item-detail', 'modal-food-share', 'modal-food-cart-switch', 'modal-food-checkout', 'modal-food-driver-found', 'modal-food-qris', 'modal-food-progress', 'modal-merchant-auth', 'modal-merchant-register-form', 'modal-merchant-pending-activation', 'modal-merchant-menu-form', 'modal-merchant-active-orders', 'modal-merchant-order-drawer', 'modal-merchant-order-popup'].forEach(id => closeModal(id));
+            ['modal-active-detail', 'modal-incoming-order', 'modal-voice-call', 'modal-topup', 'modal-account-history', 'modal-about-app', 'modal-activity', 'modal-chat-contacts', 'modal-chat-history-popup', 'modal-order-form', 'modal-trx-detail', 'modal-cs', 'modal-driver-register-form', 'modal-driver-auth', 'modal-account-suspended', 'modal-driver-photo-required', 'modal-driver-pending-activation', 'modal-force-update', 'modal-food-home', 'modal-food-item-detail', 'modal-food-share', 'modal-food-cart-switch', 'modal-food-checkout', 'modal-food-driver-found', 'modal-food-qris', 'modal-food-progress', 'modal-merchant-auth', 'modal-merchant-register-form', 'modal-merchant-pending-activation', 'modal-merchant-menu-form', 'modal-merchant-active-orders', 'modal-merchant-order-drawer', 'modal-merchant-order-popup'].forEach(id => closeModal(id));
             document.getElementById('active-order-drawer').classList.add('hidden');
             document.getElementById('pax-searching-box').classList.add('hidden');
             document.getElementById('view-passenger').classList.add('hidden');
@@ -9820,25 +9925,265 @@
             }
         }
 
-        window.loginPassenger = async (btnEl = null) => {
-            const nameInput = document.getElementById('input-pax-name').value.trim();
-            if (!nameInput) return showDialog('Nama Diperlukan', 'Silakan masukkan nama Anda terlebih dahulu.', 'error');
+        let pendingPassengerGoogleAuth = null;
+
+        function isUuidFormat(val) {
+            return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(val || '').trim());
+        }
+
+        function setPaxAuthNotice(msg = '', type = 'info') {
+            const el = document.getElementById('pax-auth-inline-notice');
+            if (!el) return;
+            const text = String(msg || '').trim();
+            if (!text) {
+                el.classList.add('hidden');
+                el.innerText = '';
+                return;
+            }
+            const toneMap = {
+                error: 'bg-rose-50 border-rose-200 text-rose-700',
+                success: 'bg-emerald-50 border-emerald-200 text-emerald-700',
+                info: 'bg-sky-50 border-sky-200 text-sky-700'
+            };
+            el.className = `mb-4 p-3 rounded-xl border text-xs font-semibold leading-relaxed ${toneMap[type] || toneMap.info}`;
+            el.innerText = text;
+            el.classList.remove('hidden');
+        }
+
+        function switchPaxAuthStep(step, googleUser = null) {
+            const step1 = document.getElementById('pax-google-auth-step');
+            const step2 = document.getElementById('pax-google-register-step');
+            if (step === 'register' && googleUser) {
+                if (step1) step1.classList.add('hidden');
+                if (step2) step2.classList.remove('hidden');
+                const dispEl = document.getElementById('pax-google-display-name');
+                const emailEl = document.getElementById('pax-google-email');
+                const avatarEl = document.getElementById('pax-google-avatar');
+                const fallbackEl = document.getElementById('pax-google-avatar-fallback');
+                const nameInput = document.getElementById('input-pax-name');
+                const waInput = document.getElementById('input-pax-wa');
+                const displayName = String(googleUser.displayName || '').trim();
+                const email = String(googleUser.email || '').trim().toLowerCase();
+                if (dispEl) dispEl.innerText = displayName || 'Akun Google';
+                if (emailEl) emailEl.innerText = email || '-';
+                if (avatarEl && fallbackEl) {
+                    if (googleUser.photoUrl && isSafeImageSrc(googleUser.photoUrl)) {
+                        avatarEl.src = googleUser.photoUrl;
+                        avatarEl.classList.remove('hidden');
+                        fallbackEl.classList.add('hidden');
+                    } else {
+                        avatarEl.src = '';
+                        avatarEl.classList.add('hidden');
+                        fallbackEl.innerText = (displayName || email || 'G').charAt(0).toUpperCase();
+                        fallbackEl.classList.remove('hidden');
+                    }
+                }
+                if (nameInput && !nameInput.value.trim() && displayName) nameInput.value = displayName;
+                if (waInput && !waInput.value.trim()) waInput.focus();
+            } else {
+                if (step2) step2.classList.add('hidden');
+                if (step1) step1.classList.remove('hidden');
+            }
+        }
+
+        window.resetPassengerGoogleAuthStep = () => {
+            pendingPassengerGoogleAuth = null;
+            setPaxAuthNotice('');
+            const nameInput = document.getElementById('input-pax-name');
+            const waInput = document.getElementById('input-pax-wa');
+            if (nameInput) nameInput.value = '';
+            if (waInput) waInput.value = '';
+            switchPaxAuthStep('google');
+        };
+
+        function pickActivePassengerFromList(list) {
+            let picked = null;
+            (list || []).forEach((p) => {
+                if (!p) return;
+                if (isAccountSuspendedData(p) || (!p.deletedByAdmin && String(p.status || '').toLowerCase() !== 'deleted')) {
+                    picked = p;
+                }
+            });
+            return picked;
+        }
+
+        async function queryPassengersByFieldSafe(fieldPath, value, timeoutMs = 5500) {
+            const valStr = String(value || '').trim();
+            if (!fieldPath || !valStr) return null;
+            const normVal = fieldPath === 'email' ? valStr.toLowerCase() : valStr;
+            const restVal = encodeFirestoreRestValue(normVal);
+            const rows = await raceServerFirestoreQuery(
+                () => runFirestoreQueryViaRest('passengers', fieldPath, 'EQUAL', restVal, 5, timeoutMs),
+                () => db ? getPublicCol('passengers').where(fieldPath, '==', normVal).limit(5).get({ source: 'server' }).then((s) => s.docs.map((d) => ({ ...d.data(), id: d.data().id || d.id }))) : Promise.reject(new Error('No SDK')),
+                timeoutMs + 400
+            ).catch(() => []);
+            return pickActivePassengerFromList(Array.isArray(rows) ? rows : []);
+        }
+
+        async function findPassengerByGoogleAccount(uid, email, gRes = null) {
+            await syncWebFirebaseAuthWithGoogle(gRes);
+            const cleanUid = String(uid || '').trim();
+            const cleanEmail = String(email || '').trim().toLowerCase();
+            const authUuid = [gRes?.supabaseUserId, currentUserAuth?.uid, cleanUid].find(isUuidFormat) || '';
+
+            const tasks = [];
+            if (cleanEmail) tasks.push(queryPassengersByFieldSafe('email', cleanEmail).catch(() => null));
+            if (cleanUid) tasks.push(queryPassengersByFieldSafe('googleUid', cleanUid).catch(() => null));
+            if (authUuid) tasks.push(queryPassengersByFieldSafe('authUid', authUuid).catch(() => null));
+            if (!tasks.length) return null;
+
+            const results = await Promise.all(tasks);
+            return results.find(Boolean) || null;
+        }
+
+        async function completePassengerLoginSession(paxDoc, googleUser = null) {
+            isLoggingOut = false;
+            const cleanPax = { ...(paxDoc || {}) };
+            const paxServer = cleanPax.server ? String(cleanPax.server).trim() : DEFAULT_ACCOUNT_SERVER;
+            const authUuid = [googleUser?.supabaseUserId, currentUserAuth?.uid, cleanPax.authUid].find(isUuidFormat) || '';
+            const mergedPax = {
+                ...cleanPax,
+                server: paxServer,
+                ...(googleUser?.uid && !cleanPax.googleUid ? { googleUid: String(googleUser.uid).trim() } : {}),
+                ...(googleUser?.email && !cleanPax.email ? { email: String(googleUser.email).trim().toLowerCase() } : {}),
+                ...(googleUser?.photoUrl && !cleanPax.photoUrl ? { photoUrl: String(googleUser.photoUrl).trim() } : {}),
+                ...(authUuid && !cleanPax.authUid ? { authUid: authUuid } : {}),
+                ...(cleanPax.wa && !cleanPax.phone ? { phone: cleanPax.wa } : {}),
+                ...(cleanPax.phone && !cleanPax.wa ? { wa: cleanPax.phone } : {}),
+                lastLoginMethod: 'google',
+                lastSeen: Date.now()
+            };
+            const paxFcmToken = getNativeFcmToken();
+            if (paxFcmToken) mergedPax.fcmToken = paxFcmToken;
+
+            appState.role = 'passenger';
+            appState.userData = mergedPax;
+            appState.location.server = paxServer;
+            pendingPassengerGoogleAuth = null;
+            saveSessionState();
+            refreshNativeFcmToken();
+
+            if (mergedPax.id) {
+                rtdbMirrorGenericDoc('passengers', mergedPax.id, mergedPax).catch(() => {});
+                Promise.race([
+                    writeGenericDocSafe('passengers', mergedPax.id, {
+                        ...(mergedPax.googleUid ? { googleUid: mergedPax.googleUid } : {}),
+                        ...(mergedPax.email ? { email: mergedPax.email } : {}),
+                        ...(mergedPax.photoUrl ? { photoUrl: mergedPax.photoUrl } : {}),
+                        ...(authUuid ? { authUid: authUuid } : {}),
+                        ...(paxFcmToken ? { fcmToken: paxFcmToken } : {}),
+                        lastLoginMethod: 'google',
+                        lastSeen: Date.now()
+                    }, true).then(() => syncAccountTelemetryToAdmin(true).catch(() => {})),
+                    new Promise(r => setTimeout(r, 6000))
+                ]).catch(() => {});
+            }
+
+            closeModal('modal-passenger-auth');
+            enterPassengerDashboard(false);
+        }
+
+        window.startPassengerGoogleAuth = async (btnEl = null) => {
+            setPaxAuthNotice('Membuka daftar Akun Google di perangkat Anda...', 'info');
+            await window.withFirebaseButtonLoading(btnEl, async () => {
+                try {
+                    const gRes = await requestGoogleAccountSignIn();
+                    if (!gRes) {
+                        setPaxAuthNotice('Tidak ada respons dari pemilih Akun Google.', 'error');
+                        return;
+                    }
+                    if (!gRes.ok) {
+                        if (gRes.cancelled) setPaxAuthNotice('Pemilihan Akun Google dibatalkan.', 'info');
+                        else setPaxAuthNotice(gRes.error || 'Gagal memilih Akun Google.', 'error');
+                        return;
+                    }
+                    const cleanEmail = String(gRes.email || '').trim().toLowerCase();
+                    if (!cleanEmail) {
+                        setPaxAuthNotice('Email Akun Google tidak terbaca. Silakan coba akun lain.', 'error');
+                        return;
+                    }
+                    setPaxAuthNotice('Memeriksa akun Penumpang di server...', 'info');
+                    const existingPax = await findPassengerByGoogleAccount(gRes.uid, cleanEmail, gRes);
+                    if (existingPax) {
+                        setPaxAuthNotice('');
+                        await completePassengerLoginSession(existingPax, gRes);
+                        return;
+                    }
+                    pendingPassengerGoogleAuth = {
+                        ...gRes,
+                        email: cleanEmail,
+                        displayName: String(gRes.displayName || '').trim(),
+                        photoUrl: String(gRes.photoUrl || '').trim()
+                    };
+                    setPaxAuthNotice('');
+                    const nameEl = document.getElementById('input-pax-name');
+                    const waEl = document.getElementById('input-pax-wa');
+                    if (nameEl) nameEl.value = pendingPassengerGoogleAuth.displayName;
+                    if (waEl) waEl.value = '';
+                    switchPaxAuthStep('register', pendingPassengerGoogleAuth);
+                } catch (err) {
+                    setPaxAuthNotice(err?.message || 'Terjadi kendala saat menghubungkan Akun Google.', 'error');
+                }
+            }, { fallbackId: 'btn-pax-google-signin', loadingText: 'Memverifikasi Google...' });
+        };
+
+        window.completePassengerGoogleRegistration = async (btnEl = null) => {
+            if (!pendingPassengerGoogleAuth || !pendingPassengerGoogleAuth.email) {
+                setPaxAuthNotice('Silakan pilih Akun Google terlebih dahulu.', 'error');
+                switchPaxAuthStep('google');
+                return;
+            }
+            const nameInput = String(document.getElementById('input-pax-name')?.value || '').trim();
+            const waRaw = String(document.getElementById('input-pax-wa')?.value || '').trim();
+            const waDigits = waRaw.replace(/\D/g, '');
+            if (nameInput.length < 2) {
+                setPaxAuthNotice('Nama lengkap minimal 2 karakter.', 'error');
+                return showDialog('Nama Diperlukan', 'Silakan masukkan nama lengkap Anda terlebih dahulu.', 'error');
+            }
+            if (waDigits.length < 8) {
+                setPaxAuthNotice('Masukkan nomor WhatsApp aktif yang valid (minimal 8 digit).', 'error');
+                return showDialog('Nomor WhatsApp Tidak Valid', 'Silakan masukkan nomor WhatsApp aktif minimal 8 digit.', 'error');
+            }
+            const normalizedWa = waDigits.startsWith('62')
+                ? ('0' + waDigits.slice(2))
+                : (waDigits.startsWith('8') ? ('0' + waDigits) : waDigits);
+
             await window.withFirebaseButtonLoading(btnEl, async () => {
                 isLoggingOut = false;
+                const gRes = pendingPassengerGoogleAuth;
                 const paxId = 'PAX-' + generateRandomCode(6);
                 const currentLoc = getCurrentLocationLabel();
                 const paxFcmToken = getNativeFcmToken();
+                const authUuid = [gRes.supabaseUserId, currentUserAuth?.uid, gRes.uid].find(isUuidFormat) || '';
                 const paxRecord = {
-                    id: paxId, name: nameInput, server: DEFAULT_ACCOUNT_SERVER, kecamatan: currentLoc, currentLocation: currentLoc,
-                    lat: appState.location.lat || -1.1167, lng: appState.location.lng || 100.7833, createdAt: Date.now(), lastSeen: Date.now(),
+                    id: paxId,
+                    name: nameInput,
+                    wa: normalizedWa,
+                    phone: normalizedWa,
+                    email: String(gRes.email).trim().toLowerCase(),
+                    googleUid: String(gRes.uid || '').trim(),
+                    ...(authUuid ? { authUid: authUuid } : {}),
+                    ...(gRes.photoUrl ? { photoUrl: String(gRes.photoUrl).trim() } : {}),
+                    lastLoginMethod: 'google',
+                    status: 'active',
+                    server: DEFAULT_ACCOUNT_SERVER,
+                    kecamatan: currentLoc,
+                    currentLocation: currentLoc,
+                    lat: appState.location.lat || -1.1167,
+                    lng: appState.location.lng || 100.7833,
+                    createdAt: Date.now(),
+                    lastSeen: Date.now(),
                     ...(paxFcmToken ? { fcmToken: paxFcmToken } : {})
                 };
-                appState.role = 'passenger'; appState.userData = paxRecord; appState.location.server = DEFAULT_ACCOUNT_SERVER;
+                appState.role = 'passenger';
+                appState.userData = paxRecord;
+                appState.location.server = DEFAULT_ACCOUNT_SERVER;
+                pendingPassengerGoogleAuth = null;
                 saveSessionState();
                 refreshNativeFcmToken();
                 rtdbMirrorGenericDoc('passengers', paxId, paxRecord).catch(() => {});
                 await Promise.race([
-                    ensureFirebaseAuth()
+                    syncWebFirebaseAuthWithGoogle(gRes)
                         .catch(() => null)
                         .then(() => writeGenericDocSafe('passengers', paxId, paxRecord, true))
                         .then(() => syncAccountTelemetryToAdmin(true).catch(() => {})),
@@ -9846,7 +10191,14 @@
                 ]).catch(() => {});
                 closeModal('modal-passenger-auth');
                 enterPassengerDashboard(false);
-            }, { fallbackId: 'btn-login-passenger', loadingText: 'Menghubungkan Server...' });
+            }, { fallbackId: 'btn-login-passenger', loadingText: 'Menyimpan Akun...' });
+        };
+
+        window.loginPassenger = async (btnEl = null) => {
+            if (pendingPassengerGoogleAuth && pendingPassengerGoogleAuth.email) {
+                return await window.completePassengerGoogleRegistration(btnEl);
+            }
+            return await window.startPassengerGoogleAuth(btnEl);
         };
 
         function listenPassengerDocDeletion() {
@@ -10957,6 +11309,56 @@
             if (typeof window.refreshBackgroundBatteryStatusUI === 'function') window.refreshBackgroundBatteryStatusUI();
             if (typeof window.syncMerchantSettingsMenuButton === 'function') window.syncMerchantSettingsMenuButton();
             openModal('modal-account-history');
+        };
+
+        window.openAboutAppModal = () => {
+            const u = appState.userData || {};
+            const role = String(appState.role || '').trim().toLowerCase();
+            let roleLabel = 'Pengguna';
+            let accountName = String(u.name || u.ownerName || '-').trim();
+            if (role === 'merchant') {
+                roleLabel = 'Mitra Merchant';
+                accountName = String(u.merchantName || u.name || u.ownerName || 'Merchant').trim();
+            } else if (role === 'driver') {
+                roleLabel = 'Mitra Driver';
+                accountName = String(u.name || 'Driver').trim();
+            } else if (role === 'passenger') {
+                roleLabel = 'Penumpang';
+                accountName = String(u.name || 'Penumpang').trim();
+            }
+            const idText = u.id ? `ID: ${u.id}` : 'ID: -';
+            const emailText = String(u.email || '').trim().toLowerCase();
+            const meta = (typeof getAppRuntimeVersionMeta === 'function')
+                ? getAppRuntimeVersionMeta()
+                : { appVersion: '1.0', appVersionCode: 1, otaVersion: BUNDLED_OTA_VERSION, otaSource: 'bundled' };
+            const apkVerText = `v${String(meta.appVersion || '1.0').replace(/^v/i, '')} (Build ${Number(meta.appVersionCode || 1)})`;
+            const otaVerClean = String(meta.otaVersion || BUNDLED_OTA_VERSION || '').replace(/^v/i, '').trim();
+            const fullVerText = otaVerClean ? `${apkVerText} • OTA v${otaVerClean}` : apkVerText;
+            const sourceText = meta.otaSource && meta.otaSource !== 'bundled'
+                ? `Pembaruan OTA aktif (${meta.otaSource})`
+                : 'Versi aplikasi terpasang';
+
+            const nameEl = document.getElementById('about-account-name');
+            const roleIdEl = document.getElementById('about-account-role-id');
+            const emailWrap = document.getElementById('about-account-email-wrap');
+            const emailEl = document.getElementById('about-account-email');
+            const verEl = document.getElementById('about-app-version');
+            const srcEl = document.getElementById('about-app-source');
+
+            if (nameEl) nameEl.innerText = accountName || '-';
+            if (roleIdEl) roleIdEl.innerText = `${roleLabel} • ${idText}`;
+            if (emailWrap && emailEl) {
+                if (emailText) {
+                    emailEl.innerText = emailText;
+                    emailWrap.classList.remove('hidden');
+                } else {
+                    emailEl.innerText = '-';
+                    emailWrap.classList.add('hidden');
+                }
+            }
+            if (verEl) verEl.innerText = fullVerText;
+            if (srcEl) srcEl.innerText = sourceText;
+            openModal('modal-about-app');
         };
 
         let pendingDriverGoogleAuth = null;
@@ -14319,6 +14721,8 @@
                         itemsPreview.innerHTML = `<p class="font-extrabold text-slate-800 mb-1">Gerai: ${escapeHtml(order.merchantName || '-')}</p>${rowsHtml}<p class="mt-1.5 font-extrabold text-emerald-700">Ongkir Cash (Hak Driver): Rp ${formatRupiah(ongkirVal)}</p>`;
                     }
                     if (waActions) waActions.classList.toggle('hidden', !isVerified || !order.paxWa);
+                    const foodNavActions = document.getElementById('act-food-nav-actions');
+                    if (foodNavActions) foodNavActions.classList.remove('hidden');
                     const callMerchBtn = document.getElementById('btn-driver-food-call-merchant');
                     if (callMerchBtn) callMerchBtn.classList.toggle('hidden', !(order.merchantId || order.merchant_id));
                     if (swipeWrap) swipeWrap.classList.toggle('hidden', !isVerified);
@@ -14409,30 +14813,121 @@
             });
         };
 
-        window.openGoogleMapsNav = (source) => {
-            const order = source === 'incoming' ? appState.incomingOrderData : appState.activeOrderData;
-            if (!order) return;
-            const isFood = typeof isFoodOrderService === 'function' && isFoodOrderService(order);
-            if (isFood && source !== 'incoming' && appState.role === 'driver') {
-                const fs = String(order.foodStatus || 'waiting_payment');
-                if (!['admin_approved_preparing', 'courier_delivering', 'arrived'].includes(fs)) {
-                    return showDialog('Menunggu Verifikasi Admin', 'Harap tunggu pembayaran pembeli disetujui oleh Admin Kontrol sebelum meluncur ke lokasi Merchant.', 'info');
-                }
-            }
-            const targetLat = (isFood && isValidMapCoord(order.merchantLat, order.merchantLng)) ? order.merchantLat : order.paxLat;
-            const targetLng = (isFood && isValidMapCoord(order.merchantLat, order.merchantLng)) ? order.merchantLng : order.paxLng;
-            if (!targetLat || !targetLng) return;
-            const mapsUrl = `https://www.google.com/maps/dir/?api=1&destination=${targetLat},${targetLng}`;
+        function openExternalMapsUrl(mapsUrl) {
+            if (!mapsUrl) return;
             if (hasNativeAndroidBridge() && typeof window.AndroidBridge.openExternalUrl === 'function') {
                 window.AndroidBridge.openExternalUrl(mapsUrl);
                 return;
             }
-            window.open(mapsUrl, '_blank');
+            window.open(mapsUrl, '_blank', 'noopener');
+        }
+
+        function resolveFoodMerchantCoords(order) {
+            if (!order) return null;
+            const mLat = order.merchantLat ?? order.merchant_lat;
+            const mLng = order.merchantLng ?? order.merchant_lng;
+            if (isValidMapCoord(mLat, mLng)) {
+                return { lat: Number(mLat), lng: Number(mLng) };
+            }
+            const mid = String(order.merchantId || order.merchant_id || '').trim();
+            if (mid && typeof publicMerchantsMap !== 'undefined' && publicMerchantsMap && publicMerchantsMap.has(mid)) {
+                const m = publicMerchantsMap.get(mid);
+                if (m && isValidMapCoord(m.lat, m.lng)) {
+                    return { lat: Number(m.lat), lng: Number(m.lng) };
+                }
+            }
+            return null;
+        }
+
+        function resolveFoodBuyerLockedCoords(order) {
+            if (!order) return null;
+            const dLat = order.destLat ?? order.dest_lat;
+            const dLng = order.destLng ?? order.dest_lng;
+            if (isValidMapCoord(dLat, dLng)) {
+                return { lat: Number(dLat), lng: Number(dLng) };
+            }
+            const pLat = order.paxLat ?? order.pax_lat;
+            const pLng = order.paxLng ?? order.pax_lng;
+            if (isValidMapCoord(pLat, pLng)) {
+                return { lat: Number(pLat), lng: Number(pLng) };
+            }
+            return null;
+        }
+
+        function buildGoogleMapsNavUrlFromOrderAddress(rawAddr, order) {
+            const addr = String(rawAddr || '').trim();
+            if (!addr) return '';
+            const kecHint = String(order?.kecamatan || order?.currentLocation || '').trim();
+            const fullQuery = (kecHint && !addr.toLowerCase().includes(kecHint.toLowerCase()))
+                ? `${addr}, ${kecHint}, Sumatera Barat`
+                : `${addr}, Indonesia`;
+            return `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(fullQuery)}&travelmode=two-wheeler`;
+        }
+
+        window.openFoodMerchantGoogleMapsNav = (source = 'active') => {
+            const order = source === 'incoming' ? appState.incomingOrderData : appState.activeOrderData;
+            if (!order) return;
+            const coords = resolveFoodMerchantCoords(order);
+            const fallbackUrl = buildGoogleMapsNavUrlFromOrderAddress(order.merchantName || order.pickup || '', order);
+            const mapsUrl = coords
+                ? `https://www.google.com/maps/dir/?api=1&destination=${coords.lat},${coords.lng}&travelmode=two-wheeler`
+                : fallbackUrl;
+            if (!mapsUrl) {
+                return showDialog('Lokasi Merchant Kosong', 'Koordinat GPS gerai merchant belum tersedia pada pesanan ini.', 'error');
+            }
+            const fs = String(order.foodStatus || 'waiting_payment');
+            if (source !== 'incoming' && appState.role === 'driver' && !['admin_approved_preparing', 'courier_delivering', 'arrived'].includes(fs)) {
+                return showDialog(
+                    'Pembayaran Belum Diverifikasi',
+                    'Pesanan belum disetujui Admin Kontrol. Jangan meluncur sebelum terverifikasi. Tetap buka rute Google Maps untuk melihat lokasi merchant?',
+                    'confirm',
+                    () => openExternalMapsUrl(mapsUrl)
+                );
+            }
+            openExternalMapsUrl(mapsUrl);
+        };
+
+        window.openFoodBuyerGoogleMapsNav = (source = 'active') => {
+            const order = source === 'incoming' ? appState.incomingOrderData : appState.activeOrderData;
+            if (!order) return;
+            const coords = resolveFoodBuyerLockedCoords(order);
+            let mapsUrl = '';
+            if (coords) {
+                mapsUrl = `https://www.google.com/maps/dir/?api=1&destination=${coords.lat},${coords.lng}&travelmode=two-wheeler`;
+                if (order.destPlaceId) {
+                    mapsUrl += `&destination_place_id=${encodeURIComponent(String(order.destPlaceId))}`;
+                }
+            } else {
+                mapsUrl = buildGoogleMapsNavUrlFromOrderAddress(order.destPlaceAddress || order.destination || '', order);
+            }
+            if (!mapsUrl) {
+                return showDialog('Lokasi Pembeli Kosong', 'Koordinat GPS terkunci pembeli belum tersedia pada pesanan ini.', 'error');
+            }
+            openExternalMapsUrl(mapsUrl);
+        };
+
+        window.openGoogleMapsNav = (source) => {
+            const order = source === 'incoming' ? appState.incomingOrderData : appState.activeOrderData;
+            if (!order) return;
+            const isFood = typeof isFoodOrderService === 'function' && isFoodOrderService(order);
+            if (isFood) {
+                window.openFoodMerchantGoogleMapsNav(source);
+                return;
+            }
+            const targetLat = order.paxLat ?? order.pax_lat;
+            const targetLng = order.paxLng ?? order.pax_lng;
+            if (!isValidMapCoord(targetLat, targetLng)) return;
+            openExternalMapsUrl(`https://www.google.com/maps/dir/?api=1&destination=${Number(targetLat)},${Number(targetLng)}`);
         };
 
         window.openDestinationGoogleMapsNav = (source) => {
             const order = source === 'incoming' ? appState.incomingOrderData : appState.activeOrderData;
             if (!order) return;
+            const isFood = typeof isFoodOrderService === 'function' && isFoodOrderService(order);
+            if (isFood) {
+                window.openFoodBuyerGoogleMapsNav(source);
+                return;
+            }
             const hasDestCoords = isValidMapCoord(order.destLat, order.destLng);
             let mapsUrl = '';
             if (hasDestCoords) {
@@ -14441,19 +14936,10 @@
                     mapsUrl += `&destination_place_id=${encodeURIComponent(String(order.destPlaceId))}`;
                 }
             } else {
-                const rawDest = String(order.destPlaceAddress || order.destination || '').trim();
-                if (!rawDest) return;
-                const kecHint = String(order.kecamatan || order.currentLocation || '').trim();
-                const fullQuery = (kecHint && !rawDest.toLowerCase().includes(kecHint.toLowerCase()))
-                    ? `${rawDest}, ${kecHint}, Sumatera Barat`
-                    : `${rawDest}, Indonesia`;
-                mapsUrl = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(fullQuery)}`;
+                mapsUrl = buildGoogleMapsNavUrlFromOrderAddress(order.destPlaceAddress || order.destination || '', order);
+                if (!mapsUrl) return;
             }
-            if (hasNativeAndroidBridge() && typeof window.AndroidBridge.openExternalUrl === 'function') {
-                window.AndroidBridge.openExternalUrl(mapsUrl);
-                return;
-            }
-            window.open(mapsUrl, '_blank');
+            openExternalMapsUrl(mapsUrl);
         };
 
         // =========================================================================
@@ -17127,7 +17613,7 @@
                 [unsubDriverDoc, unsubPassengerDoc, unsubDriverTopups, unsubOrders, unsubPassengerOrdersWatch, unsubDriverAssignedOrders, unsubChats, unsubGlobalActiveChat, unsubCalls, unsubUserCalls, unsubMerchantDoc, unsubMerchantTopups, unsubMerchantMenus, unsubMerchantOrders].forEach(fn => { if (fn) fn(); });
                 unsubDriverDoc = unsubPassengerDoc = unsubDriverTopups = unsubOrders = unsubPassengerOrdersWatch = unsubDriverAssignedOrders = unsubChats = unsubGlobalActiveChat = unsubCalls = unsubUserCalls = unsubMerchantDoc = unsubMerchantTopups = unsubMerchantMenus = unsubMerchantOrders = null;
                 stopPartnerLiveLocationListener();
-                ['modal-account-history', 'modal-activity', 'modal-chat-contacts', 'modal-chat-history-popup', 'modal-active-detail', 'modal-topup', 'modal-order-form', 'modal-driver-photo-required', 'modal-driver-pending-activation', 'modal-merchant-pending-activation', 'modal-merchant-menu-form', 'modal-merchant-active-orders', 'modal-merchant-order-drawer', 'modal-merchant-order-popup', 'modal-food-home', 'modal-food-item-detail', 'modal-food-share', 'modal-food-checkout', 'modal-food-qris', 'modal-food-driver-found', 'modal-food-progress'].forEach(id => closeModal(id));
+                ['modal-account-history', 'modal-about-app', 'modal-activity', 'modal-chat-contacts', 'modal-chat-history-popup', 'modal-active-detail', 'modal-topup', 'modal-order-form', 'modal-driver-photo-required', 'modal-driver-pending-activation', 'modal-merchant-pending-activation', 'modal-merchant-menu-form', 'modal-merchant-active-orders', 'modal-merchant-order-drawer', 'modal-merchant-order-popup', 'modal-food-home', 'modal-food-item-detail', 'modal-food-share', 'modal-food-checkout', 'modal-food-qris', 'modal-food-driver-found', 'modal-food-progress'].forEach(id => closeModal(id));
                 document.getElementById('active-order-drawer').classList.add('hidden');
                 document.getElementById('pax-searching-box').classList.add('hidden');
                 document.getElementById('view-passenger').classList.add('hidden');
