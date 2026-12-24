@@ -4444,7 +4444,7 @@
             return { code, name };
         }
 
-        const BUNDLED_OTA_VERSION = '3.1.9';
+        const BUNDLED_OTA_VERSION = '3.2.0';
 
         function getAppRuntimeVersionMeta() {
             const { code, name } = getAppVersionInfo();
@@ -7113,6 +7113,9 @@
                 drvEl?.classList.add('hidden');
                 merchEl?.classList.remove('hidden');
             } else if (appState.role === 'passenger') {
+                if (!isAccountSuspendedData(appState.userData) && typeof enforcePassengerAuthOrReset === 'function' && !enforcePassengerAuthOrReset(appState.userData, { reason: 'ensure_view' })) {
+                    return;
+                }
                 landingEl?.classList.add('hidden');
                 drvEl?.classList.add('hidden');
                 merchEl?.classList.add('hidden');
@@ -8194,14 +8197,18 @@
         function saveActiveLoginSessionToLocal(role, userData) {
             if (!role || !userData?.id) return;
             try {
+                const realGoogleUid = String(userData.googleUid || userData.authUid || '').trim();
                 const sess = {
-                    uid: String(userData.googleUid || userData.uid || userData.id || '').trim(),
+                    uid: String(realGoogleUid || userData.uid || userData.id || '').trim(),
+                    googleUid: String(userData.googleUid || '').trim(),
+                    authUid: String(userData.authUid || '').trim(),
+                    email: String(userData.email || '').trim().toLowerCase(),
                     id: String(userData.id || '').trim(),
                     role: String(role || '').trim(),
                     nama: String(userData.merchantName || userData.storeName || userData.name || '').trim(),
                     name: String(userData.merchantName || userData.storeName || userData.name || '').trim(),
-                    no_hp: String(userData.wa || userData.no_hp || '').trim(),
-                    wa: String(userData.wa || userData.no_hp || '').trim(),
+                    no_hp: String(userData.wa || userData.phone || userData.no_hp || '').trim(),
+                    wa: String(userData.wa || userData.phone || userData.no_hp || '').trim(),
                     merchantId: role === 'merchant' ? String(userData.id || '').trim() : '',
                     driverId: role === 'driver' ? String(userData.id || '').trim() : '',
                     server: String(userData.server || DEFAULT_ACCOUNT_SERVER).trim() || DEFAULT_ACCOUNT_SERVER,
@@ -8886,12 +8893,17 @@
                                     role: q.role,
                                     name: q.name || q.nama || 'Pengguna',
                                     wa: q.wa || q.no_hp || '',
-                                    googleUid: q.uid || '',
+                                    phone: q.wa || q.no_hp || '',
+                                    email: String(q.email || '').trim().toLowerCase(),
+                                    googleUid: String(q.googleUid || '').trim(),
+                                    authUid: String(q.authUid || '').trim(),
                                     server: q.server || DEFAULT_ACCOUNT_SERVER
                                 },
                                 savedAt: Number(q.savedAt || Date.now())
                             };
-                            if (applyParsedSession(synthetic)) {
+                            if (q.role === 'passenger' && typeof isPassengerProfileComplete === 'function' && !isPassengerProfileComplete(synthetic.userData)) {
+                                try { localStorage.removeItem(ACTIVE_LOGIN_SESSION_KEY); } catch (_) {}
+                            } else if (applyParsedSession(synthetic)) {
                                 reconcileWithNativeSyncedSession();
                                 return true;
                             }
@@ -9687,7 +9699,7 @@
                 if (appState.role === 'passenger') enterPassengerDashboard(false, true);
                 else if (appState.role === 'driver') enterDriverDashboard(false, true);
                 else if (appState.role === 'merchant' && typeof enterMerchantDashboard === 'function') enterMerchantDashboard(false, true);
-                restoreSavedUiPosition();
+                if (appState.role && appState.userData) restoreSavedUiPosition();
             }
 
             if (hasNativeAndroidBridge() && typeof window.AndroidBridge.notifyWebAppReady === 'function') {
@@ -9713,7 +9725,7 @@
                     if (appState.role === 'passenger') enterPassengerDashboard(false, true);
                     else if (appState.role === 'driver') enterDriverDashboard(false, true);
                     else if (appState.role === 'merchant' && typeof enterMerchantDashboard === 'function') enterMerchantDashboard(false, true);
-                    if (!window.__openedFromNotifClick) restoreSavedUiPosition();
+                    if (!window.__openedFromNotifClick && appState.role && appState.userData) restoreSavedUiPosition();
                 }
             }
             if (window.__openedFromNotifClick) {
@@ -10036,41 +10048,175 @@
             return results.find(Boolean) || null;
         }
 
+        function isValidPaxEmail(val) {
+            return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(val || '').trim().toLowerCase());
+        }
+
+        function normalizePaxWaDigits(val) {
+            return String(val || '').replace(/\D/g, '');
+        }
+
+        function getPassengerProfileValidation(paxData) {
+            const p = paxData && typeof paxData === 'object' ? paxData : {};
+            const email = String(p.email || '').trim().toLowerCase();
+            const hasGoogleId = Boolean(String(p.googleUid || '').trim() || String(p.authUid || '').trim());
+            const missingGoogle = !(isValidPaxEmail(email) && hasGoogleId);
+            const name = String(p.name || p.fullName || '').trim();
+            const nameLower = name.toLowerCase();
+            const missingName = name.length < 2 || ['penumpang', 'pengguna', 'user', '-'].includes(nameLower);
+            const waDigits = normalizePaxWaDigits(p.wa || p.phone || p.no_hp || '');
+            const missingWa = waDigits.length < 8 || waDigits.length > 16;
+            const ok = !missingGoogle && !missingName && !missingWa;
+            let reason = '';
+            if (missingGoogle) {
+                reason = 'Akun Penumpang wajib login menggunakan Akun Google yang aktif.';
+            } else if (missingName && missingWa) {
+                reason = 'Lengkapi Nama lengkap dan Nomor WhatsApp aktif untuk melanjutkan.';
+            } else if (missingName) {
+                reason = 'Nama lengkap Penumpang minimal 2 karakter wajib diisi.';
+            } else if (missingWa) {
+                reason = 'Nomor WhatsApp aktif Penumpang (minimal 8 digit) wajib diisi.';
+            }
+            return { ok, missingGoogle, missingName, missingWa, reason, email, name, waDigits };
+        }
+
+        function isPassengerProfileComplete(paxData) {
+            return getPassengerProfileValidation(paxData).ok;
+        }
+
+        function normalizeIndonesianWa(waDigits) {
+            const d = String(waDigits || '').replace(/\D/g, '');
+            if (d.startsWith('62')) return '0' + d.slice(2);
+            if (d.startsWith('8')) return '0' + d;
+            return d;
+        }
+
+        function enforcePassengerAuthOrReset(paxData = appState.userData, opts = {}) {
+            if (isAccountSuspendedData(paxData)) return true;
+            const check = getPassengerProfileValidation(paxData);
+            if (check.ok) return true;
+
+            try { if (unsubPassengerDoc) { unsubPassengerDoc(); unsubPassengerDoc = null; } } catch (_) {}
+            try { if (typeof stopUserIncomingCallWatcher === 'function') stopUserIncomingCallWatcher(); } catch (_) {}
+
+            ['modal-order-form', 'modal-food-home', 'modal-food-item-detail', 'modal-food-checkout', 'modal-food-share', 'modal-account-history', 'modal-about-app', 'modal-activity', 'modal-chat-contacts', 'modal-chat-history-popup'].forEach((mid) => {
+                try { closeModal(mid); } catch (_) {}
+            });
+            document.getElementById('view-passenger')?.classList.add('hidden');
+            document.getElementById('view-driver')?.classList.add('hidden');
+            document.getElementById('view-merchant')?.classList.add('hidden');
+            document.getElementById('view-landing')?.classList.remove('hidden');
+
+            const existingDoc = (opts && opts.existingDoc && typeof opts.existingDoc === 'object') ? opts.existingDoc : (paxData && typeof paxData === 'object' ? paxData : {});
+            if (check.missingGoogle) {
+                pendingPassengerGoogleAuth = null;
+                appState.role = null;
+                appState.userData = null;
+                appState.activeOrderId = null;
+                appState.activeOrderData = null;
+                if (typeof clearSessionState === 'function') clearSessionState();
+                isLoggingOut = false;
+                switchPaxAuthStep('google');
+                setPaxAuthNotice('Sesi Penumpang lama ditutup. Wajib login dengan Akun Google serta melengkapi Nama dan Nomor WhatsApp aktif.', 'error');
+            } else {
+                const authUuid = [existingDoc.authUid, currentUserAuth?.uid, existingDoc.googleUid].find(isUuidFormat) || '';
+                pendingPassengerGoogleAuth = {
+                    ok: true,
+                    uid: String(existingDoc.googleUid || existingDoc.authUid || '').trim(),
+                    email: check.email,
+                    displayName: String(existingDoc.name || '').trim(),
+                    photoUrl: String(existingDoc.photoUrl || '').trim(),
+                    supabaseUserId: authUuid,
+                    existingPaxId: String(existingDoc.id || '').trim(),
+                    existingPaxDoc: { ...existingDoc }
+                };
+                appState.role = null;
+                appState.userData = null;
+                if (typeof clearSessionState === 'function') clearSessionState();
+                isLoggingOut = false;
+                const nameEl = document.getElementById('input-pax-name');
+                const waEl = document.getElementById('input-pax-wa');
+                if (nameEl) nameEl.value = check.missingName ? '' : check.name;
+                if (waEl) waEl.value = check.missingWa ? '' : normalizeIndonesianWa(check.waDigits);
+                switchPaxAuthStep('register', pendingPassengerGoogleAuth);
+                setPaxAuthNotice(check.reason || 'Lengkapi Nama dan Nomor WhatsApp aktif sebelum masuk.', 'error');
+            }
+            openModal('modal-passenger-auth');
+            return false;
+        }
+
+        function ensurePassengerCompleteForAction() {
+            if (appState.role !== 'passenger') return true;
+            if (isAccountSuspendedData(appState.userData)) {
+                showAccountSuspendedLock(appState.userData);
+                return false;
+            }
+            return enforcePassengerAuthOrReset(appState.userData, { reason: 'action_guard' });
+        }
+
         async function completePassengerLoginSession(paxDoc, googleUser = null) {
             isLoggingOut = false;
             const cleanPax = { ...(paxDoc || {}) };
             const paxServer = cleanPax.server ? String(cleanPax.server).trim() : DEFAULT_ACCOUNT_SERVER;
             const authUuid = [googleUser?.supabaseUserId, currentUserAuth?.uid, cleanPax.authUid].find(isUuidFormat) || '';
+            const rawWa = String(cleanPax.wa || cleanPax.phone || cleanPax.no_hp || '').trim();
             const mergedPax = {
                 ...cleanPax,
                 server: paxServer,
-                ...(googleUser?.uid && !cleanPax.googleUid ? { googleUid: String(googleUser.uid).trim() } : {}),
-                ...(googleUser?.email && !cleanPax.email ? { email: String(googleUser.email).trim().toLowerCase() } : {}),
+                ...(googleUser?.uid ? { googleUid: String(googleUser.uid).trim() } : {}),
+                ...(googleUser?.email ? { email: String(googleUser.email).trim().toLowerCase() } : {}),
                 ...(googleUser?.photoUrl && !cleanPax.photoUrl ? { photoUrl: String(googleUser.photoUrl).trim() } : {}),
-                ...(authUuid && !cleanPax.authUid ? { authUid: authUuid } : {}),
-                ...(cleanPax.wa && !cleanPax.phone ? { phone: cleanPax.wa } : {}),
-                ...(cleanPax.phone && !cleanPax.wa ? { wa: cleanPax.phone } : {}),
+                ...(authUuid ? { authUid: authUuid } : {}),
+                ...(rawWa ? { wa: rawWa, phone: rawWa } : {}),
                 lastLoginMethod: 'google',
                 lastSeen: Date.now()
             };
+
+            if (!isAccountSuspendedData(mergedPax)) {
+                const check = getPassengerProfileValidation(mergedPax);
+                if (!check.ok) {
+                    pendingPassengerGoogleAuth = {
+                        ...(googleUser || {}),
+                        ok: true,
+                        uid: String(mergedPax.googleUid || googleUser?.uid || authUuid || '').trim(),
+                        email: String(mergedPax.email || googleUser?.email || '').trim().toLowerCase(),
+                        displayName: String(googleUser?.displayName || mergedPax.name || '').trim(),
+                        photoUrl: String(mergedPax.photoUrl || googleUser?.photoUrl || '').trim(),
+                        supabaseUserId: authUuid,
+                        existingPaxId: String(mergedPax.id || '').trim(),
+                        existingPaxDoc: { ...mergedPax }
+                    };
+                    const nameEl = document.getElementById('input-pax-name');
+                    const waEl = document.getElementById('input-pax-wa');
+                    if (nameEl) nameEl.value = check.missingName ? String(googleUser?.displayName || '').trim() : check.name;
+                    if (waEl) waEl.value = check.missingWa ? '' : normalizeIndonesianWa(check.waDigits);
+                    switchPaxAuthStep('register', pendingPassengerGoogleAuth);
+                    setPaxAuthNotice(check.reason || 'Lengkapi Nama dan Nomor WhatsApp aktif untuk masuk.', 'info');
+                    openModal('modal-passenger-auth');
+                    return false;
+                }
+            }
+
             const paxFcmToken = getNativeFcmToken();
             if (paxFcmToken) mergedPax.fcmToken = paxFcmToken;
 
-            appState.role = 'passenger';
-            appState.userData = mergedPax;
-            appState.location.server = paxServer;
-            pendingPassengerGoogleAuth = null;
-            saveSessionState();
-            refreshNativeFcmToken();
-
-            if (mergedPax.id) {
-                rtdbMirrorGenericDoc('passengers', mergedPax.id, mergedPax).catch(() => {});
+            if (mergedPax.id && (!cleanPax.googleUid || !cleanPax.email || !cleanPax.authUid)) {
+                await syncWebFirebaseAuthWithGoogle(googleUser).catch(() => null);
+                await writeGenericDocSafe('passengers', mergedPax.id, {
+                    name: mergedPax.name,
+                    wa: mergedPax.wa,
+                    phone: mergedPax.phone,
+                    ...(mergedPax.googleUid ? { googleUid: mergedPax.googleUid } : {}),
+                    ...(mergedPax.email ? { email: mergedPax.email } : {}),
+                    ...(mergedPax.photoUrl ? { photoUrl: mergedPax.photoUrl } : {}),
+                    ...(authUuid ? { authUid: authUuid } : {}),
+                    ...(paxFcmToken ? { fcmToken: paxFcmToken } : {}),
+                    lastLoginMethod: 'google',
+                    lastSeen: Date.now()
+                }, true);
+            } else if (mergedPax.id) {
                 Promise.race([
                     writeGenericDocSafe('passengers', mergedPax.id, {
-                        ...(mergedPax.googleUid ? { googleUid: mergedPax.googleUid } : {}),
-                        ...(mergedPax.email ? { email: mergedPax.email } : {}),
-                        ...(mergedPax.photoUrl ? { photoUrl: mergedPax.photoUrl } : {}),
-                        ...(authUuid ? { authUid: authUuid } : {}),
                         ...(paxFcmToken ? { fcmToken: paxFcmToken } : {}),
                         lastLoginMethod: 'google',
                         lastSeen: Date.now()
@@ -10079,8 +10225,18 @@
                 ]).catch(() => {});
             }
 
+            appState.role = 'passenger';
+            appState.userData = mergedPax;
+            appState.location.server = paxServer;
+            pendingPassengerGoogleAuth = null;
+            saveSessionState();
+            refreshNativeFcmToken();
+            rtdbMirrorGenericDoc('passengers', mergedPax.id, mergedPax).catch(() => {});
+            syncAccountTelemetryToAdmin(true).catch(() => {});
+
             closeModal('modal-passenger-auth');
             enterPassengerDashboard(false);
+            return true;
         }
 
         window.startPassengerGoogleAuth = async (btnEl = null) => {
@@ -10098,10 +10254,11 @@
                         return;
                     }
                     const cleanEmail = String(gRes.email || '').trim().toLowerCase();
-                    if (!cleanEmail) {
-                        setPaxAuthNotice('Email Akun Google tidak terbaca. Silakan coba akun lain.', 'error');
+                    if (!isValidPaxEmail(cleanEmail) || !(String(gRes.uid || '').trim() || String(gRes.supabaseUserId || '').trim())) {
+                        setPaxAuthNotice('Email atau ID Akun Google tidak terbaca lengkap. Silakan coba akun lain.', 'error');
                         return;
                     }
+                    await syncWebFirebaseAuthWithGoogle(gRes);
                     setPaxAuthNotice('Memeriksa akun Penumpang di server...', 'info');
                     const existingPax = await findPassengerByGoogleAccount(gRes.uid, cleanEmail, gRes);
                     if (existingPax) {
@@ -10128,69 +10285,85 @@
         };
 
         window.completePassengerGoogleRegistration = async (btnEl = null) => {
-            if (!pendingPassengerGoogleAuth || !pendingPassengerGoogleAuth.email) {
+            if (!pendingPassengerGoogleAuth || !isValidPaxEmail(pendingPassengerGoogleAuth.email) || !(String(pendingPassengerGoogleAuth.uid || '').trim() || String(pendingPassengerGoogleAuth.supabaseUserId || '').trim())) {
                 setPaxAuthNotice('Silakan pilih Akun Google terlebih dahulu.', 'error');
                 switchPaxAuthStep('google');
                 return;
             }
             const nameInput = String(document.getElementById('input-pax-name')?.value || '').trim();
             const waRaw = String(document.getElementById('input-pax-wa')?.value || '').trim();
-            const waDigits = waRaw.replace(/\D/g, '');
-            if (nameInput.length < 2) {
-                setPaxAuthNotice('Nama lengkap minimal 2 karakter.', 'error');
+            const waDigits = normalizePaxWaDigits(waRaw);
+            if (nameInput.length < 2 || ['penumpang', 'pengguna', 'user', '-'].includes(nameInput.toLowerCase())) {
+                setPaxAuthNotice('Nama lengkap minimal 2 karakter wajib diisi.', 'error');
                 return showDialog('Nama Diperlukan', 'Silakan masukkan nama lengkap Anda terlebih dahulu.', 'error');
             }
-            if (waDigits.length < 8) {
-                setPaxAuthNotice('Masukkan nomor WhatsApp aktif yang valid (minimal 8 digit).', 'error');
+            if (waDigits.length < 8 || waDigits.length > 16) {
+                setPaxAuthNotice('Masukkan nomor WhatsApp aktif yang valid (8-16 digit).', 'error');
                 return showDialog('Nomor WhatsApp Tidak Valid', 'Silakan masukkan nomor WhatsApp aktif minimal 8 digit.', 'error');
             }
-            const normalizedWa = waDigits.startsWith('62')
-                ? ('0' + waDigits.slice(2))
-                : (waDigits.startsWith('8') ? ('0' + waDigits) : waDigits);
+            const normalizedWa = normalizeIndonesianWa(waDigits);
 
             await window.withFirebaseButtonLoading(btnEl, async () => {
-                isLoggingOut = false;
-                const gRes = pendingPassengerGoogleAuth;
-                const paxId = 'PAX-' + generateRandomCode(6);
-                const currentLoc = getCurrentLocationLabel();
-                const paxFcmToken = getNativeFcmToken();
-                const authUuid = [gRes.supabaseUserId, currentUserAuth?.uid, gRes.uid].find(isUuidFormat) || '';
-                const paxRecord = {
-                    id: paxId,
-                    name: nameInput,
-                    wa: normalizedWa,
-                    phone: normalizedWa,
-                    email: String(gRes.email).trim().toLowerCase(),
-                    googleUid: String(gRes.uid || '').trim(),
-                    ...(authUuid ? { authUid: authUuid } : {}),
-                    ...(gRes.photoUrl ? { photoUrl: String(gRes.photoUrl).trim() } : {}),
-                    lastLoginMethod: 'google',
-                    status: 'active',
-                    server: DEFAULT_ACCOUNT_SERVER,
-                    kecamatan: currentLoc,
-                    currentLocation: currentLoc,
-                    lat: appState.location.lat || -1.1167,
-                    lng: appState.location.lng || 100.7833,
-                    createdAt: Date.now(),
-                    lastSeen: Date.now(),
-                    ...(paxFcmToken ? { fcmToken: paxFcmToken } : {})
-                };
-                appState.role = 'passenger';
-                appState.userData = paxRecord;
-                appState.location.server = DEFAULT_ACCOUNT_SERVER;
-                pendingPassengerGoogleAuth = null;
-                saveSessionState();
-                refreshNativeFcmToken();
-                rtdbMirrorGenericDoc('passengers', paxId, paxRecord).catch(() => {});
-                await Promise.race([
-                    syncWebFirebaseAuthWithGoogle(gRes)
-                        .catch(() => null)
-                        .then(() => writeGenericDocSafe('passengers', paxId, paxRecord, true))
-                        .then(() => syncAccountTelemetryToAdmin(true).catch(() => {})),
-                    new Promise(r => setTimeout(r, 7000))
-                ]).catch(() => {});
-                closeModal('modal-passenger-auth');
-                enterPassengerDashboard(false);
+                try {
+                    const gRes = pendingPassengerGoogleAuth;
+                    await syncWebFirebaseAuthWithGoogle(gRes);
+                    if (window.SupabaseCompat && typeof window.SupabaseCompat.isConfigured === 'function' && window.SupabaseCompat.isConfigured()) {
+                        const tok = typeof window.SupabaseCompat.getValidAccessToken === 'function'
+                            ? await window.SupabaseCompat.getValidAccessToken().catch(() => '')
+                            : '';
+                        if (!tok) {
+                            setPaxAuthNotice('Sesi login Google belum valid. Silakan pilih ulang Akun Google Anda.', 'error');
+                            pendingPassengerGoogleAuth = null;
+                            switchPaxAuthStep('google');
+                            return;
+                        }
+                    }
+                    const existingDoc = (gRes.existingPaxDoc && typeof gRes.existingPaxDoc === 'object') ? gRes.existingPaxDoc : null;
+                    const paxId = String(gRes.existingPaxId || existingDoc?.id || ('PAX-' + generateRandomCode(6))).trim();
+                    const currentLoc = getCurrentLocationLabel();
+                    const paxFcmToken = getNativeFcmToken();
+                    const authUuid = [gRes.supabaseUserId, currentUserAuth?.uid, gRes.uid].find(isUuidFormat) || '';
+                    const paxServer = String(existingDoc?.server || DEFAULT_ACCOUNT_SERVER).trim() || DEFAULT_ACCOUNT_SERVER;
+                    const paxRecord = {
+                        ...(existingDoc || {}),
+                        id: paxId,
+                        name: nameInput,
+                        wa: normalizedWa,
+                        phone: normalizedWa,
+                        email: String(gRes.email).trim().toLowerCase(),
+                        googleUid: String(gRes.uid || authUuid).trim(),
+                        ...(authUuid ? { authUid: authUuid } : {}),
+                        ...(gRes.photoUrl ? { photoUrl: String(gRes.photoUrl).trim() } : {}),
+                        lastLoginMethod: 'google',
+                        status: existingDoc?.status || 'active',
+                        server: paxServer,
+                        kecamatan: currentLoc,
+                        currentLocation: currentLoc,
+                        lat: appState.location.lat || existingDoc?.lat || -1.1167,
+                        lng: appState.location.lng || existingDoc?.lng || 100.7833,
+                        createdAt: Number(existingDoc?.createdAt || Date.now()),
+                        lastSeen: Date.now(),
+                        ...(paxFcmToken ? { fcmToken: paxFcmToken } : {})
+                    };
+
+                    await writeGenericDocSafe('passengers', paxId, paxRecord, true);
+
+                    isLoggingOut = false;
+                    appState.role = 'passenger';
+                    appState.userData = paxRecord;
+                    appState.location.server = paxServer;
+                    pendingPassengerGoogleAuth = null;
+                    saveSessionState();
+                    refreshNativeFcmToken();
+                    rtdbMirrorGenericDoc('passengers', paxId, paxRecord).catch(() => {});
+                    syncAccountTelemetryToAdmin(true).catch(() => {});
+                    closeModal('modal-passenger-auth');
+                    enterPassengerDashboard(false);
+                } catch (err) {
+                    const msg = String(err?.message || 'Gagal menyimpan data akun Penumpang ke server.');
+                    setPaxAuthNotice(msg, 'error');
+                    showDialog('Gagal Menyimpan Akun', `${msg} Pastikan koneksi internet aktif dan Anda login dengan Akun Google yang sah.`, 'error');
+                }
             }, { fallbackId: 'btn-login-passenger', loadingText: 'Menyimpan Akun...' });
         };
 
@@ -10218,7 +10391,12 @@
                 }
                 const prevServer = appState.userData && appState.userData.server ? String(appState.userData.server) : DEFAULT_ACCOUNT_SERVER;
                 const nextServer = data.server ? String(data.server).trim() : prevServer;
-                appState.userData = { ...appState.userData, ...data, server: nextServer };
+                const merged = { ...appState.userData, ...data, server: nextServer };
+                if (!suspendedNow && !snap.metadata?.fromCache && !isPassengerProfileComplete(merged)) {
+                    enforcePassengerAuthOrReset(merged, { reason: 'live_sync', existingDoc: merged });
+                    return;
+                }
+                appState.userData = merged;
                 window.__appUserDataForCs = appState.userData;
                 appState.location.server = nextServer;
                 saveSessionState();
@@ -10245,6 +10423,9 @@
         }
 
         function enterPassengerDashboard(showLocationAlert = false, fromCacheRestore = false) {
+            if (!isAccountSuspendedData(appState.userData) && !enforcePassengerAuthOrReset(appState.userData, { reason: fromCacheRestore ? 'restore' : 'enter' })) {
+                return;
+            }
             document.getElementById('view-landing').classList.add('hidden');
             document.getElementById('view-driver').classList.add('hidden');
             document.getElementById('view-merchant')?.classList.add('hidden');
@@ -10545,6 +10726,7 @@
         }
 
         window.openOrderForm = (serviceType) => {
+            if (!ensurePassengerCompleteForAction()) return;
             if (hasOngoingOrderTransaction()) {
                 if (appState.activeOrderData && ['accepted', 'arrived'].includes(appState.activeOrderData.status)) {
                     updateActiveDrawerUI(appState.activeOrderData);
@@ -10568,6 +10750,7 @@
 
         window.submitPassengerOrder = async (btnEl = null) => {
             if (isSubmittingPassengerOrder) return;
+            if (!ensurePassengerCompleteForAction()) return;
             if (hasOngoingOrderTransaction()) {
                 closeModal('modal-order-form');
                 return showDialog('Transaksi Berjalan', 'Anda masih memiliki pesanan aktif. Selesaikan terlebih dahulu sebelum membuat transaksi baru.', 'error');
@@ -10755,7 +10938,9 @@
                         ? selectedOrderDestination
                         : null;
                     const orderData = {
-                        trxId, paxId: appState.userData.id, paxName: appState.userData.name, paxLat, paxLng,
+                        trxId, paxId: appState.userData.id, paxName: appState.userData.name,
+                        paxWa: String(appState.userData.wa || appState.userData.phone || '').trim(),
+                        paxLat, paxLng,
                         server: paxServer, kecamatan: currentLocLabel, currentLocation: currentLocLabel,
                         serviceType: appState.selectedService, vehicleNeeded, pickup, destination, fare,
                         ...(destMeta ? {
@@ -19607,6 +19792,7 @@
         }
 
         window.openFoodCatalog = () => {
+            if (!ensurePassengerCompleteForAction()) return;
             if (appState.activeOrderId && appState.activeOrderData && isFoodOrderService(appState.activeOrderData)) {
                 syncPassengerFoodModalForOrder(appState.activeOrderData, false);
                 return;
@@ -20380,6 +20566,7 @@
         }
 
         window.openFoodCheckout = () => {
+            if (!ensurePassengerCompleteForAction()) return;
             if (!isFoodFeatureCurrentlyOnline()) {
                 return showDialog('Food Offline', FOOD_OFFLINE_MESSAGE, 'info');
             }
@@ -20441,6 +20628,7 @@
 
         window.submitFoodOrder = async (btnEl = null) => {
             if (isSubmittingPassengerOrder) return;
+            if (!ensurePassengerCompleteForAction()) return;
             if (!isFoodFeatureCurrentlyOnline()) {
                 return showDialog('Food Offline', FOOD_OFFLINE_MESSAGE, 'info');
             }

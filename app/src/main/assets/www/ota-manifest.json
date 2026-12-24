@@ -1,5 +1,5 @@
 {
-  "version": "3.1.9",
+  "version": "3.2.0",
   "minNativeVersionCode": 3,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
@@ -7,6 +7,6 @@
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v3.1.9 • Login Google Penumpang, Navigasi Maps Food & Menu Tentang",
-  "message": "Login Penumpang kini wajib via Akun Google (lengkapi Nama & WhatsApp untuk akun baru), laci orderan Food Driver memiliki tombol navigasi Google Maps ke Merchant & GPS terkunci pembeli, dan menu Tentang tersedia di Pengaturan semua akun."
+  "title": "Gageh Surian v3.2.0 • Wajib Login Google & Data Lengkap Penumpang",
+  "message": "Menutup seluruh celah bypass login Penumpang: sesi lama tanpa Google/Nama/WhatsApp otomatis diminta login ulang, akun Google yang datanya belum lengkap wajib mengisi Nama & WA aktif, serta wajib simpan ke server sebelum masuk dashboard atau memesan."
 }
