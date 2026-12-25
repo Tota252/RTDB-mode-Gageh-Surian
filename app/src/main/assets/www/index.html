@@ -48,6 +48,32 @@
         .animate-radar-sweep {
             animation: radar-sweep 2.4s linear infinite;
         }
+        @keyframes paxPopupIn {
+            0% { transform: scale(0.9) translateY(18px); opacity: 0; }
+            65% { transform: scale(1.015) translateY(-2px); opacity: 1; }
+            100% { transform: scale(1) translateY(0); opacity: 1; }
+        }
+        .animate-pax-popup-in {
+            animation: paxPopupIn 0.34s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+        }
+        @keyframes paxRadarOrbit {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        .animate-pax-radar-orbit {
+            animation: paxRadarOrbit 3.4s linear infinite;
+        }
+        .animate-pax-radar-orbit-slow {
+            animation: paxRadarOrbit 5.2s linear infinite reverse;
+        }
+        @keyframes paxRadarBar {
+            0% { transform: translateX(-110%); }
+            100% { transform: translateX(290%); }
+        }
+        .animate-pax-radar-bar {
+            width: 38%;
+            animation: paxRadarBar 1.35s ease-in-out infinite;
+        }
         @keyframes slideUp {
             0% { transform: translateY(28px) scale(0.95); opacity: 0; }
             100% { transform: translateY(0) scale(1); opacity: 1; }
@@ -411,22 +437,6 @@
                             <span class="text-[10px] text-slate-500">Pesan Makanan</span>
                         </button>
                     </div>
-                </div>
-            </div>
-
-            <div id="pax-searching-box" class="hidden px-6 mt-6">
-                <div class="bg-white rounded-3xl p-6 shadow-md border border-emerald-100 text-center relative overflow-hidden">
-                    <div class="relative w-20 h-20 mx-auto mb-4 flex items-center justify-center">
-                        <div class="absolute inset-0 bg-emerald-400 rounded-full animate-pulse-ring"></div>
-                        <div class="w-14 h-14 bg-emerald-600 text-white rounded-full flex items-center justify-center text-xl relative z-10 shadow-lg">
-                            <i class="fas fa-satellite-dish"></i>
-                        </div>
-                    </div>
-                    <h4 class="font-bold text-base text-slate-800">Mencari Driver Terdekat...</h4>
-                    <p id="pax-search-detail" class="text-xs text-slate-500 mt-1">Menghubungkan ke driver di server akun Anda</p>
-                    <button type="button" id="btn-cancel-search" onclick="cancelPassengerSearch(this)" class="mt-4 px-5 py-2 rounded-full bg-rose-100 text-rose-600 font-bold text-xs hover:bg-rose-200 transition">
-                        Batalkan Pencarian
-                    </button>
                 </div>
             </div>
 
@@ -2260,6 +2270,48 @@
         </div>
     </div>
 
+    <!-- 4B. POP-UP ANIMASI MENCARI DRIVER (PENUMPANG) -->
+    <div id="pax-searching-box" role="dialog" aria-modal="true" aria-labelledby="pax-search-title" class="hidden fixed inset-0 bg-slate-950/75 backdrop-blur-sm z-[64] flex items-center justify-center p-5 overflow-y-auto animate-backdrop-fade">
+        <div class="bg-white w-full max-w-sm rounded-[2rem] p-6 my-auto shadow-2xl border border-emerald-200/90 text-center relative overflow-hidden animate-pax-popup-in">
+            <div class="absolute inset-x-0 top-0 h-1.5 bg-gradient-to-r from-emerald-500 via-teal-400 to-emerald-600"></div>
+            <div class="relative w-32 h-32 mx-auto mt-1 mb-4 flex items-center justify-center">
+                <div class="absolute inset-2 rounded-full bg-emerald-400/20 blur-xl"></div>
+                <div class="absolute inset-1 rounded-full border border-emerald-200/90"></div>
+                <div class="absolute inset-0 bg-emerald-400/35 rounded-full animate-pulse-ring"></div>
+                <div class="absolute inset-5 bg-emerald-500/25 rounded-full animate-pulse-ring" style="animation-delay: 0.9s;"></div>
+                <div class="absolute inset-2 rounded-full border-2 border-dashed border-emerald-400/75 animate-radar-sweep"></div>
+                <div class="absolute inset-3 rounded-full overflow-hidden animate-radar-sweep">
+                    <div class="w-1/2 h-1/2 bg-gradient-to-tr from-emerald-500/45 to-transparent origin-bottom-right rounded-tl-full"></div>
+                </div>
+                <div class="absolute inset-0 animate-pax-radar-orbit pointer-events-none">
+                    <span class="absolute top-1.5 left-1/2 -translate-x-1/2 w-3 h-3 rounded-full bg-emerald-500 border-2 border-white shadow-md"></span>
+                </div>
+                <div class="absolute inset-4 animate-pax-radar-orbit-slow pointer-events-none">
+                    <span class="absolute bottom-1 right-2 w-2.5 h-2.5 rounded-full bg-amber-400 border-2 border-white shadow"></span>
+                </div>
+                <div class="w-16 h-16 bg-gradient-to-br from-emerald-500 to-teal-700 text-white rounded-full flex items-center justify-center text-2xl relative z-10 shadow-xl ring-4 ring-emerald-100">
+                    <i class="fas fa-satellite-dish animate-pulse"></i>
+                </div>
+            </div>
+            <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold uppercase tracking-wider mb-2">
+                <span class="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
+                <span>Radar Pencarian Aktif</span>
+            </div>
+            <h4 id="pax-search-title" class="font-extrabold text-lg text-slate-900 leading-snug">Mencari Driver Terdekat...</h4>
+            <div class="mt-3 px-4 py-3 rounded-2xl bg-emerald-50/80 border border-emerald-100 min-h-[54px] flex items-center justify-center">
+                <p id="pax-search-detail" class="text-xs font-semibold text-slate-700 leading-relaxed">Menghubungkan ke driver di server akun Anda</p>
+            </div>
+            <div class="mt-3 h-1.5 w-full rounded-full bg-emerald-100 overflow-hidden">
+                <div class="h-full rounded-full bg-gradient-to-r from-emerald-400 via-emerald-600 to-teal-500 animate-pax-radar-bar"></div>
+            </div>
+            <p class="text-[11px] text-slate-400 mt-2.5">Mohon tunggu, sistem menghubungi driver terdekat otomatis.</p>
+            <button type="button" id="btn-cancel-search" onclick="cancelPassengerSearch(this)" class="mt-5 w-full min-h-[48px] px-5 py-3 rounded-2xl bg-rose-50 hover:bg-rose-100 active:scale-[0.98] border border-rose-200 text-rose-600 font-extrabold text-sm flex items-center justify-center gap-2 shadow-sm transition">
+                <i class="fas fa-circle-xmark text-base"></i>
+                <span>Batalkan Pencarian</span>
+            </button>
+        </div>
+    </div>
+
     <!-- 5. POP-UP DRIVER DITEMUKAN (AUTO-CLOSE 4 DETIK) -->
     <div id="modal-food-driver-found" class="hidden fixed inset-0 bg-slate-950/85 z-[68] flex items-center justify-center p-4">
         <div class="bg-white w-full max-w-md rounded-3xl p-6 animate-slide-up shadow-2xl border-2 border-emerald-400 text-center space-y-4">
@@ -2879,7 +2931,8 @@
                 'modal-food-driver-found', 'modal-food-qris', 'modal-food-progress',
                 'modal-merchant-menu-form', 'modal-merchant-order-popup',
                 'modal-merchant-active-orders', 'modal-merchant-order-drawer',
-                'modal-merchant-register-form', 'modal-merchant-auth', 'modal-square-cropper'
+                'modal-merchant-register-form', 'modal-merchant-auth', 'modal-square-cropper',
+                'pax-searching-box'
             ];
             const anyOverlayOpen = modalIdsToHideFloat.some(id => !document.getElementById(id)?.classList.contains('hidden'));
             if (csBtn) {
@@ -2890,6 +2943,21 @@
                 merchAddBtn.classList.toggle('hidden', Boolean(merchViewHidden || anyOverlayOpen));
             }
         };
+        (function observePaxSearchingPopup() {
+            const box = document.getElementById('pax-searching-box');
+            if (!box || typeof MutationObserver === 'undefined') return;
+            const sync = () => {
+                const isOpen = !box.classList.contains('hidden');
+                if (isOpen && typeof window.closeBroadcastModal === 'function') {
+                    try { window.closeBroadcastModal(); } catch (_) {}
+                }
+                if (typeof window.syncFloatingCsVisibility === 'function') {
+                    window.syncFloatingCsVisibility();
+                }
+            };
+            const obs = new MutationObserver(sync);
+            obs.observe(box, { attributes: true, attributeFilter: ['class'] });
+        })();
         window.syncMerchantSettingsMenuButton = function() {
             const btn = document.getElementById('btn-settings-menu-merchant-active-orders');
             if (btn) btn.classList.toggle('hidden', appState.role !== 'merchant');
@@ -3295,6 +3363,10 @@
             }
             const merchPendingActEl = document.getElementById('modal-merchant-pending-activation');
             if (merchPendingActEl && !merchPendingActEl.classList.contains('hidden')) {
+                return true;
+            }
+            const paxSearchEl = document.getElementById('pax-searching-box');
+            if (paxSearchEl && !paxSearchEl.classList.contains('hidden')) {
                 return true;
             }
             const modalOrder = [
@@ -4444,7 +4516,7 @@
             return { code, name };
         }
 
-        const BUNDLED_OTA_VERSION = '3.2.0';
+        const BUNDLED_OTA_VERSION = '3.2.1';
 
         function getAppRuntimeVersionMeta() {
             const { code, name } = getAppVersionInfo();
@@ -5148,7 +5220,7 @@
                 'modal-incoming-order', 'modal-merchant-order-popup', 'modal-voice-call', 'modal-dialog',
                 'modal-square-cropper', 'modal-driver-register-form', 'modal-merchant-register-form',
                 'modal-chat-drawer', 'modal-active-detail', 'modal-merchant-order-drawer',
-                'modal-merchant-active-orders', 'modal-food-progress', 'modal-food-qris', 'modal-food-driver-found'
+                'modal-merchant-active-orders', 'modal-food-progress', 'modal-food-qris', 'modal-food-driver-found', 'pax-searching-box'
             ];
             for (const id of blockIds) {
                 const el = document.getElementById(id);

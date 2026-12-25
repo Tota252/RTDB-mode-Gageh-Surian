@@ -1,5 +1,5 @@
 {
-  "version": "3.2.0",
+  "version": "3.2.1",
   "minNativeVersionCode": 3,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
@@ -7,6 +7,6 @@
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v3.2.0 • Wajib Login Google & Data Lengkap Penumpang",
-  "message": "Menutup seluruh celah bypass login Penumpang: sesi lama tanpa Google/Nama/WhatsApp otomatis diminta login ulang, akun Google yang datanya belum lengkap wajib mengisi Nama & WA aktif, serta wajib simpan ke server sebelum masuk dashboard atau memesan."
+  "title": "Gageh Surian v3.2.1 • Pop-Up Animasi Mencari Driver",
+  "message": "Jendela mencari driver di akun Penumpang kini tampil sebagai pop-up radar animasi lengkap dengan tombol Batalkan Pencarian di dalamnya."
 }
