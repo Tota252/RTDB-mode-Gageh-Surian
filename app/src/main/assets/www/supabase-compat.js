@@ -173,13 +173,19 @@
   }
 
   function loadSession() {
-    if (memorySession && memorySession.accessToken) return memorySession;
+    const nowMs = Date.now();
+    if (memorySession && memorySession.accessToken && memorySession.expiresAtMs - nowMs > 60000) {
+      return memorySession;
+    }
+    let best = (memorySession && memorySession.accessToken) ? memorySession : null;
     if (hasNativeBridge() && typeof global.AndroidBridge.getSupabaseSessionJson === 'function') {
       try {
         const raw = global.AndroidBridge.getSupabaseSessionJson();
         if (raw) {
           const norm = normalizeSession(JSON.parse(raw));
-          if (norm) { memorySession = norm; return norm; }
+          if (norm && (!best || norm.expiresAtMs >= best.expiresAtMs)) {
+            best = norm;
+          }
         }
       } catch (_) {}
     }
@@ -187,8 +193,14 @@
     if (stored) {
       try {
         const norm = normalizeSession(JSON.parse(stored));
-        if (norm) { memorySession = norm; return norm; }
+        if (norm && (!best || norm.expiresAtMs >= best.expiresAtMs)) {
+          best = norm;
+        }
       } catch (_) {}
+    }
+    if (best) {
+      memorySession = best;
+      return best;
     }
     return null;
   }
@@ -582,7 +594,15 @@
     return { blob: new Blob([arr], { type: mime }), mime, ext };
   }
 
-  async function uploadDataUrl(dataUrl, bucket, objectPath) {
+  function getJwtSubjectIfValid(tok) {
+    if (!isJwtToken(tok)) return '';
+    const payload = parseJwtPayload(tok);
+    if (!payload) return '';
+    if (payload.exp && Number(payload.exp) * 1000 <= Date.now() + 5000) return '';
+    return String(payload.sub || '').trim();
+  }
+
+  async function uploadDataUrl(dataUrl, bucket, objectPath, opts = {}) {
     const parsed = dataUrlToBlob(dataUrl);
     if (!parsed) throw new Error('Format data gambar tidak valid untuk diunggah.');
     const cfg = getConfig();
@@ -590,23 +610,41 @@
       throw new Error('Konfigurasi server penyimpanan (Supabase URL / Key) belum lengkap.');
     }
     const cleanPath = String(objectPath || '').replace(/^\/+/, '');
-    const fullPath = cleanPath.endsWith(`.${parsed.ext}`) ? cleanPath : `${cleanPath}.${parsed.ext}`;
+    const baseFullPath = cleanPath.endsWith(`.${parsed.ext}`) ? cleanPath : `${cleanPath}.${parsed.ext}`;
+    const useUpsertInitial = opts.upsert !== false;
+    let activePath = baseFullPath;
+    let useUpsert = useUpsertInitial;
     let refreshedOnce = false;
+    let triedAnonPublicFallback = false;
 
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const tok = await getValidAccessToken();
-      const bearer = isJwtToken(tok) ? tok : (isJwtToken(cfg.publishableKey) ? cfg.publishableKey : '');
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const tok = await getValidAccessToken(false);
+      const jwtSub = getJwtSubjectIfValid(tok);
+      const pathParts = activePath.split('/');
+      const firstSeg = pathParts[0] || '';
+      const isUuidPrefix = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(firstSeg);
+      const restPath = pathParts.slice(1).join('/');
+
+      if (bucket === PUBLIC_BUCKET && isUuidPrefix && restPath && jwtSub !== firstSeg) {
+        activePath = jwtSub ? `${jwtSub}/${restPath}` : `anon/${restPath}`;
+      }
+
+      const bearer = jwtSub ? tok : (isJwtToken(cfg.publishableKey) ? cfg.publishableKey : '');
       const hdr = {
         'apikey': cfg.publishableKey,
         'Content-Type': parsed.mime,
-        'x-upsert': 'true',
         'cache-control': bucket === PUBLIC_BUCKET ? '31536000' : '3600',
       };
-      if (bearer) hdr['Authorization'] = `Bearer ${bearer}`;
+      if (useUpsert) hdr['x-upsert'] = 'true';
+      if (bearer && !(bucket === PUBLIC_BUCKET && activePath.startsWith('anon/'))) {
+        hdr['Authorization'] = `Bearer ${bearer}`;
+      } else if (isJwtToken(cfg.publishableKey)) {
+        hdr['Authorization'] = `Bearer ${cfg.publishableKey}`;
+      }
       const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const tid = ac ? setTimeout(() => { try { ac.abort(); } catch (_) {} }, 25000) : null;
       try {
-        const resp = await fetch(`${cfg.url}/storage/v1/object/${bucket}/${fullPath}`, {
+        const resp = await fetch(`${cfg.url}/storage/v1/object/${bucket}/${activePath}`, {
           method: 'POST',
           headers: hdr,
           body: parsed.blob,
@@ -619,13 +657,26 @@
             const j = txt ? JSON.parse(txt) : null;
             if (j && (j.message || j.error)) errMsg = j.message || j.error;
           } catch (_) {}
-          if (resp.status === 401 && !refreshedOnce && loadSession()?.refreshToken) {
+          const isRlsErr = (resp.status === 400 || resp.status === 403) && /row-level security|unauthorized|policy/i.test(String(errMsg || ''));
+          if ((resp.status === 401 || isRlsErr) && !refreshedOnce && loadSession()?.refreshToken) {
             refreshedOnce = true;
             const renewed = await refreshAccessToken().catch(() => null);
-            if (renewed?.accessToken) continue;
+            if (renewed?.accessToken) {
+              const newSub = getJwtSubjectIfValid(renewed.accessToken);
+              if (bucket === PUBLIC_BUCKET && newSub && restPath) {
+                activePath = `${newSub}/${restPath}`;
+              }
+              continue;
+            }
+          }
+          if (isRlsErr && bucket === PUBLIC_BUCKET && !triedAnonPublicFallback && restPath) {
+            triedAnonPublicFallback = true;
+            useUpsert = false;
+            activePath = `anon/${restPath}`;
+            continue;
           }
           const detail = String(errMsg || resp.statusText || 'Unknown error').slice(0, 140);
-          throw new Error(`Upload foto gagal [HTTP ${resp.status}] (${bucket}/${fullPath}): ${detail}`);
+          throw new Error(`Upload foto gagal [HTTP ${resp.status}] (${bucket}/${activePath}): ${detail}`);
         }
         const rawText = await resp.text().catch(() => '');
         if (rawText) {
@@ -639,9 +690,9 @@
           }
         }
         if (bucket === PUBLIC_BUCKET) {
-          return `${cfg.url}/storage/v1/object/public/${PUBLIC_BUCKET}/${fullPath}`;
+          return `${cfg.url}/storage/v1/object/public/${PUBLIC_BUCKET}/${activePath}`;
         }
-        return fullPath;
+        return activePath;
       } catch (err) {
         if (err?.name === 'AbortError') {
           throw new Error('Upload foto timeout (koneksi lambat). Silakan coba lagi.');
@@ -839,13 +890,15 @@
     if (typeof obj === 'string') {
       if (obj.startsWith('data:image/')) {
         if (uploadDedup.has(obj)) return uploadDedup.get(obj);
-        const sess = loadSession();
+        const tok = await getValidAccessToken().catch(() => '');
+        const jwtSub = getJwtSubjectIfValid(tok);
         const sensitive = PRIVATE_FIELD_RE.test(prefix) || table === 'topups' || table === 'order_messages' || (table === 'orders' && /proof|bukti/i.test(prefix));
-        const folder = sess?.userId || (sensitive ? 'pax' : 'anon');
+        const folder = jwtSub || (sensitive ? 'pax' : 'anon');
         const bucket = sensitive ? PRIVATE_BUCKET : PUBLIC_BUCKET;
         const cleanField = sanitizeStorageSegment(prefix || 'img');
-        const path = `${folder}/${sanitizeStorageSegment(table)}/${sanitizeStorageSegment(docId)}/${cleanField}_${Date.now()}`;
-        const uploaded = await uploadDataUrl(obj, bucket, path);
+        const randSuffix = Math.random().toString(36).slice(2, 6);
+        const path = `${folder}/${sanitizeStorageSegment(table)}/${sanitizeStorageSegment(docId)}/${cleanField}_${Date.now()}_${randSuffix}`;
+        const uploaded = await uploadDataUrl(obj, bucket, path, { upsert: false });
         uploadDedup.set(obj, uploaded);
         return uploaded;
       }
