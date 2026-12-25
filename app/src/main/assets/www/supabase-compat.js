@@ -515,13 +515,14 @@
             else if (pgHint) msg = pgHint;
           } catch (_) {}
 
-          if (resp.status === 401 && !refreshedAuthOnce && loadSession()?.refreshToken) {
+          const methodUpper = String(options.method || 'GET').toUpperCase();
+          const isRlsMsg = pgCode === '42501' || /row-level security/i.test(msg);
+          if ((resp.status === 401 || resp.status === 403 || isRlsMsg) && !refreshedAuthOnce && loadSession()?.refreshToken) {
             refreshedAuthOnce = true;
             const renewed = await refreshAccessToken().catch(() => null);
             if (renewed?.accessToken) continue;
           }
 
-          const methodUpper = String(options.method || 'GET').toUpperCase();
           const isStaleJwtMsg = /jwt|expired|session_not_found|session from session_id|invalid claim|bad_jwt/i.test(msg)
             && !/api key|apikey|secret/i.test(msg);
           if (resp.status === 401 && isStaleJwtMsg && methodUpper === 'GET' && !options.noAnonFallback && !anonFallbackUsed && attempt < maxAttempts - 1) {
@@ -535,13 +536,16 @@
             continue;
           }
 
-          const isPerm = resp.status === 401 || resp.status === 403 || pgCode === '42501' || /permission denied|row-level security/i.test(msg);
+          const isPerm = resp.status === 401 || resp.status === 403 || isRlsMsg || /permission denied/i.test(msg);
           if (isPerm) {
             console.error(`[Supabase Permission Error][table=${tableName}][HTTP ${resp.status}][code=${pgCode || '-'}] ${msg}${pgHint ? ' | hint: ' + pgHint : ''}`);
           }
-          const finalMsg = isPerm && !msg.toLowerCase().includes(tableName.toLowerCase())
+          let finalMsg = isPerm && !msg.toLowerCase().includes(tableName.toLowerCase())
             ? `${msg} (table: ${tableName})`
             : msg;
+          if (isPerm && isRlsMsg && methodUpper !== 'GET' && (tableName === 'merchants' || tableName === 'food_menus')) {
+            finalMsg = `${finalMsg} — Sesi Google akun Merchant tidak cocok atau sudah kedaluwarsa. Silakan Logout lalu Login ulang menggunakan Akun Google gerai Anda.`;
+          }
           const err = new Error(finalMsg);
           err.httpStatus = resp.status;
           err.table = tableName;

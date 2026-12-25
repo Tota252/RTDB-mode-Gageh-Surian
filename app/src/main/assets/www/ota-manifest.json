@@ -1,5 +1,5 @@
 {
-  "version": "3.2.2",
+  "version": "3.2.3",
   "minNativeVersionCode": 3,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
@@ -7,6 +7,6 @@
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v3.2.2 • Perbaikan Upload Foto Menu Merchant",
-  "message": "Perbaikan error RLS saat Merchant mengunggah foto menu baru: sinkronisasi sesi token otomatis, penyesuaian folder upload sesuai auth.uid(), dan pemulihan upload otomatis."
+  "title": "Gageh Surian v3.2.3 • Perbaikan RLS Menu & Toggle Merchant",
+  "message": "Perbaikan error RLS saat Merchant menyimpan menu baru dan mengubah status gerai ON/OFF: refresh sesi otomatis pada error 403/RLS serta panduan login ulang bila sesi Google gerai tidak cocok."
 }
