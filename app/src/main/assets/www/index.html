@@ -22755,11 +22755,12 @@
             }
             try {
                 await writeGenericDocSafe('food_menus', menuId, { isAvailable: avail, updatedAt: nowTs }, true);
-            } catch (_) {
+            } catch (err) {
                 if (target && prevAvail !== undefined) {
                     target.isAvailable = prevAvail;
                     renderMerchantMenuList();
                 }
+                showDialog('Gagal Mengubah Status Menu', `Terjadi kendala: ${err?.message || 'Sesi gerai tidak valid atau periksa koneksi internet.'}`, 'error');
             }
         };
 

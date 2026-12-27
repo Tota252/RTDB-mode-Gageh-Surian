@@ -220,11 +220,12 @@ object BackgroundFirestorePoller {
                             val nd = item.optJSONObject("data") ?: continue
                             val key = "sb_notif_$nid"
                             if (nid.isNotBlank() && !SessionPrefs.hasSeenEvent(appCtx, key)) {
-                                SessionPrefs.markEventSeen(appCtx, key)
                                 val title = nd.optString("title", "Info Gageh Surian")
                                 val msg = nd.optString("message", nd.optString("body", ""))
-                                if (msg.isNotBlank()) {
-                                    GagehNotificationEngine.notify(appCtx, title, msg, key, urgent = false)
+                                if (msg.isBlank()) {
+                                    SessionPrefs.markEventSeen(appCtx, key)
+                                } else if (GagehNotificationEngine.notify(appCtx, title, msg, key, urgent = false)) {
+                                    SessionPrefs.markEventSeen(appCtx, key)
                                 }
                             }
                         }
@@ -2392,10 +2393,9 @@ object BackgroundFirestorePoller {
                         if (reactAt > 0L) {
                             val reactKey = "pax-reactivated-${trxId}_${reactAt}${if (dSeq > 0L) "_$dSeq" else ""}"
                             GagehNotificationEngine.cancelOrderNotification(context, "pax-cancel-$trxId")
-                            if (SessionPrefs.markEventSeen(context, reactKey) &&
-                                (!SessionPrefs.isAppForeground || GagehNotificationEngine.isDeviceLockedOrScreenOff(context))
-                            ) {
-                                GagehNotificationEngine.notify(
+                            val shouldNotifyReact = !SessionPrefs.isAppForeground || GagehNotificationEngine.isDeviceLockedOrScreenOff(context)
+                            if (shouldNotifyReact && !SessionPrefs.hasSeenEvent(context, reactKey)) {
+                                val ok = GagehNotificationEngine.notify(
                                     context = context,
                                     title = "Orderan Diaktifkan Kembali!",
                                     body = "Pesanan $trxId diaktifkan kembali Admin Kontrol dan sedang diproses.",
@@ -2404,11 +2404,12 @@ object BackgroundFirestorePoller {
                                     payloadJson = bestOrder.toString(),
                                     type = "order_reactivated"
                                 )
+                                if (ok) SessionPrefs.markEventSeen(context, reactKey)
                             }
                         }
                         if ((st == "accepted" || st == "arrived") && (prevActiveId != trxId || prevStatus != st)) {
                             val statusKey = "pax-status-${trxId}-${st}_r${offerRound}_${reactAt}"
-                            if (SessionPrefs.markEventSeen(context, statusKey) && !SessionPrefs.isAppForeground) {
+                            if (!SessionPrefs.isAppForeground && !SessionPrefs.hasSeenEvent(context, statusKey)) {
                                 val driverName = bestOrder.optString("driverName")
                                 val driverPlat = bestOrder.optString("driverPlat")
                                 val title = if (st == "accepted") "Driver Ditemukan!" else "Driver Sudah Sampai!"
@@ -2417,7 +2418,7 @@ object BackgroundFirestorePoller {
                                 } else {
                                     "Driver $driverName ($driverPlat) sudah tiba di titik penjemputan!"
                                 }
-                                GagehNotificationEngine.notify(
+                                val ok = GagehNotificationEngine.notify(
                                     context,
                                     title,
                                     msg,
@@ -2426,6 +2427,7 @@ object BackgroundFirestorePoller {
                                     bestOrder.toString(),
                                     type = if (st == "accepted") "order_accepted" else "order_arrived"
                                 )
+                                if (ok) SessionPrefs.markEventSeen(context, statusKey)
                             }
                         }
                         note = "pax_${trxId}=$st"
@@ -2434,10 +2436,11 @@ object BackgroundFirestorePoller {
                         val st = trackedTerminalOrder.optString("status").lowercase()
                         SessionPrefs.updateTrackedOrder(context, "", "")
                         val endKey = if (st == "completed") "pax-done-${trxId}_${trackedTerminalOrder.optLong("completedAt", 0L)}" else "pax-cancel-${trxId}_${trackedTerminalOrder.optLong("cancelledAt", 0L)}"
-                        if (SessionPrefs.markEventSeen(context, endKey) && !SessionPrefs.isAppForeground) {
+                        if (!SessionPrefs.isAppForeground && !SessionPrefs.hasSeenEvent(context, endKey)) {
                             val title = if (st == "completed") "Perjalanan Selesai" else "Orderan Dibatalkan"
                             val body = if (st == "completed") "Terima kasih telah menggunakan Gageh Surian!" else "Pesanan $trxId telah dibatalkan."
-                            GagehNotificationEngine.notify(context, title, body, endKey, true, trackedTerminalOrder.toString())
+                            val ok = GagehNotificationEngine.notify(context, title, body, endKey, true, trackedTerminalOrder.toString())
+                            if (ok) SessionPrefs.markEventSeen(context, endKey)
                         }
                         note = "pax_end=$trxId"
                     }
@@ -2468,12 +2471,11 @@ object BackgroundFirestorePoller {
                                 val verAt = o.optLong("adminVerifiedAt", 0L)
                                 val round = o.optLong("offerRound", 0L)
                                 val key = "merch-order-${trxId}_${maxOf(reactAt, verAt, round)}${if (dSeq > 0L) "_$dSeq" else ""}"
-                                if (SessionPrefs.markEventSeen(context, key) &&
-                                    (!SessionPrefs.isAppForeground || GagehNotificationEngine.isDeviceLockedOrScreenOff(context))
-                                ) {
+                                val shouldNotifyMerch = !SessionPrefs.isAppForeground || GagehNotificationEngine.isDeviceLockedOrScreenOff(context)
+                                if (shouldNotifyMerch && !SessionPrefs.hasSeenEvent(context, key)) {
                                     val sub = o.optLong("foodSubtotal", 0L)
                                     val paxName = o.optString("paxName", "Pembeli").ifBlank { "Pembeli" }
-                                    GagehNotificationEngine.notify(
+                                    val ok = GagehNotificationEngine.notify(
                                         context = context,
                                         title = if (reactAt > 0L) "Pesanan Food Diaktifkan Admin! Rp ${formatRupiah(sub)}" else "Pesanan Food Masuk! Rp ${formatRupiah(sub)}",
                                         body = "Pembayaran $paxName (TRX: $trxId) siap diproses. Ketuk untuk segera siapkan!",
@@ -2482,6 +2484,7 @@ object BackgroundFirestorePoller {
                                         payloadJson = o.toString(),
                                         type = "food_merchant_order"
                                     )
+                                    if (ok) SessionPrefs.markEventSeen(context, key)
                                 }
                             } else if (fs == "merchant_preparing" && activeMerchId.isBlank()) {
                                 activeMerchId = trxId
@@ -2517,10 +2520,9 @@ object BackgroundFirestorePoller {
                     val callKey = "call-${callId}_$createdAt"
                     activeRingingCallTag = callKey
                     val callerName = cd.optString("callerName", "Partner").ifBlank { "Partner" }
-                    if (SessionPrefs.markEventSeen(context, callKey) &&
-                        (!SessionPrefs.isAppForeground || GagehNotificationEngine.isDeviceLockedOrScreenOff(context))
-                    ) {
-                        GagehNotificationEngine.notify(
+                    val shouldNotifyCall = !SessionPrefs.isAppForeground || GagehNotificationEngine.isDeviceLockedOrScreenOff(context)
+                    if (shouldNotifyCall && !SessionPrefs.hasSeenEvent(context, callKey)) {
+                        val ok = GagehNotificationEngine.notify(
                             context = context,
                             title = "Panggilan Suara Masuk",
                             body = "$callerName menelepon Anda. Ketuk untuk mengangkat panggilan.",
@@ -2529,6 +2531,7 @@ object BackgroundFirestorePoller {
                             payloadJson = cd.toString(),
                             type = "call"
                         )
+                        if (ok) SessionPrefs.markEventSeen(context, callKey)
                     }
                     break
                 }

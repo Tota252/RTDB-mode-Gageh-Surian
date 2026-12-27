@@ -163,6 +163,14 @@ begin
           or (storage.foldername(name))[1] in ('anon', 'pax')
         )
       )
+      with check (
+        bucket_id = 'gageh-public'
+        and (
+          public.is_admin()
+          or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
+          or (storage.foldername(name))[1] in ('anon', 'pax')
+        )
+      )
   $p$;
 
   execute 'drop policy if exists "gageh_public_delete" on storage.objects';

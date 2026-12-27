@@ -627,7 +627,9 @@
       const pathParts = activePath.split('/');
       const firstSeg = pathParts[0] || '';
       const isUuidPrefix = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(firstSeg);
+      const isKnownBucketPrefix = isUuidPrefix || firstSeg === 'anon' || firstSeg === 'pax';
       const restPath = pathParts.slice(1).join('/');
+      const targetRelPath = isKnownBucketPrefix ? restPath : activePath;
 
       if (bucket === PUBLIC_BUCKET && isUuidPrefix && restPath && jwtSub !== firstSeg) {
         activePath = jwtSub ? `${jwtSub}/${restPath}` : `anon/${restPath}`;
@@ -667,16 +669,16 @@
             const renewed = await refreshAccessToken().catch(() => null);
             if (renewed?.accessToken) {
               const newSub = getJwtSubjectIfValid(renewed.accessToken);
-              if (bucket === PUBLIC_BUCKET && newSub && restPath) {
-                activePath = `${newSub}/${restPath}`;
+              if (bucket === PUBLIC_BUCKET && newSub && targetRelPath) {
+                activePath = `${newSub}/${targetRelPath}`;
               }
               continue;
             }
           }
-          if (isRlsErr && bucket === PUBLIC_BUCKET && !triedAnonPublicFallback && restPath) {
+          if (isRlsErr && bucket === PUBLIC_BUCKET && !triedAnonPublicFallback && targetRelPath && firstSeg !== 'anon') {
             triedAnonPublicFallback = true;
             useUpsert = false;
-            activePath = `anon/${restPath}`;
+            activePath = `anon/${targetRelPath}`;
             continue;
           }
           const detail = String(errMsg || resp.statusText || 'Unknown error').slice(0, 140);
@@ -1334,9 +1336,7 @@
       if (fmRowSt === 'deleted') {
         d.deletedByAdmin = true;
       } else if (['approved', 'rejected', 'pending'].includes(fmRowSt)) {
-        if (!fmApprSt || (fmRowSt === 'approved' && fmApprSt === 'pending') || fmRowSt === 'rejected') {
-          d.approvalStatus = fmRowSt;
-        }
+        d.approvalStatus = fmRowSt;
       } else if (['approved', 'rejected', 'pending'].includes(fmApprSt)) {
         d.status = fmApprSt;
       }
@@ -1963,16 +1963,36 @@
       }
       if (Object.keys(sparseCols).length > 0) {
         try {
-          await restFetch(`${table}?id=eq.${encodeURIComponent(targetId)}`, {
+          const sparsePath = `${table}?id=eq.${encodeURIComponent(targetId)}&select=id`;
+          const sparseOpts = {
             method: 'PATCH',
             headers: {
               'Content-Type': 'application/json',
-              'Prefer': 'return=minimal',
+              'Prefer': 'return=representation',
             },
             body: JSON.stringify(sparseCols),
-          }, 10000);
+          };
+          let patchedRows = await restFetch(sparsePath, sparseOpts, 10000);
+          if (Array.isArray(patchedRows) && patchedRows.length === 0 && loadSession()?.refreshToken) {
+            const renewed = await refreshAccessToken().catch(() => null);
+            if (renewed?.accessToken) {
+              patchedRows = await restFetch(sparsePath, sparseOpts, 10000);
+            }
+          }
+          if (Array.isArray(patchedRows) && patchedRows.length === 0) {
+            const rlsMsg = table === 'merchants'
+              ? `Perubahan ditolak kebijakan keamanan (0 baris diperbarui, table: ${table}) — Sesi Google akun Merchant tidak cocok atau sudah kedaluwarsa. Silakan Logout lalu Login ulang menggunakan Akun Google gerai Anda.`
+              : `Perubahan ditolak kebijakan keamanan (0 baris diperbarui, table: ${table}) — Sesi akun tidak cocok atau sudah kedaluwarsa. Silakan login ulang.`;
+            const rlsErr = new Error(rlsMsg);
+            rlsErr.httpStatus = 403;
+            rlsErr.pgCode = '42501';
+            rlsErr.isPermissionError = true;
+            rlsErr.table = table;
+            throw rlsErr;
+          }
         } catch (sparseErr) {
           console.warn('[SupabaseCompat sparse patch failed]', table, targetId, sparseErr?.httpStatus || '', sparseErr?.message || sparseErr);
+          if (sparseErr?.isPermissionError) throw sparseErr;
         }
       }
       console.warn('[SupabaseCompat skipped destructive upsert for partial account patch]', table, targetId);
@@ -1993,16 +2013,20 @@
       }
       if (Object.keys(sparseOrderCols).length > 1) {
         try {
-          await restFetch(`${table}?id=eq.${encodeURIComponent(targetId)}`, {
+          const patchedOrd = await restFetch(`${table}?id=eq.${encodeURIComponent(targetId)}&select=id`, {
             method: 'PATCH',
             headers: {
               'Content-Type': 'application/json',
-              'Prefer': 'return=minimal',
+              'Prefer': 'return=representation',
             },
             body: JSON.stringify(sparseOrderCols),
           }, 10000);
+          if (Array.isArray(patchedOrd) && patchedOrd.length === 0) {
+            console.warn('[SupabaseCompat sparse order patch affected 0 rows]', table, targetId);
+          }
         } catch (sparseOrdErr) {
           console.warn('[SupabaseCompat sparse order patch failed]', table, targetId, sparseOrdErr?.httpStatus || '', sparseOrdErr?.message || sparseOrdErr);
+          if (sparseOrdErr?.isPermissionError) throw sparseOrdErr;
         }
       }
       console.warn('[SupabaseCompat skipped destructive upsert for partial order patch]', targetId, Object.keys(scrubbedPatch || {}));
@@ -2177,14 +2201,36 @@
     }
     try {
       if (existing) {
-        await restFetch(`${table}?id=eq.${encodeURIComponent(targetId)}`, {
+        const patchPath = `${table}?id=eq.${encodeURIComponent(targetId)}&select=id`;
+        const patchOpts = {
           method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
-            'Prefer': 'return=minimal',
+            'Prefer': 'return=representation',
           },
           body: JSON.stringify(row),
-        }, 12000);
+        };
+        let patchedRows = await restFetch(patchPath, patchOpts, 12000);
+        const strictRlsTable = isAccountTable || table === 'food_menus';
+        if (strictRlsTable && Array.isArray(patchedRows) && patchedRows.length === 0) {
+          if (loadSession()?.refreshToken) {
+            const renewed = await refreshAccessToken().catch(() => null);
+            if (renewed?.accessToken) {
+              patchedRows = await restFetch(patchPath, patchOpts, 12000);
+            }
+          }
+          if (Array.isArray(patchedRows) && patchedRows.length === 0) {
+            const rlsMsg = (table === 'merchants' || table === 'food_menus')
+              ? `Perubahan ditolak kebijakan keamanan (0 baris diperbarui, table: ${table}) — Sesi Google akun Merchant tidak cocok atau sudah kedaluwarsa. Silakan Logout lalu Login ulang menggunakan Akun Google gerai Anda.`
+              : `Perubahan ditolak kebijakan keamanan (0 baris diperbarui, table: ${table}) — Sesi akun tidak cocok atau sudah kedaluwarsa. Silakan login ulang.`;
+            const rlsErr = new Error(rlsMsg);
+            rlsErr.httpStatus = 403;
+            rlsErr.pgCode = '42501';
+            rlsErr.isPermissionError = true;
+            rlsErr.table = table;
+            throw rlsErr;
+          }
+        }
       } else {
         await restFetch(`${table}?on_conflict=id`, {
           method: 'POST',

@@ -68,8 +68,12 @@ as $$
     (target_auth_uid is not null and target_auth_uid = auth.uid())
     or (
       coalesce(target_email, '') <> ''
-      and lower(target_email) = lower(coalesce(auth.jwt() ->> 'email', ''))
-      and coalesce((auth.jwt() -> 'app_metadata' ->> 'provider'), '') = 'google'
+      and lower(trim(target_email)) = lower(trim(coalesce(auth.jwt() ->> 'email', '')))
+      and (
+        lower(coalesce((auth.jwt() -> 'app_metadata' ->> 'provider'), '')) = 'google'
+        or coalesce((auth.jwt() -> 'app_metadata' -> 'providers'), '[]'::jsonb) ? 'google'
+        or lower(coalesce((auth.jwt() -> 'user_metadata' ->> 'email_verified'), 'false')) = 'true'
+      )
     )
   );
 $$;
@@ -1420,6 +1424,14 @@ begin
           or (storage.foldername(name))[1] in ('anon', 'pax')
         )
       )
+      with check (
+        bucket_id = 'gageh-public'
+        and (
+          public.is_admin()
+          or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
+          or (storage.foldername(name))[1] in ('anon', 'pax')
+        )
+      )
   $p$;
 
   execute 'drop policy if exists "gageh_public_delete" on storage.objects';
@@ -1471,6 +1483,14 @@ begin
   execute $p$
     create policy "gageh_private_update" on storage.objects for update to anon, authenticated
       using (
+        bucket_id = 'gageh-private'
+        and (
+          public.is_admin()
+          or (auth.uid() is not null and (storage.foldername(name))[1] = auth.uid()::text)
+          or (storage.foldername(name))[1] in ('pax', 'anon')
+        )
+      )
+      with check (
         bucket_id = 'gageh-private'
         and (
           public.is_admin()
