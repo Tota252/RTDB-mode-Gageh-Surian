@@ -4516,7 +4516,7 @@
             return { code, name };
         }
 
-        const BUNDLED_OTA_VERSION = '3.2.3';
+        const BUNDLED_OTA_VERSION = '3.2.4';
 
         function getAppRuntimeVersionMeta() {
             const { code, name } = getAppVersionInfo();
@@ -19562,7 +19562,7 @@
         let activeFoodMerchantFilter = '';
 
         function getActiveSellableFoodItems() {
-            return publicFoodMenusList.filter((item) => publicMerchantsMap.has(String(item.merchantId || '')));
+            return publicFoodMenusList.filter((item) => publicMerchantsMap.has(String(item.merchantId || '').trim()));
         }
 
         function renderFoodMenuCardHtml(item) {
@@ -19727,7 +19727,7 @@
                 activeFoodMerchantFilter = '';
             }
 
-            const activeMerchantIds = new Set(items.map((it) => String(it.merchantId || '')));
+            const activeMerchantIds = new Set(items.map((it) => String(it.merchantId || '').trim()));
             if (summaryPillEl) {
                 summaryPillEl.innerText = `${items.length} Menu · ${activeMerchantIds.size} Gerai`;
             }
@@ -19820,7 +19820,7 @@
                     if (clearMerchBtn) clearMerchBtn.classList.toggle('hidden', !activeFoodMerchantFilter);
                     merchStripEl.innerHTML = merchantsList.map((m) => {
                         const isSel = activeFoodMerchantFilter === m.id;
-                        const itemCount = items.filter((it) => String(it.merchantId || '') === m.id).length;
+                        const itemCount = items.filter((it) => String(it.merchantId || '').trim() === m.id).length;
                         const mName = String(m.merchantName || m.storeName || m.name || 'Merchant').trim();
                         const initial = escapeHtml(mName.charAt(0).toUpperCase() || 'M');
                         return `
@@ -19843,7 +19843,7 @@
                 const filtered = items.filter((it) => {
                     const catOk = activeFoodCategoryFilter === 'all' ||
                         String(it.category || 'Makanan').trim().toLowerCase() === activeFoodCategoryFilter.toLowerCase();
-                    const merchOk = !activeFoodMerchantFilter || String(it.merchantId || '') === activeFoodMerchantFilter;
+                    const merchOk = !activeFoodMerchantFilter || String(it.merchantId || '').trim() === activeFoodMerchantFilter;
                     return catOk && merchOk;
                 });
                 gridSecEl.classList.remove('hidden');
@@ -22034,11 +22034,14 @@
             const title = document.getElementById('merch-status-title');
             const desc = document.getElementById('merch-status-desc');
             const approved = isMerchantActivatedByAdmin(data) || Boolean(getLocalMerchantApprovalState(data.id)?.approved);
+            const hasMinBal = Number(data.balance || 0) >= 1500;
             const online = Boolean(data.isOnline) && approved && !isAccountSuspendedData(data);
             if (toggle) toggle.checked = online;
-            if (dot) dot.className = online ? 'w-3 h-3 rounded-full bg-emerald-500 animate-pulse' : 'w-3 h-3 rounded-full bg-slate-400';
-            if (title) title.innerText = online ? 'Gerai Buka (Online)' : 'Gerai Tutup (Offline)';
-            if (desc) desc.innerText = online ? 'Menu Anda tampil di Gageh Food & siap terima order' : 'Aktifkan untuk tampil di Food & terima pesanan';
+            if (dot) dot.className = (online && hasMinBal) ? 'w-3 h-3 rounded-full bg-emerald-500 animate-pulse' : (online ? 'w-3 h-3 rounded-full bg-amber-500' : 'w-3 h-3 rounded-full bg-slate-400');
+            if (title) title.innerText = online ? (hasMinBal ? 'Gerai Buka (Online)' : 'Online (Saldo < Rp 1.500)') : 'Gerai Tutup (Offline)';
+            if (desc) desc.innerText = online
+                ? (hasMinBal ? 'Menu Anda tampil di Gageh Food & siap terima order' : 'Top Up minimal Rp 1.500 agar menu tampil kembali di Gageh Food')
+                : 'Aktifkan untuk tampil di Food & terima pesanan';
 
             renderFoodConfigUiState();
             window.syncFloatingCsVisibility();
@@ -22701,6 +22704,15 @@
                 try {
                     const menuId = editingMerchantMenuId || ('MNU' + generateRandomCode(7));
                     const existing = editingMerchantMenuId ? merchantMenusCache.find((m) => m.id === editingMerchantMenuId) : null;
+                    const existingAppr = String(existing?.approvalStatus || existing?.status || '').trim().toLowerCase();
+                    const contentChanged = !existing ||
+                        String(existing.name || '').trim() !== name ||
+                        Number(existing.price || 0) !== price ||
+                        String(existing.description || '').trim() !== description ||
+                        JSON.stringify(Array.isArray(existing.photos) ? existing.photos : []) !== JSON.stringify(photos);
+                    const nextAppr = (existing && existingAppr === 'approved' && !existing.deletedByAdmin && !contentChanged)
+                        ? 'approved'
+                        : 'pending';
                     const payload = {
                         id: menuId,
                         merchantId: appState.userData.id,
@@ -22713,8 +22725,8 @@
                         variants,
                         photos,
                         isAvailable: existing ? existing.isAvailable !== false : true,
-                        status: 'pending',
-                        approvalStatus: 'pending',
+                        status: nextAppr,
+                        approvalStatus: nextAppr,
                         createdAt: existing?.createdAt || Date.now(),
                         updatedAt: Date.now()
                     };
@@ -22736,7 +22748,11 @@
                             false
                         );
                     }
-                    showDialog('Menu Diajukan', 'Menu berhasil disimpan dan dikirim ke Admin Kontrol untuk persetujuan tayang.', 'info');
+                    if (nextAppr === 'approved') {
+                        showDialog('Menu Diperbarui', 'Perubahan stok/kategori/varian berhasil disimpan dan menu tetap tayang di Gageh Food.', 'info');
+                    } else {
+                        showDialog('Menu Diajukan', 'Menu berhasil disimpan dan dikirim ke Admin Kontrol untuk persetujuan tayang.', 'info');
+                    }
                 } catch (err) {
                     showDialog('Gagal Menyimpan Menu', `Terjadi kendala: ${err?.message || 'Periksa koneksi internet.'}`, 'error');
                 }

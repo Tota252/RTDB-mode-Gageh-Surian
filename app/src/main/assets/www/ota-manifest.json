@@ -1,5 +1,5 @@
 {
-  "version": "3.2.3",
+  "version": "3.2.4",
   "minNativeVersionCode": 3,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
@@ -7,6 +7,6 @@
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v3.2.3 • Perbaikan RLS Menu & Toggle Merchant",
-  "message": "Perbaikan error RLS saat Merchant menyimpan menu baru dan mengubah status gerai ON/OFF: refresh sesi otomatis pada error 403/RLS serta panduan login ulang bila sesi Google gerai tidak cocok."
+  "title": "Gageh Surian v3.2.4 • Perbaikan Menu Merchant Online & RLS",
+  "message": "Perbaikan menu merchant online tidak tampil: sinkronisasi filter status & approvalStatus, jaga status disetujui saat edit stok/kategori/varian, cek saldo minimal Rp 1.500 di dashboard merchant, serta perbaikan verifikasi RLS 0 baris & upload foto."
 }

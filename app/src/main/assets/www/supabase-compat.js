@@ -1335,8 +1335,15 @@
       const fmApprSt = String(d.approvalStatus || '').trim().toLowerCase();
       if (fmRowSt === 'deleted') {
         d.deletedByAdmin = true;
-      } else if (['approved', 'rejected', 'pending'].includes(fmRowSt)) {
-        d.approvalStatus = fmRowSt;
+      } else if (fmRowSt === 'rejected') {
+        d.approvalStatus = 'rejected';
+      } else if (fmRowSt === 'approved') {
+        d.approvalStatus = 'approved';
+      } else if (fmRowSt === 'pending' && fmApprSt === 'approved') {
+        // Legacy row whose SQL status column was not backfilled yet
+        d.status = 'approved';
+      } else if (fmRowSt === 'pending') {
+        d.approvalStatus = 'pending';
       } else if (['approved', 'rejected', 'pending'].includes(fmApprSt)) {
         d.status = fmApprSt;
       }
@@ -1767,6 +1774,10 @@
     for (const w of wheres) {
       const col = map[w.field];
       const val = w.value;
+      if (table === 'food_menus' && w.field === 'approvalStatus' && w.op === '==' && typeof val === 'string' && String(val).trim().toLowerCase() === 'approved') {
+        parts.push('or=(status.eq.approved,data->>approvalStatus.eq.approved)');
+        continue;
+      }
       if (col) {
         if (w.op === '==') {
           if (val === null) parts.push(`${col}=is.null`);
