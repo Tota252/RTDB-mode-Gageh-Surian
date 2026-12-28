@@ -1577,20 +1577,23 @@
         </div>
     </div>
 
-    <!-- ADMIN BROADCAST MODAL (RASIO 4:5 + AUTO-CLOSE 5 DETIK + MULTI BROADCAST) -->
-    <div id="modal-broadcast" class="hidden fixed inset-0 bg-slate-950/85 z-[59] flex items-center justify-center p-4 animate-backdrop-fade" onclick="closeBroadcastModal()">
-        <div class="w-full max-w-[340px] flex flex-col items-center animate-slide-up" onclick="event.stopPropagation()">
-            <div id="broadcast-card-frame" class="w-full aspect-[4/5] max-h-[78dvh] relative rounded-3xl overflow-hidden bg-slate-900 shadow-2xl border border-white/20 select-none">
+    <!-- ADMIN BROADCAST MODAL (RASIO 4:5 HAMPIR PENUH LAYAR + 4 DETIK) -->
+    <div id="modal-broadcast" class="hidden fixed inset-0 bg-slate-950/90 z-[59] flex items-center justify-center p-2 animate-backdrop-fade">
+        <div class="w-[94vw] max-w-[440px] flex flex-col items-center animate-slide-up" onclick="event.stopPropagation()">
+            <div id="broadcast-card-frame" class="w-full aspect-[4/5] max-h-[86dvh] relative rounded-3xl overflow-hidden bg-slate-900 shadow-2xl border border-white/20 select-none">
                 <div class="absolute top-0 inset-x-0 h-1 bg-white/20 z-30">
                     <div id="broadcast-progress-fill" class="h-full bg-amber-400 w-full"></div>
                 </div>
                 <div class="absolute top-3 right-3 z-30 flex items-center gap-1.5">
-                    <span id="broadcast-timer-pill" class="px-2 py-0.5 rounded-full bg-slate-950/75 border border-white/25 text-amber-300 text-[10px] font-extrabold font-mono">5d</span>
-                    <button type="button" id="btn-close-broadcast" onclick="closeBroadcastModal()" aria-label="Tutup Broadcast" class="w-7 h-7 rounded-full bg-slate-950/80 hover:bg-slate-900 text-white border border-white/30 flex items-center justify-center shadow-lg transition">
-                        <i class="fas fa-times text-xs"></i>
+                    <span id="broadcast-timer-pill" class="px-2.5 py-1 rounded-full bg-slate-950/80 border border-white/25 text-amber-300 text-[11px] font-extrabold font-mono shadow">4d</span>
+                    <button type="button" id="btn-close-broadcast" onclick="closeBroadcastModal()" aria-label="Tutup Broadcast" class="w-8 h-8 rounded-full bg-slate-950/85 hover:bg-slate-900 text-white border border-white/30 flex items-center justify-center shadow-lg transition">
+                        <i class="fas fa-times text-sm"></i>
                     </button>
                 </div>
-                <div id="broadcast-counter-badge" class="hidden absolute top-3 left-3 z-20 px-2.5 py-1 rounded-full bg-slate-950/75 border border-white/20 text-white text-[11px] font-extrabold tracking-wide">1 / 1</div>
+                <div class="absolute top-3 left-3 z-20 flex items-center gap-1.5">
+                    <div id="broadcast-counter-badge" class="hidden px-2.5 py-1 rounded-full bg-slate-950/75 border border-white/20 text-white text-[11px] font-extrabold tracking-wide">1 / 1</div>
+                    <div id="broadcast-ad-badge" class="hidden px-2.5 py-1 rounded-full bg-amber-400/95 text-slate-950 text-[10px] font-black uppercase tracking-wider shadow">Iklan</div>
+                </div>
                 <img id="broadcast-img" src="" alt="Broadcast Info Gageh Surian" onclick="handleBroadcastImageClick()" class="w-full h-full object-cover bg-slate-950 cursor-pointer">
                 <video id="broadcast-video" src="" onclick="handleBroadcastImageClick()" class="hidden w-full h-full object-cover bg-slate-950 cursor-pointer" muted autoplay loop playsinline></video>
                 <div id="broadcast-text-poster" onclick="handleBroadcastImageClick()" class="hidden w-full h-full bg-gradient-to-br from-emerald-900 via-emerald-950 to-slate-950 p-6 flex flex-col justify-between text-white cursor-pointer">
@@ -3406,7 +3409,10 @@
             for (const id of modalOrder) {
                 const el = document.getElementById(id);
                 if (el && !el.classList.contains('hidden')) {
-                    if (id === 'modal-broadcast') closeBroadcastModal();
+                    if (id === 'modal-broadcast') {
+                        if (window.__broadcastAdLocked) return true;
+                        closeBroadcastModal();
+                    }
                     else if (id === 'modal-chat-drawer') window.closeChatDrawerAnimated();
                     else if (id === 'modal-active-detail') window.closeActiveOrderDetailAnimated();
                     else if (id === 'modal-merchant-order-drawer') window.closeMerchantTransactionDrawerAnimated();
@@ -4516,7 +4522,7 @@
             return { code, name };
         }
 
-        const BUNDLED_OTA_VERSION = '3.2.4';
+        const BUNDLED_OTA_VERSION = '3.2.5';
 
         function getAppRuntimeVersionMeta() {
             const { code, name } = getAppVersionInfo();
@@ -4966,13 +4972,20 @@
                     const message = String(item.message || item.caption || item.description || '').trim();
                     if (!imageSrc && !videoSrc && !title && !message) return;
 
+                    const isAd = item.isAd === true || String(item.mediaType || item.broadcastType || '').trim().toLowerCase() === 'ad';
+                    const rawLink = String(item.linkUrl || item.actionUrl || '').trim();
+                    const safeAdLink = (isAd && /^https?:\/\//i.test(rawLink)) ? rawLink : '';
+                    const rawDocId = String(item.id || docObj.id || '').trim();
+
                     out.push({
-                        id: String(item.id || docObj.id || '') + idxSuffix,
+                        id: rawDocId + idxSuffix,
+                        rawDocId,
+                        isAd,
                         imageSrc,
                         videoSrc,
                         title,
                         message,
-                        linkUrl: String(item.linkUrl || item.actionUrl || '').trim(),
+                        linkUrl: safeAdLink,
                         priority: Number(item.order ?? item.priority ?? 9999),
                         createdAt: Number(item.updatedAt || item.createdAt || 0)
                     });
@@ -5099,19 +5112,47 @@
                 showTextPoster();
             }
 
+            const adBadgeEl = document.getElementById('broadcast-ad-badge');
+            if (adBadgeEl) adBadgeEl.classList.toggle('hidden', !item.isAd);
+            const mediaClickHint = item.isAd && item.linkUrl;
+            if (imgEl) imgEl.classList.toggle('cursor-pointer', Boolean(mediaClickHint));
+            if (vidEl) vidEl.classList.toggle('cursor-pointer', Boolean(mediaClickHint));
+            if (posterEl) posterEl.classList.toggle('cursor-pointer', Boolean(mediaClickHint));
+
             const multi = activeBroadcastList.length > 1;
+            const hideNav = !multi || Boolean(window.__broadcastAdLocked && item.isAd);
             if (counterEl) {
                 counterEl.innerText = `${currentBroadcastIndex + 1} / ${activeBroadcastList.length}`;
                 counterEl.classList.toggle('hidden', !multi);
             }
-            prevBtn?.classList.toggle('hidden', !multi);
-            nextBtn?.classList.toggle('hidden', !multi);
+            prevBtn?.classList.toggle('hidden', hideNav);
+            nextBtn?.classList.toggle('hidden', hideNav);
             if (dotsEl) {
-                dotsEl.classList.toggle('hidden', !multi);
+                dotsEl.classList.toggle('hidden', hideNav);
                 dotsEl.innerHTML = multi ? activeBroadcastList.map((_, idx) => (
                     `<button type="button" onclick="goToBroadcastSlide(${idx})" aria-label="Broadcast ${idx + 1}" class="h-2 rounded-full transition-all ${idx === currentBroadcastIndex ? 'w-6 bg-amber-400' : 'w-2 bg-white/45 hover:bg-white/75'}"></button>`
                 )).join('') : '';
             }
+        }
+
+        function recordBroadcastAdMetric(item, kind) {
+            try {
+                if (!item || !item.isAd) return;
+                const docId = String(item.rawDocId || item.id || '').trim();
+                if (!docId) return;
+                const safeKind = kind === 'click' ? 'click' : 'view';
+                if (safeKind === 'view') {
+                    window.__broadcastViewRecordedSet = window.__broadcastViewRecordedSet || new Set();
+                    if (window.__broadcastViewRecordedSet.has(docId)) return;
+                    window.__broadcastViewRecordedSet.add(docId);
+                }
+                if (window.SupabaseCompat && typeof window.SupabaseCompat.rpc === 'function') {
+                    window.SupabaseCompat.rpc('increment_ad_metric', {
+                        p_broadcast_id: docId,
+                        p_kind: safeKind
+                    }, 6000).catch(() => {});
+                }
+            } catch (_) {}
         }
 
         let broadcastAutoCloseTimer = null;
@@ -5126,31 +5167,71 @@
 
         function startBroadcastAutoCloseTimer() {
             stopBroadcastAutoCloseTimer();
-            const durationMs = 5000;
+            const item = activeBroadcastList[currentBroadcastIndex];
+            const isAd = Boolean(item && item.isAd);
+            const durationMs = 4000;
             broadcastCloseDeadlineMs = Date.now() + durationMs;
             const pill = document.getElementById('broadcast-timer-pill');
             const fill = document.getElementById('broadcast-progress-fill');
-            if (pill) pill.innerText = '5d';
+            const closeBtn = document.getElementById('btn-close-broadcast');
+            const prevBtn = document.getElementById('btn-broadcast-prev');
+            const nextBtn = document.getElementById('btn-broadcast-next');
+            const dotsEl = document.getElementById('broadcast-dots');
+            const multi = activeBroadcastList.length > 1;
+
+            if (isAd) {
+                window.__broadcastAdLocked = true;
+                closeBtn?.classList.add('hidden');
+                if (multi) {
+                    prevBtn?.classList.add('hidden');
+                    nextBtn?.classList.add('hidden');
+                    dotsEl?.classList.add('hidden');
+                }
+                recordBroadcastAdMetric(item, 'view');
+            } else {
+                window.__broadcastAdLocked = false;
+                closeBtn?.classList.remove('hidden');
+            }
+
+            if (pill) {
+                pill.classList.remove('hidden');
+                pill.innerText = '4d';
+            }
             if (fill) {
                 fill.style.transition = 'none';
                 fill.style.width = '100%';
                 void fill.offsetWidth;
                 requestAnimationFrame(() => {
-                    fill.style.transition = 'width 5s linear';
+                    fill.style.transition = 'width 4s linear';
                     fill.style.width = '0%';
                 });
             }
+
+            const finishCountdown = () => {
+                stopBroadcastAutoCloseTimer();
+                if (isAd) {
+                    window.__broadcastAdLocked = false;
+                    if (pill) pill.classList.add('hidden');
+                    closeBtn?.classList.remove('hidden');
+                    if (multi) {
+                        prevBtn?.classList.remove('hidden');
+                        nextBtn?.classList.remove('hidden');
+                        dotsEl?.classList.remove('hidden');
+                    }
+                } else {
+                    window.closeBroadcastModal();
+                }
+            };
+
             broadcastAutoCloseInterval = setInterval(() => {
                 const leftMs = Math.max(0, broadcastCloseDeadlineMs - Date.now());
                 const sec = Math.ceil(leftMs / 1000);
                 if (pill) pill.innerText = `${sec}d`;
                 if (leftMs <= 0) {
-                    window.closeBroadcastModal();
+                    finishCountdown();
                 }
             }, 150);
-            broadcastAutoCloseTimer = setTimeout(() => {
-                window.closeBroadcastModal();
-            }, durationMs + 60);
+            broadcastAutoCloseTimer = setTimeout(finishCountdown, durationMs + 60);
         }
 
         function openBroadcastModalWithTimer(resetIndex = false) {
@@ -5161,6 +5242,9 @@
                 renderBroadcastCarousel();
                 return;
             }
+            if (!alreadyOpen) {
+                window.__broadcastViewRecordedSet = new Set();
+            }
             window.__lastBroadcastShownAtMs = Date.now();
             window.__initialBroadcastPromptDone = true;
             if (resetIndex) currentBroadcastIndex = 0;
@@ -5170,14 +5254,14 @@
         }
 
         window.stepBroadcastSlide = (delta) => {
-            if (activeBroadcastList.length <= 1) return;
+            if (activeBroadcastList.length <= 1 || window.__broadcastAdLocked) return;
             currentBroadcastIndex = (currentBroadcastIndex + delta + activeBroadcastList.length) % activeBroadcastList.length;
             renderBroadcastCarousel();
             startBroadcastAutoCloseTimer();
         };
 
         window.goToBroadcastSlide = (idx) => {
-            if (idx < 0 || idx >= activeBroadcastList.length) return;
+            if (idx < 0 || idx >= activeBroadcastList.length || window.__broadcastAdLocked) return;
             currentBroadcastIndex = idx;
             renderBroadcastCarousel();
             startBroadcastAutoCloseTimer();
@@ -5185,7 +5269,8 @@
 
         window.handleBroadcastImageClick = () => {
             const item = activeBroadcastList[currentBroadcastIndex];
-            if (item && item.linkUrl && /^https?:\/\//i.test(item.linkUrl)) {
+            if (item && item.isAd && item.linkUrl && /^https?:\/\//i.test(item.linkUrl)) {
+                recordBroadcastAdMetric(item, 'click');
                 if (hasNativeAndroidBridge() && typeof window.AndroidBridge.openExternalUrl === 'function') {
                     window.AndroidBridge.openExternalUrl(item.linkUrl);
                 } else {
@@ -5196,6 +5281,8 @@
 
         window.closeBroadcastModal = () => {
             stopBroadcastAutoCloseTimer();
+            window.__broadcastAdLocked = false;
+            window.__broadcastViewRecordedSet = new Set();
             const vidEl = document.getElementById('broadcast-video');
             if (vidEl) {
                 try { vidEl.pause(); } catch (_) {}
@@ -22625,11 +22712,13 @@
         window.addMerchantMenuVariantRow = (name = '', varPrice = '') => {
             const container = document.getElementById('menu-variants-rows');
             if (!container) return;
+            const rawDigits = varPrice === 0 ? '0' : String(varPrice ?? '').replace(/\D/g, '');
+            const formattedVarPrice = rawDigits ? parseInt(rawDigits, 10).toLocaleString('id-ID') : '';
             const row = document.createElement('div');
             row.className = 'flex items-center gap-2 menu-var-row';
             row.innerHTML = `
                 <input type="text" placeholder="Nama varian (misal: Pedas / Jumbo)" value="${escapeHtml(name)}" class="var-name flex-1 min-w-0 px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold">
-                <input type="number" min="0" placeholder="Harga (Rp)" value="${escapeHtml(String(varPrice === 0 ? '0' : (varPrice || '')))}" class="var-price w-28 px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold">
+                <input type="text" inputmode="numeric" oninput="formatRibuanInput(this)" placeholder="Harga (Rp)" value="${escapeHtml(formattedVarPrice)}" class="var-price w-28 px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold">
                 <button type="button" onclick="this.parentElement.remove()" class="w-8 h-8 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center shrink-0"><i class="fas fa-trash text-xs"></i></button>
             `;
             container.appendChild(row);
@@ -22696,7 +22785,7 @@
             const variants = [];
             document.querySelectorAll('#menu-variants-rows .menu-var-row').forEach((row) => {
                 const vName = String(row.querySelector('.var-name')?.value || '').trim();
-                const vPrice = Math.max(0, parseInt(row.querySelector('.var-price')?.value || '0', 10) || 0);
+                const vPrice = Math.max(0, parseInt(String(row.querySelector('.var-price')?.value || '').replace(/\D/g, ''), 10) || 0);
                 if (vName) variants.push({ name: vName, price: vPrice, extraPrice: vPrice });
             });
 

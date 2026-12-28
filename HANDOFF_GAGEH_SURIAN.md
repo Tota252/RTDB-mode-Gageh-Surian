@@ -34,14 +34,14 @@ Karena file `.env` tidak ikut terbawa melalui GitHub maupun Export ZIP (`.gitign
      - GitHub Repository Secrets (jika build APK lewat GitHub Actions)
 
 3. **GitHub Actions Secrets (Jika Anda Mem-build APK via GitHub)**
-   - Buka repositori **`Tota252/Gageh-Surian-Beta`** di GitHub.
+   - Buka repositori **`Tota252/RTDB-mode-Gageh-Surian`** di GitHub *(sebelumnya `Tota252/Gageh-Surian-Beta`)*.
    - Masuk ke **Settings → Secrets and variables → Actions**.
    - Di sini Anda bisa melihat daftar nama secret (`FCM_WORKER_SECRET`, serta opsional `DEBUG_KEYSTORE_BASE64` dan `GOOGLE_SERVICES_JSON` bila diperlukan oleh `.github/workflows/main.yml`).
    - *Catatan:* GitHub tidak menampilkan nilai secret yang sudah tersimpan (hanya tombol *Update*), sehingga pengecekan nilai dilakukan dari AI Studio lama atau disamakan ulang dengan Cloudflare Worker.
 
 ### B. Langkah Memasang Kembali di Akun AI Studio Baru
 
-1. Pastikan proyek di akun baru sudah berisi seluruh kode proyek dari repo **`Tota252/Gageh-Surian-Beta`** atau hasil Export ZIP proyek asli (jangan mulai dari proyek kosong).
+1. Pastikan proyek di akun baru sudah berisi seluruh kode proyek dari repo **`Tota252/RTDB-mode-Gageh-Surian`** atau hasil Export ZIP proyek asli (jangan mulai dari proyek kosong).
 2. Di akun AI Studio baru, buka panel **Secrets** (`.env`).
 3. Tambahkan variabel baru:
    - **Key / Name:** `FCM_WORKER_SECRET`
@@ -60,37 +60,55 @@ Karena file `.env` tidak ikut terbawa melalui GitHub maupun Export ZIP (`.gitign
 - **Nama Aplikasi:** Gageh Surian
 - **Application ID / Package Name:** `com.gageh.surian` (`namespace = "com.example"` tetap jangan diubah)
 - **Project ID Firebase:** `gageh-surian` (`app/google-services.json`)
-- **Repositori GitHub Aktif untuk OTA:** `Tota252/Gageh-Surian-Beta` (branch `main`)
+- **Repositori GitHub Aktif untuk OTA:** `Tota252/RTDB-mode-Gageh-Surian` (branch `main`; repo lama `Gageh-Surian-Beta` / `Update-aplikasi-gageh` sudah dianggap legacy)
 - **Cloudflare Push Worker URL:** `https://gageh-push.totarahman2204.workers.dev`
 - **Arsitektur Hybrid:**
-  - **Lapisan Native Android (Kotlin):** Menangani WebView, Google Sign-In (`CredentialManager`), FCM Push Notification, Foreground/Background Firestore Poller, Panggilan Suara/Ringtone, dan OTA Web Update Manager.
-  - **Lapisan Antarmuka Utama (WebView):** Seluruh UI login aplikasi, dashboard Penumpang (`#view-passenger`), dashboard Driver (`#view-driver`), order, tarif, riwayat, chat, foto bukti delivery, dan pengaturan berada di **`app/src/main/assets/www/index.html`**.
-  - **Panel Admin Kontrol:** Berada di **`public/admin_kontrol_gageh_surian.html`** (termasuk pengaturan **Sistem → Update & OTA Aplikasi** untuk mendorong pembaruan WebView ke HP pengguna).
+  - **Lapisan Native Android (Kotlin):** Menangani WebView, Google Sign-In (`CredentialManager`), FCM Push Notification, Foreground/Background Poller, `SupabaseClient.kt`, Panggilan Suara/Ringtone, dan OTA Web Update Manager (`OtaWebUpdateManager.kt`).
+  - **Lapisan Antarmuka Utama (WebView):** Seluruh UI login aplikasi, dashboard Penumpang (`#view-passenger`), dashboard Driver (`#view-driver`), dashboard Merchant, order, tarif, riwayat, chat, foto bukti delivery, dan pengaturan berada di **`app/src/main/assets/www/index.html`** bersama jembatan data **`app/src/main/assets/www/supabase-compat.js`**.
+  - **Panel Admin Kontrol & Halaman Publik:** Berada di **`public/admin_kontrol_gageh_surian.html`** (termasuk pengaturan **Sistem → Update & OTA Aplikasi**), **`public/supabase-compat.js`** (harus identik dengan versi di `app/src/main/assets/www/`), dan **`public/menu.html`**.
+  - **Backend Database & SQL:** Skema dan skrip perbaikan RLS/fungsi berada di folder **`supabase/`** (`schema.sql`, `fix_admin_actions.sql`, `fix_admin_login.sql`, `fix_auto_fee_deduct.sql`, `fix_merchant_menu_upload.sql`, `fix_merchant_rls_and_owner.sql`, `fix_merchants_catalog_and_register.sql`, dll.).
 
 ---
 
-## 3. Aturan Emas Perlindungan Kode & Notifikasi (WAJIB DIPATUHI AI)
+## 3. Aturan Emas Perlindungan Kode, OTA & Pengembangan (WAJIB DIPATUHI AI)
 
-Agar sistem notifikasi FCM yang sudah berjalan normal, tanda tangan APK, dan login Google tidak pernah rusak:
+Agar sistem notifikasi FCM yang sudah berjalan normal, tanda tangan APK, login Google, UI, serta fitur yang sudah jalan tidak pernah rusak:
 
-1. **DILARANG menyentuh atau mengubah file Native FCM & Notifikasi berikut kecuali pengguna meminta secara eksplisit dan sadar konsekuensi build ulang:**
+1. **DILARANG menyentuh atau mengubah file Native FCM & Notifikasi berikut kecuali pengguna meminta secara eksplisit dan sadar konsekuensi build ulang APK:**
    - `app/src/main/java/com/example/GagehFcmMessaging.kt`
    - `app/src/main/java/com/example/GagehNotificationEngine.kt`
    - `app/src/main/java/com/example/BackgroundFirestorePoller.kt`
    - `app/src/main/java/com/example/GoogleAuthHelper.kt`
    - `app/src/main/java/com/example/GagehSurianApplication.kt`
    - `app/src/main/AndroidManifest.xml`
+   - *Jika ada perbaikan native Kotlin yang benar-benar dibutuhkan*, beri tahu pengguna terlebih dahulu dengan jelas bahwa perubahan tersebut baru aktif pada build APK berikutnya (tidak terkirim lewat OTA).
 2. **DILARANG mengubah konfigurasi identitas & signing:**
    - Jangan ubah `applicationId` (`com.gageh.surian`), `namespace` (`com.example`), `signingConfigs` di `app/build.gradle.kts`.
    - Jangan hapus/timpa `debug.keystore.base64` maupun `app/google-services.json`.
    - Jangan hapus atau tulis nilai rahasia asli ke dalam kode sumber maupun ke dalam file `.env.example` / `.md`.
-3. **Prinsip Update Tanpa Build Ulang APK (WebView OTA):**
-   - Semua perubahan UI/fitur pada halaman Penumpang, Driver, menu, pop-up, form order, chat berbasis Firestore, dan footer cukup diubah di **`app/src/main/assets/www/index.html`**.
-   - Setiap selesai memperbarui `app/src/main/assets/www/index.html`, naikkan versi di **`app/src/main/assets/www/ota-manifest.json`** (serta default state `otaVer` / `otaMsg` di `public/admin_kontrol_gageh_surian.html` jika perlu).
-   - *Catatan teknis OTA:* Di `OtaWebUpdateManager.kt`, URL fallback bawaan APK mengarah ke repo lama (`Gageh-Surian-New-Version`), sedangkan `ota-manifest.json` dan **Admin Kontrol** mengarahkan `otaHtmlUrl` / `otaManifestUrl` lewat Firestore ke **`https://raw.githubusercontent.com/Tota252/Gageh-Surian-Beta/main/app/src/main/assets/www/index.html`**. Oleh karena itu, setiap dorong update OTA, pastikan URL di Admin Kontrol mengarah ke `Tota252/Gageh-Surian-Beta` dan jangan menyentuh `OtaWebUpdateManager.kt` agar tidak memicu kebutuhan build ulang.
-   - Jika suatu fitur baru mutlak membutuhkan kode Kotlin/izin Android baru (misal izin hardware/API sistem baru yang belum ada di `WebAppBridge.kt` / `AndroidManifest.xml`), **peringatkan pengguna terlebih dahulu** sebelum mengubah kode native.
-4. **Prinsip Patch Surgical / Edit Terarah (WAJIB — Menghemat Token Output):**
-   - Setiap ada permintaan perubahan atau penambahan fitur, AI **Wajib** menerapkan aturan berikut: *"Terapkan pembaruan fitur ini menggunakan teknik edit terarah (patch surgical) pada bagian kode terkait saja, pertahankan 100% struktur dan isi file HTML tanpa menulis ulang dari awal."* Tujuannya adalah untuk menghemat token output secara signifikan.
+3. **Wajib OTA-First (Tanpa Build & Install Ulang APK):**
+   - Prioritaskan seluruh perbaikan bug, UI, alur order/merchant/driver/user, dan sinkronisasi data lewat **WebView OTA** (`app/src/main/assets/www/index.html`, `app/src/main/assets/www/supabase-compat.js`, `app/src/main/assets/www/ota-manifest.json`, dan `public/admin_kontrol_gageh_surian.html`) agar pengguna **tidak perlu build & install ulang APK**.
+   - Jangan menyentuh `OtaWebUpdateManager.kt` untuk kebutuhan update rutin. URL manifest & HTML default di `OtaWebUpdateManager.kt` dan `ota-manifest.json` wajib mengarah ke **`https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/...`**.
+4. **Wajib Sinkronisasi Versi & Aset OTA di Semua Titik:**
+   - Setiap kali selesai menerapkan perbaikan WebView yang akan dirilis via OTA, **wajib naikkan versi OTA secara seragam** di:
+     1. `app/src/main/assets/www/ota-manifest.json` (`version`, `title`, `message`)
+     2. `app/src/main/assets/www/index.html` (`BUNDLED_OTA_VERSION`)
+     3. `public/admin_kontrol_gageh_surian.html` (preset default `otaVer`, `otaTitle`, `otaMsg`, dan `latestMf`)
+   - Setiap kali mengubah `supabase-compat.js`, **wajib menjaga kedua file berikut 100% identik**:
+     - `app/src/main/assets/www/supabase-compat.js`
+     - `public/supabase-compat.js`
+5. **Prinsip Patch Surgical / Zero Regression (Pertahankan Fitur & UI 100%):**
+   - Gunakan teknik edit terarah (*patch surgical*) hanya pada bagian kode yang berkaitan langsung dengan permintaan.
+   - **DILARANG** menulis ulang seluruh file HTML/JS dari awal.
+   - **DILARANG** mengubah fitur yang sudah berjalan normal maupun merusak tampilan UI yang sudah stabil.
+6. **Aturan Teknis Wajib untuk Fitur Inti:**
+   - **Telepon Suara (WebRTC):** Konfigurasi `iceServers` wajib menggabungkan STUN + TURN (TCP/UDP, port 80 & 443) dengan `iceTransportPolicy: 'all'`, antrean `pendingIceCandidates` yang di-flush setelah `setRemoteDescription()`, auto ICE Restart bila koneksi tertahan di `checking`/`connecting` > 5 detik atau `disconnected`/`failed`, serta audio remote `<audio id="remoteAudio" autoplay playsinline>` dengan `muted = false`, `volume = 1.0`, dan `.play()`.
+   - **Reaktivasi Order yang Dibatalkan:** Tombol **Aktifkan Kembali** di Admin Kontrol wajib menggunakan `try / catch / finally` (tidak macet di `"Memproses..."`), mengembalikan status aktif, menghapus `cancelledAt`/`cancelledBy`/`cancelReason`, mereset `driverId = null` bila ditawarkan ulang, memperbarui `updatedAt`, membuat `reactivatedAt = Date.now()`, dan menaikkan `dispatchSeq` (+1). Di sisi aplikasi, order dengan `reactivatedAt`/`dispatchSeq` baru wajib dibersihkan dari `handledOrderEvents`/`dismissedOrderIds`. Notifikasi reaktivasi wajib memakai ID event unik `orderId + "_" + reactivatedAt`.
+   - **Merchant Online, Menu & Supabase RLS:** Pastikan sinkronisasi `status` dan `approvalStatus` tetap konsisten untuk data lama (`approved` tidak turun menjadi `pending` saat edit stok/kategori/varian; hanya reset ke `pending` bila `name`, `price`, `description`, atau `photos` berubah), `merchantId` di-trim saat pencocokan katalog, peringatan saldo minimal merchant (`< Rp 1.500`) ditampilkan jelas, dan operasi PATCH/upload memeriksa kegagalan RLS 0 baris serta menampilkan error jika gagal.
+   - **Perubahan Database/RLS:** Jika ada perbaikan yang membutuhkan skrip SQL di folder `supabase/`, beri tahu pengguna secara singkat skrip mana yang perlu dijalankan di SQL Editor Supabase.
+7. **Gaya Eksekusi & Komunikasi:**
+   - Jangan menjelaskan panjang lebar letak masalah sebelum bertindak — langsung periksa dan terapkan perbaikan/patch yang diminta.
+   - Setelah selesai, berikan ringkasan singkat dan jelas dalam Bahasa Indonesia berisi: apa yang sudah diperbarui (termasuk versi OTA terbaru bila diubah) dan langkah lanjut yang perlu dilakukan pengguna (push ke branch `main` GitHub → Admin Kontrol **Tarik dari Manifest** → **Simpan & Dorong Update OTA**, serta skrip SQL bila diperlukan).
 
 ---
 
@@ -121,18 +139,19 @@ Berikut rangkuman kebutuhan dan pembaruan yang telah diminta pengguna serta **su
      - **Manajemen & Persetujuan Menu Makanan (`merchant_menus`):** Menampilkan daftar menu makanan, mengubah status aktif/nonaktif, dan menghapus menu.
      - **Sinkronisasi Cloud Firestore:** Terhubung langsung ke project Firebase `gageh-surian` (`gageh-surian-default-rtdb`).
 
-5. **Status Terakhir Build & Verifikasi:**
-   - `app/src/main/assets/www/index.html` dan `public/admin_kontrol_gageh_surian.html` sudah lolos pemeriksaan sintaks JS.
-   - `app/src/main/assets/www/ota-manifest.json` berada pada versi **`1.0.3`**.
-   - Proyek Android terverifikasi sukses dikompilasi (`compile_applet` sukses) tanpa perubahan apa pun pada file Kotlin maupun sistem FCM.
+5. **Status Terakhir Build & Verifikasi (OTA `3.2.4`):**
+   - Versi OTA aktif saat ini: **`3.2.4`** (`app/src/main/assets/www/ota-manifest.json`, `BUNDLED_OTA_VERSION` di `app/src/main/assets/www/index.html`, dan preset di `public/admin_kontrol_gageh_surian.html`).
+   - Perbaikan yang tercakup di OTA `3.2.4`: sinkronisasi filter `status` & `approvalStatus` menu merchant online, menjaga status disetujui saat edit stok/kategori/varian, cek saldo minimal Rp 1.500 di dashboard merchant, verifikasi RLS 0 baris, dan perbaikan path upload foto.
+   - Kedua file `supabase-compat.js` (`app/src/main/assets/www/supabase-compat.js` dan `public/supabase-compat.js`) wajib identik dan lolos cek sintaks JS.
+   - Proyek Android terverifikasi sukses dikompilasi (`compile_applet` sukses). *(Catatan: perbaikan kecil native Kotlin di `BackgroundFirestorePoller.kt` baru ikut aktif pada build APK berikutnya.)*
 
 ---
 
-## 5. Daftar Periksa Cepat Saat Melanjutkan di Akun Baru
+## 5. Daftar Periksa Cepat Saat Melanjutkan di Akun Baru / Rilis OTA
 
-- [ ] Impor proyek dari repo `Tota252/Gageh-Surian-Beta` atau Export ZIP proyek asli.
-- [ ] Cek nilai `FCM_WORKER_SECRET` dari panel Secrets akun AI Studio lama atau Cloudflare Worker `gageh-push`.
-- [ ] Pasang ulang `FCM_WORKER_SECRET` di panel **Secrets** akun AI Studio baru.
-- [ ] Pastikan `app/google-services.json` dan `debug.keystore.base64` masih ada di proyek.
-- [ ] Untuk menerapkan pembaruan WebView terbaru ke APK pengguna: push ke branch `main` di `Tota252/Gageh-Surian-Beta`, lalu buka **Admin Kontrol → Sistem → Update & OTA Aplikasi** dan dorong versi OTA terbaru (`1.0.3` atau lebih tinggi).
-- [ ] Gunakan teknik *patch surgical* (edit terarah) untuk setiap modifikasi kode agar menghemat token output secara maksimal.
+- [ ] Impor proyek dari repo `Tota252/RTDB-mode-Gageh-Surian` atau Export ZIP proyek asli.
+- [ ] Cek nilai `FCM_WORKER_SECRET` dari panel Secrets akun AI Studio lama atau Cloudflare Worker `gageh-push`, lalu pasang ulang di panel **Secrets** akun AI Studio baru (wajib sebelum build APK).
+- [ ] Pastikan `app/google-services.json` dan `debug.keystore.base64` masih ada dan tidak berubah.
+- [ ] Patuhi seluruh **Aturan Emas** di Bagian 3 (OTA-First, Patch Surgical, Zero Regression, Sinkronisasi `supabase-compat.js`, dan jangan ubah file native/FCM tanpa izin eksplisit).
+- [ ] Setiap rilis pembaruan WebView: naikkan versi OTA secara seragam di `ota-manifest.json`, `index.html`, dan `admin_kontrol_gageh_surian.html` → push ke branch `main` di `Tota252/RTDB-mode-Gageh-Surian` → di **Admin Kontrol** klik **Tarik dari Manifest** → **Simpan & Dorong Update OTA** (saat ini: **`3.2.4`**).
+- [ ] Jalankan skrip perbaikan SQL terbaru di SQL Editor Supabase bila ada perubahan skema/RLS (mis. `supabase/fix_merchants_catalog_and_register.sql`).

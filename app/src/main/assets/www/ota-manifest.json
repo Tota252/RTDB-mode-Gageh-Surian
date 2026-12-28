@@ -1,5 +1,5 @@
 {
-  "version": "3.2.4",
+  "version": "3.2.5",
   "minNativeVersionCode": 3,
   "htmlUrl": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/index.html",
   "assets": {
@@ -7,6 +7,6 @@
     "food_icon.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/food_icon.png",
     "qris_payment.png": "https://raw.githubusercontent.com/Tota252/RTDB-mode-Gageh-Surian/main/app/src/main/assets/www/qris_payment.png"
   },
-  "title": "Gageh Surian v3.2.4 • Perbaikan Menu Merchant Online & RLS",
-  "message": "Perbaikan menu merchant online tidak tampil: sinkronisasi filter status & approvalStatus, jaga status disetujui saat edit stok/kategori/varian, cek saldo minimal Rp 1.500 di dashboard merchant, serta perbaikan verifikasi RLS 0 baris & upload foto."
+  "title": "Gageh Surian v3.2.5 • Iklan Broadcast 4:5 & Harga Variasi",
+  "message": "Broadcast media rasio 4:5 hampir penuh layar, mode iklan dengan link + hitung mundur 4 detik (ikon X muncul tanpa auto-close), gambar biasa auto-close 4 detik, statistik iklan di Ringkasan Admin Kontrol, serta format titik ribuan pada harga variasi menu merchant."
 }
